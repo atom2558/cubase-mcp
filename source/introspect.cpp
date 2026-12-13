@@ -486,6 +486,30 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 				strs.push_back (s.substr (4));
 				x[nx++] = (uint64_t)strs.back ().c_str ();
 			}
+			else if (s.rfind ("uid:", 0) == 0 || s.rfind ("hex:", 0) == 0)
+			{
+				std::vector<unsigned char> bytes;
+				if (s[0] == 'u')
+				{
+					TUID t;
+					if (!parseTUID (s.substr (4), t))
+					{
+						r = json {{"error", "bad uid: " + s}};
+						return;
+					}
+					bytes.assign ((unsigned char*)t, (unsigned char*)t + 16);
+				}
+				else
+				{
+					std::string h = s.substr (4);
+					for (size_t i = 0; i + 1 < h.size (); i += 2)
+						bytes.push_back ((unsigned char)strtoul (h.substr (i, 2).c_str (), nullptr, 16));
+				}
+				bytes.resize (std::max<size_t> (bytes.size (), 8), 0);
+				bufs.emplace_back (std::move (bytes));
+				bufIndex.push_back (nx);
+				x[nx++] = (uint64_t)bufs.back ().data ();
+			}
 			else if (s.rfind ("buf:", 0) == 0)
 			{
 				int n = std::max (8, std::min (atoi (s.c_str () + 4), 65536));
@@ -603,6 +627,27 @@ std::string className (const void* iface)
 	return tiName (ti);
 }
 
+void* subobject (const void* iface, const std::string& baseName)
+{
+	void** vptr = nullptr;
+	if (!iface || !safeLoad (iface, vptr) || !vptr)
+		return nullptr;
+	intptr_t offsetToTop = 0;
+	const TI* ti = nullptr;
+	Dl_info info {};
+	if (!safeLoad (vptr - 2, offsetToTop) || !safeLoad (vptr - 1, ti) || !ti || !dladdr (ti, &info))
+		return nullptr;
+	char* top = (char*)iface + offsetToTop;
+	if (tiName (ti) == baseName)
+		return top;
+	json bases = json::array ();
+	collectBases (ti, 0, bases, 0);
+	for (auto& b : bases)
+		if (b["name"] == baseName && b["offset"].get<long> () >= 0)
+			return top + b["offset"].get<long> ();
+	return nullptr;
+}
+
 bool runGuarded (const std::function<void ()>& fn, std::string& error)
 {
 	bool ok = true;
@@ -637,6 +682,117 @@ bool runGuarded (const std::function<void ()>& fn, std::string& error)
 		}
 	});
 	return ok;
+}
+
+//------------------------------------------------------------------------
+// Convenience for reverse engineering: host classes, the active project, child objects
+//------------------------------------------------------------------------
+static const TUID kHostClassesIID2 = INLINE_UID (0xEEC89683, 0x80DB4336, 0x9177273E, 0x138A763B);
+static const TUID kProjectObject2IID = INLINE_UID (0x744BD8D2, 0x50424DB1, 0xB182EE91, 0x03928774);
+
+struct IHostClassesRaw2 : FUnknown
+{
+	virtual tresult PLUGIN_API createInstance (const TUID cid, FUnknown** obj) = 0;
+};
+
+json create (const std::string& cid)
+{
+	json r;
+	mainSync ([&] {
+		TUID t;
+		if (!parseTUID (cid, t))
+		{
+			r = json {{"error", "bad cid"}};
+			return;
+		}
+		auto ctx = lookup ("context");
+		IHostClassesRaw2* hc = nullptr;
+		if (!ctx || ctx->queryInterface (kHostClassesIID2, (void**)&hc) != kResultOk || !hc)
+		{
+			r = json {{"error", "IHostClasses not available"}};
+			return;
+		}
+		FUnknown* o = nullptr;
+		tresult cr = hc->createInstance (t, &o);
+		hc->release ();
+		if (cr != kResultOk || !o)
+		{
+			r = json {{"error", "createInstance failed"}, {"result", cr}};
+			return;
+		}
+		r = describePtr (o);
+		r["handle"] = store (o, false); // keeps the reference createInstance returned
+	});
+	return r;
+}
+
+json project ()
+{
+	auto info = create ("3D7C2813-8ABF-4AAE-A23A-11BF37214C36"); // MProject -> IProjectInformation
+	if (info.contains ("error"))
+		return info;
+	json r;
+	mainSync ([&] {
+		auto i = lookup (info["handle"]);
+		void** vt = *(void***)i;
+		auto active = ((FUnknown * (*)(void*)) vt[5]) (i);
+		if (!active)
+		{
+			r = json {{"error", "no active project"}};
+			return;
+		}
+		FUnknown* po = nullptr;
+		if (active->queryInterface (kProjectObject2IID, (void**)&po) == kResultOk && po)
+			po->release (); // owned by the project
+		r = {{"info", info["handle"]}, {"project", store (active, false)}, {"project_object", po ? json (store (po, false)) : json (nullptr)}};
+	});
+	return r;
+}
+
+json children (const std::string& handle, int limit)
+{
+	json r = json::array ();
+	mainSync ([&] {
+		auto obj = lookup (handle);
+		FUnknown* po = nullptr;
+		if (!obj || obj->queryInterface (kProjectObject2IID, (void**)&po) != kResultOk || !po)
+		{
+			r = json {{"error", "not an IProjectObject"}};
+			return;
+		}
+		po->release ();
+		void** vt = *(void***)po;
+		auto it = ((FUnknown * (*)(void*)) vt[28]) (po); // getChildren -> IProjectIterator
+		if (!it)
+			return;
+		void** ivt = *(void***)it;
+		((void (*) (void*)) ivt[5]) (it); // first
+		for (int n = 0; n < limit; ++n)
+		{
+			auto c = ((FUnknown * (*)(void*)) ivt[3]) (it); // next
+			if (!c)
+				break;
+			json d = describePtr (c);
+			d["handle"] = store (c, false);
+			r.push_back (d);
+		}
+		it->release ();
+	});
+	return r;
+}
+
+json writeMemory (const std::string& address, const std::string& hexBytes)
+{
+	std::vector<unsigned char> b;
+	for (size_t i = 0; i + 1 < hexBytes.size (); i += 2)
+		b.push_back ((unsigned char)strtoul (hexBytes.substr (i, 2).c_str (), nullptr, 16));
+	auto p = (unsigned char*)strtoull (address.c_str (), nullptr, 0);
+	std::vector<unsigned char> old (b.size ());
+	if (b.empty () || !safeRead (p, old.data (), old.size ()))
+		return {{"error", "unreadable address"}};
+	json r;
+	mainSync ([&] { memcpy (p, b.data (), b.size ()); });
+	return {{"written", b.size ()}};
 }
 
 //------------------------------------------------------------------------

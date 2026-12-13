@@ -27,6 +27,10 @@ nlohmann::json call (const std::string& handle, int slot, const nlohmann::json& 
                      const std::string& function = {}, bool force = false); // function: static address in the host executable instead of a vtable slot
 nlohmann::json adopt (const std::string& address);                           // raw pointer -> handle
 nlohmann::json readMemory (const std::string& address, int size);
+nlohmann::json writeMemory (const std::string& address, const std::string& hexBytes);
+nlohmann::json create (const std::string& cid);                 // IHostClasses::createInstance -> handle
+nlohmann::json project ();                                       // handles of the active project
+nlohmann::json children (const std::string& handle, int limit); // IProjectObject children -> handles
 
 /** Execute (or only check) a Cubase key command, e.g. ("Edit", "Split At Cursor"). */
 nlohmann::json command (const std::string& category, const std::string& name, bool checkOnly);
@@ -35,6 +39,8 @@ nlohmann::json listCommands (const std::string& filter, int limit);
 
 /** Most-derived C++ class name of an object given any of its interface pointers ("" if unknown). */
 std::string className (const void* iface);
+/** Pointer to the base-class subobject named baseName (e.g. "Steinberg::IController") of the object behind iface, or nullptr. */
+void* subobject (const void* iface, const std::string& baseName);
 /** copy n bytes from addr; false if unreadable */
 bool readSafe (const void* addr, void* out, size_t n);
 /** Run fn on the main thread with a SIGSEGV/SIGBUS guard; false + error if it threw or crashed. */

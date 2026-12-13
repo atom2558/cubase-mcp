@@ -44,6 +44,7 @@ RequestResult HostBridge::request (const std::string&, double)
 namespace Introspect {
 Steinberg::FUnknown* lookup (const std::string&) { return nullptr; }
 std::string className (const void*) { return {}; }
+void* subobject (const void*, const std::string&) { return nullptr; }
 bool readSafe (const void*, void*, size_t) { return false; }
 bool runGuarded (const std::function<void ()>& fn, std::string& error)
 {
@@ -67,6 +68,10 @@ nlohmann::json vtable (const std::string&, int, int) { return notConnected (); }
 nlohmann::json call (const std::string&, int, const nlohmann::json&, const std::string&, const std::string&, bool) { return notConnected (); }
 nlohmann::json adopt (const std::string&) { return notConnected (); }
 nlohmann::json readMemory (const std::string&, int) { return notConnected (); }
+nlohmann::json writeMemory (const std::string&, const std::string&) { return notConnected (); }
+nlohmann::json create (const std::string&) { return notConnected (); }
+nlohmann::json project () { return notConnected (); }
+nlohmann::json children (const std::string&, int) { return notConnected (); }
 } // namespace Introspect
 } // namespace CubaseMcp
 

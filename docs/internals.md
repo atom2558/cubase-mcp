@@ -185,6 +185,52 @@ times, because it resets the length.
 | Insert / delete / clear time | `edit.insertTime(project, a, b)` or `edit.deleteTime(project, 1 or 0, a, b)` → commit |
 | Undo | command `Edit/Undo` |
 
+## 6a. MIDI controllers, markers, mixer, inserts
+
+### Controller events — verified
+All MIDI event classes carry IMidiEvent at +64 (3 status, 4/5 channel, 6/7 data1, 8/9 data2) and ICurvePoint at +152.
+
+| class | CID | status | data |
+|---|---|---|---|
+| MMidiController | FDFDD52839AC47218AE561E2FCF7FF81 | 0xB0 | d1 controller, d2 value |
+| MMidiPitchBend | DECCA72942C74C79BEEC58CCD36AFDAF | 0xE0 | d1 LSB, d2 MSB |
+| MMidiAfterTouch | 5B18C5B66C2E45EABF6A173E5D3FC6C3 | 0xD0 | d2 value |
+| MMidiPolyPressure | 2A5B2CA7495844B195197905D815767B | 0xA0 | d1 pitch, d2 value |
+| MMidiProgramChange | 353F16A741F64D4FB3FF74EDC2AFD3FD | 0xC0 | d1 program |
+
+### Markers — verified
+MMarkerEvent `0499AB46…2D35` (position) and MRangeMarkerEvent `B52FC642…F81B` (cycle). Create, then setStart/setEnd/
+setName with the marker track's edit context, then `IProjectEdit::insert(ctx, marker)` and commit. Markers are only
+visible when a marker track is in the track list: `IProject4::createTrack("marker")`, insert into the root context,
+commit. `IProject4` slot 12 returns the marker track used for new markers (a hidden default one before that).
+The arranger track is `createTrack("arranger")` → MPlayRangeTrackEvent; its events (MPlayRangeEvent) cannot be
+created through IHostClasses, so sections are cycle markers.
+
+### Mixer channel — verified
+`ITrack` (RTTI base `Steinberg::ITrack` of the track event) slot 7 returns the channel (VSTAudioChannel etc.).
+Its `IController` subobject slot 4 `lookup(const char* name)` returns `Binding::Value` objects owned by the channel.
+Names come from a table of global `const char*` (around static 0x104220150): `volume`, `mute`, `solo`, `listen`,
+`monitor`, `recordEnable`, `inputGain`, `inputPhase`, `name`, `latency`, `meter`, `panner/<VST param>` (e.g.
+`panner/PanPosCenterX`, `panner/PanLaw`, `panner/PanStereoMode`, `panner/bypass`), `eqs:bypass`,
+`eqs:band<n>:{on,type,freq,gain,q,inv}`, `inserts:bypass`, `sends:bypass`, `strips:bypass`.
+
+* Binding::Value: 29 setValue(int), 30 getValue, 31 min, 33 max, 36 getNormalized() float, 37 setNormalized(float).
+* VSTVolumeValue: 116 getGain() float (linear), 118 setGain(float), 120 dbToPosition, 121 positionToDb.
+  Fader position 0..32767, 25856 = 0 dB.
+* Pan (VstParamValue `panner/PanPosCenterX`): normalized 0..1, 0.5 = centre.
+* Mixer changes are not undo steps.
+
+### Insert slots — partly verified
+The channel's `ASlotFolder` objects sit at +0x1510.. of the IController subobject (inserts at +0x1518). Their slot 73
+is a lookup too: `slot<n>:effectType` → `VstEffectTypeValue` (UMenuValue/IntValue; IValue2 at +16, IOptionMenu at +72).
+**Its value is not a menu index**: value = 1 + id of the plug-in class, 0 = no effect (toString, slot 69, calls
+`classes("Audio Module Class", value - 1)`). The class registry is the global at static 0x104b62108: a map at +0x80
+from category name to `vector<ClassInfo*>`; ClassInfo has the category at +0x60 (std::string), the id at +0xf4 and its
+name via vtable slot 26 (0xd0). The list contains instruments too: setting an insert slot to the id of an instrument
+(Buchla Easel V) crashed Cubase in the plug-in's initializer. Only ids of classes that appear in the slot's own
+effect menu (IOptionMenu slot 5 → UMenu, filled by VstEffectTypeValue slot 106, flat items via UMenu slot 59,
+title via item slot 4) may be set.
+
 ## 6. Commands — verified
 
 `GCommandManager` (singleton, `*0x104b585d0 + 0x18`) returns `IActionManager2`:

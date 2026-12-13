@@ -154,7 +154,8 @@ static json oneOf (std::vector<std::string> values, const std::string& d) { retu
 static const json kPos = {
     {"type", {"number", "string"}},
     {"description", "Project position: bar number (1 = project start, 9.5 = middle of bar 9), \"bar.beat.sixteenth.tick\" such as "
-                    "\"5.3.1.0\" (120 ticks per sixteenth), or seconds such as \"12.5s\""}};
+                    "\"5.3.1.0\" (120 ticks per sixteenth), seconds such as \"12.5s\", or a marker: \"marker:Chorus\" (its start), "
+                    "\"marker:Chorus@end\" (end of a cycle marker)"}};
 static const json kTrack = {{"type", {"string", "integer"}},
                             {"description", "Track id from project_overview (\"trk_...\"), 1-based index, or exact track name"}};
 static const json kPitch = {{"type", {"integer", "string"}}, {"description", "MIDI note number or name: 60 = \"C3\", \"F#2\", \"Bb4\""}};
@@ -333,6 +334,98 @@ static std::vector<Tool> makeTools ()
 	              [] (const json& a) { return checked (P::editNotes (a, timeMap ())); }});
 
 	// --- tracks and arrangement ----------------------------------------
+	t.push_back ({"get_controllers",
+	              "Read MIDI controllers",
+	              "Controller events of a track, optionally only those in [from, to) and of one type/controller: CC "
+	              "(controller 0-127, value 0-127), pitchbend (value -8192..8191, 0 = centre), aftertouch, poly_pressure "
+	              "(controller = pitch), program. Per event: id, type, pos, start (beats after 'from'), value, channel. "
+	              "'lanes' counts the events per type and controller.",
+	              obj ({{"track", kTrack},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"type", oneOf ({"cc", "pitchbend", "aftertouch", "poly_pressure", "program"}, "Only this type")},
+	                    {"controller", {{"type", {"integer", "string"}}, {"description", "Only this CC: number or name (modulation, volume, pan, expression, sustain, cutoff, ...)"}}}},
+	                   {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getControllers (a, timeMap ())); }});
+
+	{
+		json ctlEvent = obj ({{"type", oneOf ({"cc", "pitchbend", "aftertouch", "poly_pressure", "program"}, "default cc")},
+		                      {"controller", {{"type", {"integer", "string"}}, {"description", "CC number 0-127 or name: modulation (1), volume (7), pan (10), expression (11), sustain (64), cutoff (74) ..."}}},
+		                      {"pitch", kPitch},
+		                      {"value", number ("CC/aftertouch/program 0-127; pitchbend -8192..8191 (0 = centre)")},
+		                      {"start", number ("Beats after the range start (default 0)")},
+		                      {"pos", kPos},
+		                      {"channel", integer ("1-16 (default 1)")}},
+		                     {"value"});
+		json ramp = obj ({{"type", oneOf ({"cc", "pitchbend", "aftertouch", "poly_pressure"}, "default cc")},
+		                  {"controller", {{"type", {"integer", "string"}}, {"description", "CC number or name"}}},
+		                  {"pitch", kPitch},
+		                  {"from_value", number ("Value at the start")},
+		                  {"to_value", number ("Value at the end")},
+		                  {"start", number ("Beats after the range start (default 0)")},
+		                  {"pos", kPos},
+		                  {"length", number ("Beats (default 4)")},
+		                  {"resolution", number ("Beats between points (default 0.25)")},
+		                  {"curve", oneOf ({"linear", "exponential", "logarithmic", "sine"}, "default linear")},
+		                  {"channel", integer ("1-16 (default 1)")}},
+		                 {"from_value", "to_value"});
+		json clear = obj ({{"type", oneOf ({"cc", "pitchbend", "aftertouch", "poly_pressure", "program"}, "default cc")},
+		                   {"controller", {{"type", {"integer", "string"}}, {"description", "CC number or name (default: all CCs)"}}}});
+		t.push_back ({"write_controllers",
+		              "Write MIDI controllers",
+		              "Write controller data onto a MIDI or instrument track: single events (CC, pitch bend, aftertouch, poly "
+		              "pressure, program change) and ramps (e.g. a filter sweep or a volume swell, as points every 'resolution' "
+		              "beats). Positions are beats after 'start' or absolute 'pos'. mode 'replace' first removes the existing "
+		              "events of the written lanes (and of the lanes in 'clear') in [start, start + length); replace with only "
+		              "'clear' deletes. Uses the part under 'start' or creates one, like write_notes. One undo step.",
+		              obj ({{"track", kTrack},
+		                    {"start", kPos},
+		                    {"length", number ("Length of the range in beats (default: up to the last event)")},
+		                    {"mode", oneOf ({"add", "replace"}, "add (default) or replace")},
+		                    {"events", {{"type", "array"}, {"items", ctlEvent}}},
+		                    {"ramps", {{"type", "array"}, {"items", ramp}}},
+		                    {"clear", {{"type", "array"}, {"items", clear}, {"description", "Lanes to clear in replace mode"}}}},
+		                   {"track", "start"}),
+		              {false, true, false},
+		              [] (const json& a) { return checked (P::writeControllers (a, timeMap ())); }});
+	}
+
+	t.push_back ({"quantize_notes",
+	              "Quantize notes",
+	              "Move note starts of a track (optionally only in [from, to) and only some pitches) towards a grid. grid: "
+	              "\"1/4\", \"1/8\", \"1/16\", \"1/32\", triplets \"1/8T\", dotted \"1/8.\" or beats. strength 0-1 "
+	              "(default 1 = exactly on the grid), swing 0-1 delays every second grid step (1 = triplet feel), ends: also "
+	              "quantize note lengths. Note ids change for moved notes. One undo step.",
+	              obj ({{"track", kTrack},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"grid", {{"type", {"string", "number"}}, {"description", "default \"1/16\""}}},
+	                    {"strength", number ("0-1, default 1")},
+	                    {"swing", number ("0-1, default 0")},
+	                    {"ends", boolean ("Also quantize lengths (default false)")},
+	                    {"pitches", {{"type", "array"}, {"items", kPitch}, {"description", "Only these pitches (e.g. the hi-hat)"}}}},
+	                   {"track"}),
+	              {false, false, true},
+	              [] (const json& a) { return checked (P::quantizeNotes (a, timeMap ())); }});
+
+	t.push_back ({"humanize_notes",
+	              "Humanize notes",
+	              "Add small random variations to notes of a track (optionally only in [from, to) and some pitches): timing "
+	              "by up to timing_ms (default 10 ms), velocity by up to 'velocity' (default 8), length by up to length_pct "
+	              "percent (default 0). The same seed gives the same result. Note ids change for moved notes. One undo step.",
+	              obj ({{"track", kTrack},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"timing_ms", number ("Maximum timing offset in milliseconds (default 10)")},
+	                    {"velocity", number ("Maximum velocity change (default 8)")},
+	                    {"length_pct", number ("Maximum length change in percent (default 0)")},
+	                    {"seed", integer ("Random seed (default 1)")},
+	                    {"pitches", {{"type", "array"}, {"items", kPitch}}}},
+	                   {"track"}),
+	              {false, false, false},
+	              [] (const json& a) { return checked (P::humanizeNotes (a, timeMap ())); }});
+
 	t.push_back ({"add_track",
 	              "Add a track",
 	              "Add an empty track at the end of the track list (one undo step).",
@@ -347,6 +440,56 @@ static std::vector<Tool> makeTools ()
 	              obj ({{"track", kTrack}, {"name", str ("New name")}, {"delete", boolean ("Delete the track")}}, {"track"}),
 	              {false, true, false},
 	              [] (const json& a) { return checked (P::updateTrack (a)); }});
+
+	// --- mixer ---------------------------------------------------------
+	t.push_back ({"get_mixer",
+	              "Read the mixer",
+	              "Channel settings of audio, instrument and group tracks (all, or one 'track'): volume_db (fader, 0 = unity, "
+	              "\"-inf\" = silent), pan (-100 = left, 0 = centre, 100 = right), mute, solo. MIDI-only tracks have no audio "
+	              "channel; they are listed under no_audio_channel.",
+	              obj ({{"track", kTrack}}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getMixer (a)); }});
+
+	t.push_back ({"set_mixer",
+	              "Set volume, pan, mute, solo",
+	              "Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most "
+	              "+6; \"-inf\" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false. Mixer "
+	              "changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns "
+	              "the new values.",
+	              obj ({{"track", kTrack},
+	                    {"volume_db", {{"type", {"number", "string"}}, {"description", "dB, e.g. -6.5; \"-inf\" for silence"}}},
+	                    {"pan", number ("-100 (left) .. 100 (right)")},
+	                    {"mute", boolean ("Mute")},
+	                    {"solo", boolean ("Solo")}},
+	                   {"track"}),
+	              {false, false, true},
+	              [] (const json& a) { return checked (P::setMixer (a)); }});
+
+	// --- markers -------------------------------------------------------
+	t.push_back ({"get_markers",
+	              "List markers and sections",
+	              "Markers of the project, sorted by position: position markers (a point) and cycle markers (a range, used as "
+	              "song sections such as Verse or Chorus). Their names work as positions elsewhere (\"marker:Chorus\", "
+	              "\"marker:Chorus@end\") and cycle markers as 'section' in tools with from/to.",
+	              obj (json::object ()),
+	              {true, false, true},
+	              [] (const json&) { return checked (P::getMarkers (timeMap ())); }});
+
+	{
+		json add = obj ({{"name", str ("Marker name, e.g. \"Chorus 1\"")}, {"pos", kPos}, {"end", kPos}}, {"pos"});
+		json upd = obj ({{"id", str ("Marker id from get_markers")}, {"name", str ("New name")}, {"pos", kPos}, {"end", kPos}}, {"id"});
+		t.push_back ({"write_markers",
+		              "Add, change or delete markers",
+		              "Add markers (with 'end': a cycle marker = section), move/rename/resize existing ones by id, or delete "
+		              "them, in one undo step. Moving a cycle marker without 'end' keeps its length. Creates the marker track "
+		              "(own undo step) when the project has none.",
+		              obj ({{"add", {{"type", "array"}, {"items", add}}},
+		                    {"update", {{"type", "array"}, {"items", upd}}},
+		                    {"delete", {{"type", "array"}, {"items", str ("Marker id")}}}}),
+		              {false, true, false},
+		              [] (const json& a) { return checked (P::writeMarkers (a, timeMap ())); }});
+	}
 
 	t.push_back ({"edit_time",
 	              "Insert, delete or clear time",
@@ -562,10 +705,11 @@ static std::vector<Tool> makeTools ()
 	              "Inspect host objects (debug)",
 	              "Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | "
 	              "vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | "
-	              "adopt(address) | read(address, size). Roots: context, host, plugin, handler. call args: numbers, '#N', "
-	              "'str:..', 'str16:..', 'buf:N', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes "
+	              "adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). "
+	              "Roots: context, host, plugin, handler. call args: numbers, '#N', "
+	              "'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes "
 	              "but can corrupt Cubase's state.",
-	              obj ({{"action", oneOf ({"describe", "qi", "vtable", "call", "adopt", "read"}, "")},
+	              obj ({{"action", oneOf ({"describe", "qi", "vtable", "call", "adopt", "read", "write", "create", "project", "children"}, "")},
 	                    {"handle", {{"type", "string"}}},
 	                    {"iids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
 	                    {"first", {{"type", "integer"}}},
@@ -575,6 +719,8 @@ static std::vector<Tool> makeTools ()
 	                    {"ret", {{"type", "string"}}},
 	                    {"address", {{"type", "string"}}},
 	                    {"size", {{"type", "integer"}}},
+	                    {"hex", {{"type", "string"}}},
+	                    {"cid", {{"type", "string"}}},
 	                    {"function", str ("Static (unslid) code address in the Cubase executable; this = handle (or 'none')")},
 	                    {"force", boolean ("Allow release/destructor slots")}},
 	                   {"action"}),
@@ -590,6 +736,10 @@ static std::vector<Tool> makeTools ()
 		              else if (act == "call") out = I::call (h, a.value ("slot", 0), a.value ("args", json::array ()), a.value ("ret", "u64"), a.value ("function", ""), a.value ("force", false));
 		              else if (act == "adopt") out = I::adopt (a.value ("address", ""));
 		              else if (act == "read") out = I::readMemory (a.value ("address", ""), a.value ("size", 64));
+		              else if (act == "write") out = I::writeMemory (a.value ("address", ""), a.value ("hex", ""));
+		              else if (act == "create") out = I::create (a.value ("cid", ""));
+		              else if (act == "project") out = I::project ();
+		              else if (act == "children") out = I::children (h, a.value ("count", 200));
 		              else throw std::runtime_error ("unknown action");
 		              if (!out.is_object ())
 			              out = json {{"result", out}};
@@ -605,6 +755,16 @@ static std::vector<Tool> makeTools ()
 	              {false, true, false},
 	              [] (const json& a) { return cubase (a.value ("payload", json::object ()), num (a.value ("timeout_s", json (60)), 60)); },
 	              true});
+	static const json kSection = {{"type", "string"},
+	                              {"description", "Name of a cycle marker (see get_markers): use its range instead of from/to"}};
+	for (auto& x : t)
+	{
+		if (x.debug || !x.input.contains ("properties"))
+			continue;
+		auto& pr = x.input["properties"];
+		if ((pr.contains ("from") && pr.contains ("to")) || (pr.contains ("left") && pr.contains ("right")))
+			pr["section"] = kSection;
+	}
 	return t;
 }
 
@@ -612,6 +772,61 @@ static const std::vector<Tool>& tools ()
 {
 	static const std::vector<Tool> t = makeTools ();
 	return t;
+}
+
+//------------------------------------------------------------------------
+// Marker names as positions: "marker:Name" (start), "marker:Name@end" (end of a cycle marker), and
+// "section": "Name" (a cycle marker's range) for tools with from/to (or left/right).
+//------------------------------------------------------------------------
+static std::string seconds (double s)
+{
+	char b[48];
+	snprintf (b, sizeof (b), "%.9fs", s);
+	return b;
+}
+
+static void resolveMarkerRefs (json& v)
+{
+	if (v.is_object () || v.is_array ())
+	{
+		for (auto& x : v)
+			resolveMarkerRefs (x);
+		return;
+	}
+	if (!v.is_string ())
+		return;
+	std::string s = v.get<std::string> ();
+	if (s.rfind ("marker:", 0) != 0)
+		return;
+	std::string name = s.substr (7);
+	bool atEnd = name.size () > 4 && name.compare (name.size () - 4, 4, "@end") == 0;
+	if (atEnd)
+		name.resize (name.size () - 4);
+	double st = 0, en = 0;
+	if (!P::findMarker (name, st, en))
+		throw std::runtime_error ("no marker named '" + name + "' (see get_markers)");
+	if (atEnd && en <= st)
+		throw std::runtime_error ("marker '" + name + "' is a position marker; @end needs a cycle marker");
+	v = seconds (atEnd ? en : st);
+}
+
+static json withMarkers (const Tool& t, json a)
+{
+	if (a.contains ("section") && a["section"].is_string ())
+	{
+		std::string name = a["section"].get<std::string> ();
+		double st = 0, en = 0;
+		if (!P::findMarker (name, st, en))
+			throw std::runtime_error ("no marker named '" + name + "' (see get_markers)");
+		if (en <= st)
+			throw std::runtime_error ("'" + name + "' is a position marker; a section needs a cycle marker");
+		bool lr = t.input.contains ("properties") && t.input["properties"].contains ("left");
+		a[lr ? "left" : "from"] = seconds (st);
+		a[lr ? "right" : "to"] = seconds (en);
+		a.erase ("section");
+	}
+	resolveMarkerRefs (a);
+	return a;
 }
 
 //------------------------------------------------------------------------
@@ -666,7 +881,7 @@ Result call (const std::string& name, const json& args)
 	}
 	try
 	{
-		json out = it->run (args);
+		json out = it->run (it->debug ? args : withMarkers (*it, args));
 		r.structured = out.is_object () ? out : json {{"result", out}};
 		r.text = r.structured.dump (1);
 	}

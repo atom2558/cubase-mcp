@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 using json = nlohmann::json;
@@ -229,6 +230,11 @@ const TUID kProjectInfoCID = INLINE_UID (0x3D7C2813, 0x8ABF4AAE, 0xA23A11BF, 0x3
 const TUID kProjectEditCID = INLINE_UID (0x3F322518, 0x90F4462A, 0xB9E9535C, 0x454C265E); // PProjectEdit
 const TUID kMidiPartCID = INLINE_UID (0x127806AF, 0x826D4B67, 0xBB4E6A07, 0x48E32BC3);    // MMidiPartEvent
 const TUID kMidiNoteCID = INLINE_UID (0x838CF1B8, 0x18004443, 0x8CA796B5, 0x3B9E1238);    // MMidiNote
+const TUID kMidiControllerCID = INLINE_UID (0xFDFDD528, 0x39AC4721, 0x8AE561E2, 0xFCF7FF81);   // MMidiController (0xB0)
+const TUID kMidiPitchBendCID = INLINE_UID (0xDECCA729, 0x42C74C79, 0xBEEC58CC, 0xD36AFDAF);    // MMidiPitchBend (0xE0)
+const TUID kMidiAfterTouchCID = INLINE_UID (0x5B18C5B6, 0x6C2E45EA, 0xBF6A173E, 0x5D3FC6C3);   // MMidiAfterTouch (0xD0)
+const TUID kMidiPolyPressureCID = INLINE_UID (0x2A5B2CA7, 0x495844B1, 0x95197905, 0xD815767B); // MMidiPolyPressure (0xA0)
+const TUID kMidiProgramCID = INLINE_UID (0x353F16A7, 0x41F64D4F, 0xB3FF74ED, 0xC2AFD3FD);      // MMidiProgramChange (0xC0)
 const TUID kProjectObject2IID = INLINE_UID (0x744BD8D2, 0x50424DB1, 0xB182EE91, 0x03928774);
 const TUID kMidiEventIID = INLINE_UID (0x280D584E, 0x88EF43EC, 0x908F7C22, 0xAE6994FB);
 
@@ -589,6 +595,32 @@ FUnknown* makeNote (Session& s, FUnknown* partCtx, const NoteData& d)
 	return me;
 }
 
+/** event types inside a MIDI part */
+enum class Ev { Note, CC, PitchBend, Aftertouch, PolyPressure, Program, Other };
+
+Ev evType (FUnknown* po)
+{
+	std::string c = Introspect::className (po);
+	auto ends = [&] (const char* x) { return c.size () >= strlen (x) && c.compare (c.size () - strlen (x), std::string::npos, x) == 0; };
+	if (ends ("MMidiNote")) return Ev::Note;
+	if (ends ("MMidiController")) return Ev::CC;
+	if (ends ("MMidiPitchBend")) return Ev::PitchBend;
+	if (ends ("MMidiAfterTouch")) return Ev::Aftertouch;
+	if (ends ("MMidiPolyPressure")) return Ev::PolyPressure;
+	if (ends ("MMidiProgramChange")) return Ev::Program;
+	return Ev::Other;
+}
+
+std::vector<FUnknown*> eventsOf (FUnknown* part, Ev type)
+{
+	std::vector<FUnknown*> v;
+	for (auto c : Session::children (part))
+		if (evType (c) == type)
+			v.push_back (c);
+	return v;
+}
+std::vector<FUnknown*> notesOf (FUnknown* part) { return eventsOf (part, Ev::Note); }
+
 json noteJson (Session& s, FUnknown* npo, const NoteData& d, const TimeMap& tm, double anchorBeats)
 {
 	(void)s;
@@ -614,7 +646,14 @@ json partJson (Session& s, Node& p, FUnknown* trackCtx, const TimeMap& tm)
 	          {"start_s", std::round (a * 1000) / 1000},
 	          {"end_s", std::round (b * 1000) / 1000}};
 	if (p.kind == Kind::MidiPart)
-		j["notes"] = (int)Session::children (p.po).size ();
+	{
+		int notes = 0, other = 0;
+		for (auto c : Session::children (p.po))
+			(evType (c) == Ev::Note ? notes : other)++;
+		j["notes"] = notes;
+		if (other)
+			j["controller_events"] = other;
+	}
 	(void)s;
 	return j;
 }
@@ -651,6 +690,40 @@ std::vector<Node*> midiParts (Node& t)
 		if (p.kind == Kind::MidiPart)
 			v.push_back (&p);
 	return v;
+}
+
+/** The MIDI part for writing at [startS, rangeEnd): the part containing startS, else one ending exactly there
+    (to be extended), else a new part on bar lines (its own undo step). Returns its IProjectObject2. */
+FUnknown* targetPart (Session& s, Node& t, double startS, double rangeEndB, const TimeMap& tm, bool& created)
+{
+	auto tctx = s.context (t.po);
+	created = false;
+	for (auto p : midiParts (t))
+		if (Session::start (p->po, tctx) <= startS + 1e-9 && startS < Session::end (p->po, tctx) - 1e-9)
+			return p->po;
+	for (auto p : midiParts (t))
+		if (std::fabs (Session::end (p->po, tctx) - startS) < 1e-6)
+			return p->po;
+	double startB = tm.secondsToBeats (startS);
+	double ps = tm.barStartBeats (startB);
+	double pe = tm.barStartBeats (rangeEndB - 1e-6);
+	pe += tm.barLengthBeats (pe);
+	FUnknown* mp = s.create (kMidiPartCID); // IMidiPart
+	vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
+	FUnknown* part = qiNoRef (mp, kProjectObject2IID);
+	vcall<int32> (part, Slot::SetStart, tctx, tm.beatsToSeconds (ps), (FUnknown*)nullptr);
+	vcall<int32> (part, Slot::SetEnd, tctx, tm.beatsToSeconds (pe), (FUnknown*)nullptr);
+	Edit e (s);
+	e.insert (tctx, mp);
+	e.commit ("MCP: MIDI-Part anlegen");
+	created = true;
+	return part;
+}
+
+void requireMidiTrack (Node& t)
+{
+	if (t.kind != Kind::Track || (t.type != "midi" && t.type != "instrument"))
+		throw std::runtime_error ("track '" + Session::name (t.po) + "' is not a MIDI/instrument track");
 }
 
 } // namespace
@@ -705,7 +778,7 @@ json getNotes (const json& args, const TimeMap& tm)
 				continue;
 			auto pctx = s.context (p->po);
 			json notes = json::array ();
-			for (auto n : Session::children (p->po))
+			for (auto n : notesOf (p->po))
 			{
 				auto d = readNote (n, pctx);
 				if (d.start < from || d.start >= to)
@@ -766,44 +839,15 @@ json writeNotes (const json& args, const TimeMap& tm)
 		double rangeEndS = tm.beatsToSeconds (rangeEndB);
 
 		auto tctx = s.context (t.po);
-		// target part: an existing MIDI part that contains the range start, else a new one on bar lines
-		FUnknown* part = nullptr; // IProjectObject2
 		bool created = false;
-		for (auto p : midiParts (t))
-			if (Session::start (p->po, tctx) <= startS + 1e-9 && startS < Session::end (p->po, tctx) - 1e-9)
-			{
-				part = p->po;
-				break;
-			}
-		if (!part) // continue a part that ends exactly where the new range starts
-			for (auto p : midiParts (t))
-				if (std::fabs (Session::end (p->po, tctx) - startS) < 1e-6)
-				{
-					part = p->po;
-					break;
-				}
-		if (!part)
-		{
-			double ps = tm.barStartBeats (startB);
-			double pe = tm.barStartBeats (rangeEndB - 1e-6);
-			pe += tm.barLengthBeats (pe);
-			FUnknown* mp = s.create (kMidiPartCID); // IMidiPart
-			vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
-			part = qiNoRef (mp, kProjectObject2IID);
-			vcall<int32> (part, Slot::SetStart, tctx, tm.beatsToSeconds (ps), (FUnknown*)nullptr);
-			vcall<int32> (part, Slot::SetEnd, tctx, tm.beatsToSeconds (pe), (FUnknown*)nullptr);
-			Edit e (s);
-			e.insert (tctx, mp);
-			e.commit ("MCP: MIDI-Part anlegen");
-			created = true;
-		}
+		FUnknown* part = targetPart (s, t, startS, rangeEndB, tm, created);
 		auto pctx = s.context (part);
 		Edit e (s);
 		if (Session::end (part, tctx) < rangeEndS - 1e-9)
 			e.setEnd (part, tctx, tm.beatsToSeconds (tm.barStartBeats (rangeEndB - 1e-6) + tm.barLengthBeats (rangeEndB - 1e-6)));
 		int removed = 0;
 		if (mode == "replace")
-			for (auto n : Session::children (part))
+			for (auto n : notesOf (part))
 			{
 				auto d = readNote (n, pctx);
 				if (d.start >= startS - 1e-9 && d.start < rangeEndS - 1e-9)
@@ -840,7 +884,7 @@ json editNotes (const json& args, const TimeMap& tm)
 		std::map<std::string, Ref> notes;
 		for (auto t : s.tracks ())
 			for (auto p : midiParts (*t))
-				for (auto n : Session::children (p->po))
+				for (auto n : notesOf (p->po))
 					notes[idOf ("note_", n)] = {n, p->po};
 		auto get = [&] (const json& id) -> Ref& {
 			auto it = notes.find (id.is_string () ? id.get<std::string> () : "");
@@ -969,6 +1013,795 @@ json editTime (const json& args, const TimeMap& tm)
 			throw std::runtime_error ("action must be insert, delete or clear");
 		return json {{"action", action}, {"from", tm.format (from)}, {"to", tm.format (to)}};
 	});
+}
+
+//------------------------------------------------------------------------
+// Controller events (CC, pitch bend, aftertouch, poly pressure, program change)
+//------------------------------------------------------------------------
+namespace {
+
+struct CtlData
+{
+	Ev type = Ev::CC;
+	int controller = 0; // CC number, or pitch for poly pressure
+	int value = 0;      // CC 0..127, pitch bend -8192..8191, aftertouch/poly 0..127, program 0..127
+	int channel = 0;
+	double start = 0;   // seconds
+};
+
+const char* evName (Ev t)
+{
+	switch (t)
+	{
+		case Ev::CC: return "cc";
+		case Ev::PitchBend: return "pitchbend";
+		case Ev::Aftertouch: return "aftertouch";
+		case Ev::PolyPressure: return "poly_pressure";
+		case Ev::Program: return "program";
+		default: return "other";
+	}
+}
+
+Ev evFromName (const std::string& n)
+{
+	if (n == "cc") return Ev::CC;
+	if (n == "pitchbend") return Ev::PitchBend;
+	if (n == "aftertouch") return Ev::Aftertouch;
+	if (n == "poly_pressure") return Ev::PolyPressure;
+	if (n == "program") return Ev::Program;
+	throw std::runtime_error ("controller type must be cc, pitchbend, aftertouch, poly_pressure or program");
+}
+
+bool isController (Ev t) { return t == Ev::CC || t == Ev::PitchBend || t == Ev::Aftertouch || t == Ev::PolyPressure || t == Ev::Program; }
+
+// IMidiEvent data bytes: slot 6/7 = data1, slot 8/9 = data2 (verified per type via the ICurvePoint value)
+CtlData readCtl (FUnknown* po, FUnknown* ctx)
+{
+	CtlData d;
+	d.type = evType (po);
+	auto me = qiNoRef (po, kMidiEventIID);
+	if (!me)
+		throw std::runtime_error ("internal: event without MIDI event interface");
+	int d1 = vcall<uint16> (me, Slot::Pitch, ctx) & 0x7F;
+	int d2 = vcall<int32> (me, Slot::Velocity, ctx) & 0x7F;
+	d.channel = vcall<uint8> (me, Slot::Channel, ctx) & 0x0F;
+	switch (d.type)
+	{
+		case Ev::CC: d.controller = d1, d.value = d2; break;
+		case Ev::PitchBend: d.value = ((d2 << 7) | d1) - 8192; break;
+		case Ev::Aftertouch: d.value = d2; break;
+		case Ev::PolyPressure: d.controller = d1, d.value = d2; break;
+		case Ev::Program: d.value = d1; break;
+		default: break;
+	}
+	d.start = Session::start (po, ctx);
+	return d;
+}
+
+FUnknown* makeCtl (Session& s, FUnknown* partCtx, const CtlData& d)
+{
+	const TUID* cid = nullptr;
+	int d1 = 0, d2 = 0;
+	switch (d.type)
+	{
+		case Ev::CC: cid = &kMidiControllerCID, d1 = d.controller, d2 = std::clamp (d.value, 0, 127); break;
+		case Ev::PitchBend:
+		{
+			int v = std::clamp (d.value, -8192, 8191) + 8192;
+			cid = &kMidiPitchBendCID, d1 = v & 0x7F, d2 = v >> 7;
+			break;
+		}
+		case Ev::Aftertouch: cid = &kMidiAfterTouchCID, d2 = std::clamp (d.value, 0, 127); break;
+		case Ev::PolyPressure: cid = &kMidiPolyPressureCID, d1 = d.controller, d2 = std::clamp (d.value, 0, 127); break;
+		case Ev::Program: cid = &kMidiProgramCID, d1 = std::clamp (d.value, 0, 127); break;
+		default: throw std::runtime_error ("internal: not a controller type");
+	}
+	FUnknown* me = s.create (*cid);
+	vcall<int32> (me, Slot::SetPitch, partCtx, (int32)d1, (FUnknown*)nullptr);
+	vcall<int32> (me, Slot::SetVelocity, partCtx, (int32)d2, (FUnknown*)nullptr);
+	if (d.channel)
+		vcall<int32> (me, 5, partCtx, (int32)d.channel, (FUnknown*)nullptr);
+	auto po = qiNoRef (me, kProjectObject2IID);
+	vcall<int32> (po, Slot::SetStart, partCtx, d.start, (FUnknown*)nullptr);
+	vcall<int32> (po, Slot::SetEnd, partCtx, d.start, (FUnknown*)nullptr);
+	return me;
+}
+
+/** controller number for CC: number or common name */
+int ccNumber (const json& v)
+{
+	if (v.is_number ())
+		return std::clamp (v.get<int> (), 0, 127);
+	static const std::map<std::string, int> names = {
+	    {"modulation", 1}, {"mod", 1}, {"breath", 2}, {"foot", 4}, {"portamento_time", 5}, {"volume", 7}, {"balance", 8},
+	    {"pan", 10}, {"expression", 11}, {"sustain", 64}, {"portamento", 65}, {"sostenuto", 66}, {"soft", 67},
+	    {"resonance", 71}, {"release", 72}, {"attack", 73}, {"cutoff", 74}, {"brightness", 74}};
+	std::string n = v.is_string () ? v.get<std::string> () : "";
+	for (auto& c : n)
+		c = (char)tolower ((unsigned char)c);
+	auto it = names.find (n);
+	if (it == names.end ())
+		throw std::runtime_error ("unknown controller '" + n + "' (give a number 0-127 or modulation, volume, pan, expression, sustain, cutoff, ...)");
+	return it->second;
+}
+
+bool ctlMatches (const CtlData& d, Ev type, int controller)
+{
+	return d.type == type && ((type != Ev::CC && type != Ev::PolyPressure) || controller < 0 || d.controller == controller);
+}
+
+} // namespace
+
+json getControllers (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e18;
+		double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
+		double anchor = args.contains ("from") ? tm.secondsToBeats (from) : 0.0;
+		bool filterType = args.contains ("type");
+		Ev type = filterType ? evFromName (args["type"].get<std::string> ()) : Ev::Other;
+		int controller = args.contains ("controller") ? ccNumber (args["controller"]) : -1;
+		std::vector<std::pair<CtlData, json>> rows;
+		std::map<std::string, int> lanes;
+		for (auto p : midiParts (t))
+		{
+			auto pctx = s.context (p->po);
+			for (auto c : Session::children (p->po))
+			{
+				if (!isController (evType (c)))
+					continue;
+				auto d = readCtl (c, pctx);
+				if (d.start < from || d.start >= to)
+					continue;
+				if (filterType && !ctlMatches (d, type, controller))
+					continue;
+				json j = {{"id", idOf ("ctl_", c)},
+				          {"type", evName (d.type)},
+				          {"pos", tm.format (d.start)},
+				          {"start", std::round ((tm.secondsToBeats (d.start) - anchor) * 1000.0) / 1000.0},
+				          {"value", d.value},
+				          {"channel", d.channel + 1}};
+				std::string lane = evName (d.type);
+				if (d.type == Ev::CC || d.type == Ev::PolyPressure)
+				{
+					j["controller"] = d.controller;
+					lane += " " + std::to_string (d.controller);
+				}
+				lanes[lane]++;
+				rows.push_back ({d, j});
+			}
+		}
+		std::sort (rows.begin (), rows.end (), [] (auto& a, auto& b) { return a.first.start < b.first.start; });
+		json events = json::array ();
+		for (auto& r : rows)
+			events.push_back (r.second);
+		return json {{"track", Session::name (t.po)},
+		             {"anchor", args.contains ("from") ? tm.format (from) : "1.1.1.0"},
+		             {"lanes", lanes},
+		             {"count", events.size ()},
+		             {"events", events}};
+	});
+}
+
+json writeControllers (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		requireMidiTrack (t);
+		double startS = tm.parsePosition (args.value ("start", json (1)));
+		double startB = tm.secondsToBeats (startS);
+		std::string mode = args.value ("mode", "add");
+		if (mode != "add" && mode != "replace")
+			throw std::runtime_error ("mode must be 'add' or 'replace'");
+
+		std::vector<CtlData> out;
+		std::vector<std::pair<Ev, int>> lanes; // what replace clears
+		auto lane = [&] (Ev type, int ctl) {
+			for (auto& l : lanes)
+				if (l.first == type && l.second == ctl)
+					return;
+			lanes.push_back ({type, ctl});
+		};
+		auto parseOne = [&] (const json& e, CtlData& d) {
+			d.type = evFromName (e.value ("type", "cc"));
+			if (d.type == Ev::CC)
+				d.controller = ccNumber (e.value ("controller", json ()));
+			else if (d.type == Ev::PolyPressure)
+				d.controller = parsePitch (e.value ("pitch", json ()));
+			d.channel = std::clamp ((int)num (e.value ("channel", json (1)), 1) - 1, 0, 15);
+		};
+		double maxB = startB;
+		for (auto& e : args.value ("events", json::array ()))
+		{
+			CtlData d;
+			parseOne (e, d);
+			d.value = (int)std::lround (num (e.value ("value", json ()), 0));
+			double b = e.contains ("pos") ? tm.secondsToBeats (tm.parsePosition (e["pos"])) : startB + num (e.value ("start", json (0)), 0);
+			d.start = tm.beatsToSeconds (b);
+			maxB = std::max (maxB, b);
+			lane (d.type, d.controller);
+			out.push_back (d);
+		}
+		for (auto& r : args.value ("ramps", json::array ()))
+		{
+			CtlData proto;
+			parseOne (r, proto);
+			double b0 = r.contains ("pos") ? tm.secondsToBeats (tm.parsePosition (r["pos"])) : startB + num (r.value ("start", json (0)), 0);
+			double len = num (r.value ("length", json (4)), 4);
+			double step = num (r.value ("resolution", json (0.25)), 0.25);
+			double v0 = num (r.value ("from_value", json ()), 0), v1 = num (r.value ("to_value", json ()), 0);
+			std::string curve = r.value ("curve", "linear");
+			if (len <= 0 || step <= 0)
+				throw std::runtime_error ("ramp length and resolution must be > 0 beats");
+			int n = (int)std::ceil (len / step - 1e-9);
+			if (n > 4096)
+				throw std::runtime_error ("ramp has too many points; use a coarser resolution");
+			int last = INT32_MIN;
+			for (int i = 0; i <= n; ++i)
+			{
+				double x = std::min (1.0, i * step / len);
+				double y = curve == "exponential" ? x * x : curve == "logarithmic" ? std::sqrt (x) : curve == "sine" ? 0.5 - 0.5 * std::cos (M_PI * x) : x;
+				CtlData d = proto;
+				d.value = (int)std::lround (v0 + (v1 - v0) * y);
+				if (d.value == last && i != n)
+					continue; // skip repeated values
+				last = d.value;
+				d.start = tm.beatsToSeconds (b0 + std::min (len, i * step));
+				out.push_back (d);
+			}
+			maxB = std::max (maxB, b0 + len);
+			lane (proto.type, proto.controller);
+		}
+		for (auto& c : args.value ("clear", json::array ()))
+		{
+			Ev type = evFromName (c.value ("type", "cc"));
+			int ctl = -1;
+			if (type == Ev::CC && c.contains ("controller"))
+				ctl = ccNumber (c["controller"]);
+			lane (type, ctl);
+		}
+		if (out.empty () && mode != "replace")
+			throw std::runtime_error ("nothing to write: give events or ramps (or mode replace with clear)");
+
+		double rangeEndB = args.contains ("length") ? startB + num (args["length"], 0) : std::max (maxB + 1e-6, startB + 1e-6);
+		if (mode == "replace" && !args.contains ("length") && out.empty ())
+			throw std::runtime_error ("give 'length' for the range to clear");
+		double rangeEndS = tm.beatsToSeconds (rangeEndB);
+		auto tctx = s.context (t.po);
+		bool created = false;
+		FUnknown* part = nullptr;
+		if (out.empty ())
+		{ // only clearing: use the parts that overlap
+			for (auto p : midiParts (t))
+				if (Session::start (p->po, tctx) < rangeEndS && Session::end (p->po, tctx) > startS)
+				{
+					part = p->po;
+					break;
+				}
+			if (!part)
+				return json {{"track", Session::name (t.po)}, {"added", 0}, {"removed", 0}};
+		}
+		else
+			part = targetPart (s, t, startS, std::max (rangeEndB, maxB + 1e-3), tm, created);
+		auto pctx = s.context (part);
+		Edit e (s);
+		double needEndB = std::max (rangeEndB, maxB + 1e-3);
+		if (!out.empty () && Session::end (part, tctx) < tm.beatsToSeconds (needEndB) - 1e-9)
+			e.setEnd (part, tctx, tm.beatsToSeconds (tm.barStartBeats (needEndB - 1e-6) + tm.barLengthBeats (needEndB - 1e-6)));
+		int removed = 0;
+		if (mode == "replace")
+			for (auto p : midiParts (t))
+			{
+				auto ctx2 = s.context (p->po);
+				for (auto c : Session::children (p->po))
+				{
+					if (!isController (evType (c)))
+						continue;
+					auto d = readCtl (c, ctx2);
+					if (d.start < startS - 1e-9 || d.start >= rangeEndS - 1e-9)
+						continue;
+					for (auto& l : lanes)
+						if (ctlMatches (d, l.first, l.second))
+						{
+							e.remove (ctx2, c);
+							++removed;
+							break;
+						}
+				}
+			}
+		for (auto& d : out)
+			e.insert (pctx, makeCtl (s, pctx, d));
+		e.commit (mode == "replace" ? "MCP: Controller ersetzen" : "MCP: Controller schreiben");
+		return json {{"track", Session::name (t.po)},
+		             {"part_id", idOf ("prt_", part)},
+		             {"part_created", created},
+		             {"range", {tm.format (startS), tm.format (rangeEndS)}},
+		             {"added", out.size ()},
+		             {"removed", removed}};
+	});
+}
+
+//------------------------------------------------------------------------
+// Timing: quantize and humanize
+//------------------------------------------------------------------------
+namespace {
+
+/** grid in beats: "1/16", "1/8T" (triplet), "1/8." (dotted), or a number of beats */
+double parseGrid (const json& g)
+{
+	if (g.is_number ())
+	{
+		double v = g.get<double> ();
+		if (v <= 0)
+			throw std::runtime_error ("grid must be > 0 beats");
+		return v;
+	}
+	std::string s = g.is_string () ? g.get<std::string> () : "1/16";
+	double mult = 1;
+	if (!s.empty () && (s.back () == 'T' || s.back () == 't'))
+		mult = 2.0 / 3.0, s.pop_back ();
+	else if (!s.empty () && s.back () == '.')
+		mult = 1.5, s.pop_back ();
+	auto slash = s.find ('/');
+	if (slash == std::string::npos)
+		throw std::runtime_error ("grid like \"1/16\", \"1/8T\", \"1/8.\" or a number of beats");
+	double den = atof (s.c_str () + slash + 1), numr = atof (s.substr (0, slash).c_str ());
+	if (den <= 0 || numr <= 0)
+		throw std::runtime_error ("bad grid '" + g.dump () + "'");
+	return 4.0 * numr / den * mult;
+}
+
+/** deterministic pseudo-random numbers in [-1, 1] with a bell-shaped distribution */
+struct Rng
+{
+	uint64_t x;
+	explicit Rng (uint64_t seed) : x (seed * 0x9E3779B97F4A7C15ull + 1) {}
+	double uni ()
+	{
+		x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+		return (x >> 11) * (1.0 / 9007199254740992.0);
+	}
+	double bell () { return (uni () + uni () + uni () - 1.5) / 1.5; }
+};
+
+struct NoteRef
+{
+	FUnknown* note;
+	FUnknown* part;
+	NoteData d;
+};
+
+std::vector<NoteRef> notesInRange (Session& s, Node& t, const json& args, const TimeMap& tm)
+{
+	double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e18;
+	double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
+	std::set<int> pitches;
+	for (auto& p : args.value ("pitches", json::array ()))
+		pitches.insert (parsePitch (p));
+	std::vector<NoteRef> v;
+	for (auto p : midiParts (t))
+	{
+		auto pctx = s.context (p->po);
+		for (auto n : notesOf (p->po))
+		{
+			auto d = readNote (n, pctx);
+			if (d.start >= from - 1e-9 && d.start < to - 1e-9 && (pitches.empty () || pitches.count (d.pitch)))
+				v.push_back ({n, p->po, d});
+		}
+	}
+	return v;
+}
+
+/** replaces notes whose data changed; one undo step */
+json applyNoteChanges (Session& s, std::vector<NoteRef>& notes, const std::vector<NoteData>& changed, const char* label)
+{
+	Edit e (s);
+	int moved = 0;
+	for (size_t i = 0; i < notes.size (); ++i)
+	{
+		auto& a = notes[i].d;
+		auto& b = changed[i];
+		if (std::fabs (a.start - b.start) < 1e-7 && std::fabs (a.end - b.end) < 1e-7 && a.velocity == b.velocity)
+			continue;
+		auto pctx = s.context (notes[i].part);
+		if (std::fabs (a.start - b.start) < 1e-7 && std::fabs (a.end - b.end) < 1e-7)
+			e.setVelocity (qiNoRef (notes[i].note, kMidiEventIID), pctx, b.velocity);
+		else
+		{
+			e.remove (pctx, notes[i].note);
+			e.insert (pctx, makeNote (s, pctx, b));
+		}
+		++moved;
+	}
+	e.commit (label);
+	return json {{"notes", notes.size ()}, {"changed", moved}, {"note_ids_changed", moved > 0}};
+}
+
+} // namespace
+
+json quantizeNotes (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		requireMidiTrack (t);
+		double grid = parseGrid (args.value ("grid", json ("1/16")));
+		double strength = std::clamp (num (args.value ("strength", json (1)), 1), 0.0, 1.0);
+		double swing = std::clamp (num (args.value ("swing", json (0)), 0), 0.0, 1.0);
+		bool ends = args.value ("ends", false);
+		auto notes = notesInRange (s, t, args, tm);
+		std::vector<NoteData> out;
+		for (auto& n : notes)
+		{
+			NoteData d = n.d;
+			double sb = tm.secondsToBeats (d.start), eb = tm.secondsToBeats (d.end);
+			double bar = tm.barStartBeats (sb + 1e-9);
+			double k = std::round ((sb - bar) / grid);
+			double target = bar + k * grid;
+			if (swing > 0 && ((long long)k & 1))
+				target += swing * grid / 3.0; // 100 % = triplet feel
+			double ns = sb + strength * (target - sb);
+			double ne = ns + (eb - sb);
+			if (ends)
+			{
+				double len = std::max (grid, std::round ((eb - sb) / grid) * grid);
+				ne = ns + (eb - sb) + strength * (len - (eb - sb));
+			}
+			d.start = tm.beatsToSeconds (ns);
+			d.end = tm.beatsToSeconds (ne);
+			out.push_back (d);
+		}
+		json r = applyNoteChanges (s, notes, out, "MCP: Quantisieren");
+		r["grid_beats"] = grid;
+		return r;
+	});
+}
+
+json humanizeNotes (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		requireMidiTrack (t);
+		double timingMs = std::max (0.0, num (args.value ("timing_ms", json (10)), 10));
+		double velAmt = std::max (0.0, num (args.value ("velocity", json (8)), 8));
+		double lenPct = std::clamp (num (args.value ("length_pct", json (0)), 0), 0.0, 50.0);
+		Rng rng ((uint64_t)num (args.value ("seed", json (1)), 1));
+		auto notes = notesInRange (s, t, args, tm);
+		std::vector<NoteData> out;
+		for (auto& n : notes)
+		{
+			NoteData d = n.d;
+			double len = d.end - d.start;
+			double dt = rng.bell () * timingMs / 1000.0;
+			d.start = std::max (0.0, d.start + dt);
+			len *= 1.0 + rng.bell () * lenPct / 100.0;
+			d.end = d.start + std::max (0.005, len);
+			d.velocity = std::clamp ((int)std::lround (d.velocity + rng.bell () * velAmt), 1, 127);
+			out.push_back (d);
+		}
+		(void)tm;
+		return applyNoteChanges (s, notes, out, "MCP: Humanisieren");
+	});
+}
+
+//------------------------------------------------------------------------
+// Mixer: a track's channel strip (volume, pan, mute, solo)
+//------------------------------------------------------------------------
+namespace {
+
+namespace MixSlot {
+// ITrack
+constexpr int Channel = 7;
+// IController
+constexpr int Lookup = 4; // (const char* name) -> Binding::Value* (owned by the channel)
+// Binding::Value (primary vtable)
+constexpr int SetValue = 29, GetValue = 30, GetNormalized = 36, SetNormalized = 37;
+// VSTVolumeValue
+constexpr int GetGain = 116, SetGain = 118;
+} // namespace MixSlot
+
+struct Strip
+{
+	void* volume = nullptr; // VSTVolumeValue
+	void* pan = nullptr;    // VstParamValue, normalized 0..1 (0.5 = centre)
+	void* mute = nullptr;
+	void* solo = nullptr;
+};
+
+/** Channel strip values of a track, or false when the track has no audio channel (MIDI, folder, marker ...). */
+bool stripOf (Node& t, Strip& out)
+{
+	if (t.kind != Kind::Track)
+		return false;
+	void* itrack = Introspect::subobject (t.po, "Steinberg::ITrack");
+	if (!itrack)
+		return false;
+	void* ch = vcall<void*> (itrack, MixSlot::Channel);
+	if (!ch)
+		return false;
+	std::string cls = Introspect::className (ch);
+	for (auto& c : cls)
+		c = (char)tolower ((unsigned char)c);
+	if (cls.find ("vst") == std::string::npos || cls.find ("channel") == std::string::npos)
+		return false; // only VST audio/instrument/group channels have these values
+	void* ctl = Introspect::subobject (ch, "Steinberg::IController");
+	if (!ctl)
+		return false;
+	auto look = [&] (const char* n, const char* wantCls) -> void* {
+		void* v = vcall<void*> (ctl, MixSlot::Lookup, n);
+		if (v && wantCls && Introspect::className (v).find (wantCls) == std::string::npos)
+			return nullptr;
+		return v;
+	};
+	out.volume = look ("volume", "VSTVolumeValue");
+	out.pan = look ("panner/PanPosCenterX", "VstParamValue");
+	out.mute = look ("mute", nullptr);
+	out.solo = look ("solo", nullptr);
+	return out.volume != nullptr;
+}
+
+double gainToDb (double g) { return g <= 1e-6 ? -INFINITY : 20.0 * std::log10 (g); }
+double round1 (double v) { return std::round (v * 10.0) / 10.0; }
+
+json stripJson (Node& t, const Strip& st)
+{
+	json j = {{"track", Session::name (t.po)}, {"id", idOf ("trk_", t.po)}};
+	double db = gainToDb (vcall<float> (st.volume, MixSlot::GetGain));
+	j["volume_db"] = std::isfinite (db) ? json (round1 (db)) : json ("-inf");
+	if (st.pan)
+		j["pan"] = std::round ((vcall<float> (st.pan, MixSlot::GetNormalized) - 0.5) * 200.0);
+	if (st.mute)
+		j["mute"] = vcall<int32> (st.mute, MixSlot::GetValue) != 0;
+	if (st.solo)
+		j["solo"] = vcall<int32> (st.solo, MixSlot::GetValue) != 0;
+	return j;
+}
+
+} // namespace
+
+json getMixer (const json& args)
+{
+	return run ([&] {
+		Session s;
+		std::vector<Node*> sel;
+		if (args.contains ("track"))
+			sel.push_back (&s.track (args["track"]));
+		else
+			sel = s.tracks ();
+		json channels = json::array ();
+		json without = json::array ();
+		for (auto t : sel)
+		{
+			Strip st;
+			if (stripOf (*t, st))
+				channels.push_back (stripJson (*t, st));
+			else if (t->kind == Kind::Track)
+				without.push_back (Session::name (t->po));
+		}
+		json out = {{"channels", channels}};
+		if (!without.empty ())
+			out["no_audio_channel"] = without;
+		return out;
+	});
+}
+
+json setMixer (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		Strip st;
+		if (!stripOf (t, st))
+			throw std::runtime_error ("track '" + Session::name (t.po) + "' has no audio mixer channel (MIDI tracks: use write_controllers with volume/pan)");
+		if (args.contains ("volume_db"))
+		{
+			const json& v = args["volume_db"];
+			double db = v.is_string () ? -INFINITY : v.get<double> ();
+			if (db > 6.0)
+				throw std::runtime_error ("volume_db: at most +6 dB");
+			float gain = (!std::isfinite (db) || db <= -120.0) ? 0.0f : (float)std::pow (10.0, db / 20.0);
+			vcall<void> (st.volume, MixSlot::SetGain, gain);
+		}
+		if (args.contains ("pan"))
+		{
+			if (!st.pan)
+				throw std::runtime_error ("this channel has no stereo panner");
+			double p = std::clamp (args["pan"].get<double> (), -100.0, 100.0);
+			vcall<void> (st.pan, MixSlot::SetNormalized, (float)(0.5 + p / 200.0));
+		}
+		if (args.contains ("mute") && st.mute)
+			vcall<void> (st.mute, MixSlot::SetValue, (int32)(args["mute"].get<bool> () ? 1 : 0));
+		if (args.contains ("solo") && st.solo)
+			vcall<void> (st.solo, MixSlot::SetValue, (int32)(args["solo"].get<bool> () ? 1 : 0));
+		return stripJson (t, st);
+	});
+}
+
+//------------------------------------------------------------------------
+// Markers (position markers and cycle markers on the marker track)
+//------------------------------------------------------------------------
+namespace {
+
+const TUID kMarkerCID = INLINE_UID (0x0499AB46, 0x4C5F463D, 0x9BAF00E7, 0x04B52D35);      // MMarkerEvent
+const TUID kRangeMarkerCID = INLINE_UID (0xB52FC642, 0xAA6F4D32, 0xAFA27CE2, 0x72C1F81B); // MRangeMarkerEvent
+constexpr int kMarkerTrackSlot = 12; // IProject4: the marker track used for new markers
+
+bool endsWith (const std::string& s, const char* suf)
+{
+	size_t n = strlen (suf);
+	return s.size () >= n && s.compare (s.size () - n, n, suf) == 0;
+}
+
+/** The visible marker track; created (own undo step) when create is set and there is none. */
+Node* markerTrack (Session& s, bool create)
+{
+	for (auto t : s.tracks ())
+		if (endsWith (t->cls, "MMarkerTrackEvent"))
+			return t;
+	if (!create)
+		return nullptr;
+	FUnknown* trk = vcall<FUnknown*> (s.project, Slot::CreateTrack, "marker");
+	if (!trk)
+		throw std::runtime_error ("Cubase could not create a marker track");
+	Edit e (s);
+	e.insert (s.context (nullptr), trk);
+	e.commit ("MCP: Markerspur anlegen");
+	s.root = Node {};
+	s.root.po = s.rootPO;
+	s.root.cls = "MRoot";
+	s.build (s.root, 0);
+	for (auto t : s.tracks ())
+		if (endsWith (t->cls, "MMarkerTrackEvent"))
+			return t;
+	throw std::runtime_error ("internal: new marker track not found");
+}
+
+json markerJson (FUnknown* m, FUnknown* ctx, const TimeMap& tm)
+{
+	std::string cls = Introspect::className (m);
+	bool cycle = endsWith (cls, "MRangeMarkerEvent");
+	json j = {{"id", idOf ("mrk_", m)}, {"name", Session::name (m)}, {"type", cycle ? "cycle" : "position"},
+	          {"pos", tm.format (Session::start (m, ctx))}};
+	if (cycle)
+	{
+		j["end"] = tm.format (Session::end (m, ctx));
+		j["bars"] = std::round ((tm.secondsToBeats (Session::end (m, ctx)) - tm.secondsToBeats (Session::start (m, ctx))) /
+		                        tm.barLengthBeats (tm.secondsToBeats (Session::start (m, ctx))) * 100.0) / 100.0;
+	}
+	return j;
+}
+
+std::vector<FUnknown*> markersOf (Node& mt)
+{
+	std::vector<FUnknown*> v;
+	for (auto c : Session::children (mt.po))
+	{
+		std::string cls = Introspect::className (c);
+		if (endsWith (cls, "MMarkerEvent") || endsWith (cls, "MRangeMarkerEvent"))
+			v.push_back (c);
+	}
+	return v;
+}
+
+} // namespace
+
+json getMarkers (const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node* mt = markerTrack (s, false);
+		json list = json::array ();
+		if (mt)
+		{
+			auto ctx = s.context (mt->po);
+			std::vector<std::pair<double, json>> rows;
+			for (auto m : markersOf (*mt))
+				rows.push_back ({Session::start (m, ctx), markerJson (m, ctx, tm)});
+			std::sort (rows.begin (), rows.end (), [] (auto& a, auto& b) { return a.first < b.first; });
+			for (auto& r : rows)
+				list.push_back (r.second);
+		}
+		json out = {{"markers", list}};
+		if (!mt)
+			out["note"] = "the project has no marker track yet; write_markers creates one";
+		return out;
+	});
+}
+
+json writeMarkers (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node* mt = markerTrack (s, args.contains ("add") && !args["add"].empty ());
+		if (!mt)
+			throw std::runtime_error ("the project has no marker track");
+		auto ctx = s.context (mt->po);
+		auto byId = [&] (const std::string& id) -> FUnknown* {
+			for (auto m : markersOf (*mt))
+				if (idOf ("mrk_", m) == id)
+					return m;
+			throw std::runtime_error ("no marker '" + id + "' (ids come from get_markers)");
+		};
+		Edit e (s);
+		json added = json::array ();
+		int updated = 0, deleted = 0;
+		for (auto& d : args.value ("delete", json::array ()))
+			e.remove (ctx, byId (d.get<std::string> ())), ++deleted;
+		for (auto& u : args.value ("update", json::array ()))
+		{
+			FUnknown* m = byId (u.value ("id", ""));
+			bool cycle = endsWith (Introspect::className (m), "MRangeMarkerEvent");
+			if (u.contains ("end") && !cycle)
+				throw std::runtime_error ("'end' only applies to cycle markers");
+			double ns = u.contains ("pos") ? tm.parsePosition (u["pos"]) : Session::start (m, ctx);
+			if (u.contains ("pos"))
+				e.setStart (m, ctx, ns); // moves the whole marker (a cycle marker keeps its length)
+			if (u.contains ("end"))
+			{
+				double ne = tm.parsePosition (u["end"]);
+				if (ne <= ns)
+					throw std::runtime_error ("'end' must be after the marker start");
+				e.setEnd (m, ctx, ne);
+			}
+			if (u.contains ("name"))
+				e.setName (m, ctx, u["name"].get<std::string> ());
+			++updated;
+		}
+		for (auto& a : args.value ("add", json::array ()))
+		{
+			bool cycle = a.contains ("end");
+			double st = tm.parsePosition (a.value ("pos", json ()));
+			FUnknown* obj = s.create (cycle ? kRangeMarkerCID : kMarkerCID);
+			FUnknown* po = qiNoRef (obj, kProjectObject2IID);
+			if (!po)
+				throw std::runtime_error ("internal: marker has no project object interface");
+			vcall<int32> (po, Slot::SetStart, ctx, st, (FUnknown*)nullptr); // start first: setStart moves the whole range
+			if (cycle)
+			{
+				double en = tm.parsePosition (a["end"]);
+				if (en <= st)
+					throw std::runtime_error ("cycle marker: 'end' must be after 'pos'");
+				vcall<int32> (po, Slot::SetEnd, ctx, en, (FUnknown*)nullptr);
+			}
+			if (a.contains ("name"))
+			{
+				auto u = utf16 (a["name"].get<std::string> ());
+				vcall<int32> (po, Slot::SetName, ctx, u.c_str (), (FUnknown*)nullptr);
+			}
+			e.insert (ctx, obj);
+			added.push_back (markerJson (po, ctx, tm));
+		}
+		e.commit ("MCP: Marker");
+		return json {{"added", added}, {"updated", updated}, {"deleted", deleted}};
+	});
+}
+
+/** Start/end (seconds) of a marker by name: cycle markers give a range, position markers a point. */
+bool findMarker (const std::string& name, double& start, double& end)
+{
+	bool found = false;
+	std::string err;
+	Introspect::runGuarded ([&] {
+		Session s;
+		Node* mt = markerTrack (s, false);
+		if (!mt)
+			return;
+		auto ctx = s.context (mt->po);
+		auto lower = [] (std::string x) { for (auto& c : x) c = (char)tolower ((unsigned char)c); return x; };
+		for (auto m : markersOf (*mt))
+			if (lower (Session::name (m)) == lower (name))
+			{
+				start = Session::start (m, ctx);
+				end = endsWith (Introspect::className (m), "MRangeMarkerEvent") ? Session::end (m, ctx) : start;
+				found = true;
+				return;
+			}
+	}, err);
+	return found;
 }
 
 } // namespace CubaseMcp::ProjectApi

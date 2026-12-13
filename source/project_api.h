@@ -47,6 +47,16 @@ nlohmann::json editNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json addTrack (const nlohmann::json& args);
 nlohmann::json updateTrack (const nlohmann::json& args);
 nlohmann::json editTime (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json getControllers (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json writeControllers (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json humanizeNotes (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json getMixer (const nlohmann::json& args);
+nlohmann::json setMixer (const nlohmann::json& args);
+nlohmann::json getMarkers (const TimeMap& tm);
+nlohmann::json writeMarkers (const nlohmann::json& args, const TimeMap& tm);
+/** Range of a marker by name (case-insensitive): cycle marker -> [start, end), position marker -> start == end. */
+bool findMarker (const std::string& name, double& startSeconds, double& endSeconds);
 
 /** MIDI note number <-> name (Cubase convention: C3 = 60). */
 std::string noteName (int pitch);
