@@ -1500,9 +1500,24 @@ constexpr int Channel = 7;
 constexpr int Lookup = 4; // (const char* name) -> Binding::Value* (owned by the channel)
 // Binding::Value (primary vtable)
 constexpr int SetValue = 29, GetValue = 30, GetNormalized = 36, SetNormalized = 37;
+// Binding::Value edit protocol, as a UI control drives it
+constexpr int PerformEdit = 50, BeginEdit = 51, EndEdit = 52;
 // VSTVolumeValue
 constexpr int GetGain = 116, SetGain = 118;
 } // namespace MixSlot
+
+/** Set a Binding value the way a UI control does: beginEdit, set, performEdit, endEdit.
+ *  The setters alone only change the model; performEdit is what hands the value to its
+ *  owner (audio engine, plug-in, automation state). Without it a mute lights the button
+ *  but stays inaudible. */
+template <typename T>
+void editValue (void* v, int setSlot, T value)
+{
+	vcall<void> (v, MixSlot::BeginEdit);
+	vcall<void> (v, setSlot, value);
+	vcall<void> (v, MixSlot::PerformEdit);
+	vcall<void> (v, MixSlot::EndEdit, (int32)0);
+}
 
 struct Strip
 {
@@ -1618,19 +1633,19 @@ json setMixer (const json& args)
 			if (db > 6.0)
 				throw std::runtime_error ("volume_db: at most +6 dB");
 			float gain = (!std::isfinite (db) || db <= -120.0) ? 0.0f : (float)std::pow (10.0, db / 20.0);
-			vcall<void> (st.volume, MixSlot::SetGain, gain);
+			editValue (st.volume, MixSlot::SetGain, gain);
 		}
 		if (args.contains ("pan"))
 		{
 			if (!st.pan)
 				throw std::runtime_error ("this channel has no stereo panner");
 			double p = std::clamp (args["pan"].get<double> (), -100.0, 100.0);
-			vcall<void> (st.pan, MixSlot::SetNormalized, (float)(0.5 + p / 200.0));
+			editValue (st.pan, MixSlot::SetNormalized, (float)(0.5 + p / 200.0));
 		}
 		if (args.contains ("mute") && st.mute)
-			vcall<void> (st.mute, MixSlot::SetValue, (int32)(args["mute"].get<bool> () ? 1 : 0));
+			editValue (st.mute, MixSlot::SetValue, (int32)(args["mute"].get<bool> () ? 1 : 0));
 		if (args.contains ("solo") && st.solo)
-			vcall<void> (st.solo, MixSlot::SetValue, (int32)(args["solo"].get<bool> () ? 1 : 0));
+			editValue (st.solo, MixSlot::SetValue, (int32)(args["solo"].get<bool> () ? 1 : 0));
 		return stripJson (t, st);
 	});
 }
@@ -1922,7 +1937,7 @@ json setInsert (const json& args)
 			void* b = lookupValue (ctl, "inserts:slot" + std::to_string (slot) + ":bypass", nullptr);
 			if (!b)
 				throw std::runtime_error ("slot has no bypass switch");
-			vcall<void> (b, MixSlot::SetValue, (int32)(args["bypass"].get<bool> () ? 1 : 0));
+			editValue (b, MixSlot::SetValue, (int32)(args["bypass"].get<bool> () ? 1 : 0));
 		}
 		return json {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}};
 	});
@@ -1981,7 +1996,7 @@ json setPluginParams (const json& args)
 			if (!p)
 				throw std::runtime_error ("no parameter " + c.dump () + " (see get_plugin_params)");
 			if (c.contains ("normalized"))
-				vcall<void> (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
+				editValue (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
 			else if (c.contains ("value"))
 			{
 				std::string v = c["value"].is_string () ? c["value"].get<std::string> () : c["value"].dump ();
@@ -2007,7 +2022,7 @@ std::string sendName (int slot, const char* what) { return "sends:slot" + std::t
 
 json sendJson (void* ctl, int slot, void* bus)
 {
-	json j = {{"slot", slot}, {"destination", valueString (bus)}};
+	json j = {{"slot", slot}, {"destination", vcall<int32> (bus, MixSlot::GetValue) != 0 ? json (valueString (bus)) : json (nullptr)}};
 	if (void* on = lookupValue (ctl, sendName (slot, "on"), nullptr))
 		j["on"] = vcall<int32> (on, MixSlot::GetValue) != 0;
 	if (void* vol = lookupValue (ctl, sendName (slot, "volume"), "VSTVolumeValue"))
@@ -2087,14 +2102,14 @@ json setSend (const json& args)
 			if (db > 6.0)
 				throw std::runtime_error ("volume_db: at most +6 dB");
 			if (vol)
-				vcall<void> (vol, MixSlot::SetGain, (!std::isfinite (db) || db <= -120.0) ? 0.0f : (float)std::pow (10.0, db / 20.0));
+				editValue (vol, MixSlot::SetGain, (!std::isfinite (db) || db <= -120.0) ? 0.0f : (float)std::pow (10.0, db / 20.0));
 		}
 		if (args.contains ("on"))
 			if (void* on = lookupValue (ctl, sendName (slot, "on"), nullptr))
-				vcall<void> (on, MixSlot::SetValue, (int32)(args["on"].get<bool> () ? 1 : 0));
+				editValue (on, MixSlot::SetValue, (int32)(args["on"].get<bool> () ? 1 : 0));
 		if (args.contains ("pre_fader"))
 			if (void* pp = lookupValue (ctl, sendName (slot, "prePost"), nullptr))
-				vcall<void> (pp, MixSlot::SetValue, (int32)(args["pre_fader"].get<bool> () ? 1 : 0));
+				editValue (pp, MixSlot::SetValue, (int32)(args["pre_fader"].get<bool> () ? 1 : 0));
 		return json {{"track", Session::name (t->po)}, {"send", sendJson (ctl, slot, bus)}};
 	});
 }
@@ -2121,7 +2136,27 @@ struct AutoTarget
 	FUnknown* lane = nullptr;   // IProjectObject2 of the MAutomationTrackEvent (nullptr: none yet)
 	int kind = 0;               // 0 volume, 1 pan, 2 mute
 	Strip strip;
+	void* readEnable = nullptr; // channel's "readEnable" Binding value: the track's R button
 };
+
+/** Automation read state as the track's R button shows it. */
+bool readState (const AutoTarget& a)
+{
+	if (a.readEnable)
+		return vcall<int32> (a.readEnable, MixSlot::GetValue) != 0;
+	return vcall<int32> (a.automation, AutoSlot::IsRead) != 0;
+}
+
+/** Switch automation read like the R button: through the channel's readEnable value with
+ *  the edit protocol. Only that connects the lanes to playback; IAutomation::setRead alone
+ *  sets the flag but the engine keeps ignoring the curves. */
+void setReadState (const AutoTarget& a, bool on)
+{
+	if (a.readEnable)
+		editValue (a.readEnable, MixSlot::SetValue, (int32)(on ? 1 : 0));
+	else
+		vcall<int32> (a.automation, AutoSlot::SetRead, (int32)(on ? 1 : 0));
+}
 
 int kindOf (const std::string& p)
 {
@@ -2138,6 +2173,8 @@ AutoTarget autoTarget (Session& s, const json& args, bool create)
 	if (!stripOf (*a.track, a.strip))
 		throw std::runtime_error ("track '" + Session::name (a.track->po) + "' has no audio channel (MIDI tracks: use write_controllers)");
 	a.kind = kindOf (args.value ("param", "volume"));
+	if (void* ctl = channelController (*a.track))
+		a.readEnable = lookupValue (ctl, "readEnable", nullptr);
 	void* itrack = iface (a.track->po, "Steinberg::ITrack");
 	a.automation = vcall<void*> (itrack, AutoSlot::Automation);
 	if (!a.automation)
@@ -2215,7 +2252,7 @@ json getAutomation (const json& args, const TimeMap& tm)
 				pts.push_back ({{"id", idOf ("aut_", p.po)}, {"pos", tm.format (p.t)}, {"value", fromNorm (a, p.norm)},
 				                {"normalized", std::round (p.norm * 10000.0) / 10000.0}});
 		json out = {{"track", Session::name (a.track->po)}, {"param", args.value ("param", "volume")},
-		            {"read", vcall<int32> (a.automation, AutoSlot::IsRead) != 0}, {"points", pts}};
+		            {"read", readState (a)}, {"points", pts}};
 		if (a.lane)
 			out["lane"] = Session::name (a.lane);
 		return out;
@@ -2259,6 +2296,26 @@ json writeAutomation (const json& args, const TimeMap& tm)
 				pts.push_back ({tm.beatsToSeconds (t0 + x * len), v0 + (v1 - v0) * y});
 			}
 		}
+		if (pts.empty ())
+			throw std::runtime_error ("nothing to write: give points or ramps");
+		// An empty lane holds its first point's value back to the project start. Anchor the
+		// channel's current value at the start so the written shape only changes from its
+		// first point on (what Cubase does when you draw into an empty lane).
+		json anchor;
+		auto existing = pointsOf (s, a.lane);
+		double first = 1e18;
+		for (auto& p : pts)
+			first = std::min (first, p.first);
+		if (existing.empty () && first > 1e-6)
+		{
+			double n = a.kind == 0 ? std::clamp ((double)vcall<float> (a.strip.volume, AutoSlot::DbToPosition, (float)gainToDb (vcall<float> (a.strip.volume, MixSlot::GetGain))), 0.0, 1.0)
+			         : a.kind == 1 ? (a.strip.pan ? (double)vcall<float> (a.strip.pan, MixSlot::GetNormalized) : 0.5)
+			                       : (a.strip.mute && vcall<int32> (a.strip.mute, MixSlot::GetValue) != 0 ? 1.0 : 0.0);
+			if (a.kind == 0 && vcall<float> (a.strip.volume, MixSlot::GetGain) <= 0.0f)
+				n = 0.0;
+			pts.push_back ({0.0, n});
+			anchor = {{"pos", tm.format (0.0)}, {"value", fromNorm (a, n)}};
+		}
 		Edit e (s);
 		int removed = 0;
 		if (args.value ("mode", "add") == "replace")
@@ -2266,11 +2323,11 @@ json writeAutomation (const json& args, const TimeMap& tm)
 			double from = 1e18, to = -1e18;
 			for (auto& p : pts)
 				from = std::min (from, p.first), to = std::max (to, p.first);
-			bool halfOpen = args.contains ("to");
+			bool halfOpen = args.contains ("from") || args.contains ("to");
 			if (args.contains ("from"))
 				from = tm.parsePosition (args["from"]);
 			if (halfOpen)
-				to = tm.parsePosition (args["to"]);
+				to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
 			for (auto& p : pointsOf (s, a.lane))
 				if (p.t >= from - 1e-9 && (halfOpen ? p.t < to - 1e-9 : p.t <= to + 1e-9))
 					e.remove (ctx, p.po), ++removed;
@@ -2287,10 +2344,13 @@ json writeAutomation (const json& args, const TimeMap& tm)
 			e.insert (ctx, obj);
 		}
 		e.commit ("MCP: Automation");
-		if (args.value ("read", true))
-			vcall<int32> (a.automation, AutoSlot::SetRead, (int32)1);
-		return json {{"track", Session::name (a.track->po)}, {"lane", Session::name (a.lane)}, {"added", pts.size ()}, {"removed", removed},
-		             {"read", vcall<int32> (a.automation, AutoSlot::IsRead) != 0}};
+		if (args.contains ("read") || !readState (a))
+			setReadState (a, args.value ("read", true));
+		json out = {{"track", Session::name (a.track->po)}, {"lane", Session::name (a.lane)}, {"added", pts.size ()}, {"removed", removed},
+		            {"read", readState (a)}};
+		if (!anchor.is_null ())
+			out["anchor"] = anchor;
+		return out;
 	});
 }
 

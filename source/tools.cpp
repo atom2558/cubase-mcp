@@ -582,8 +582,10 @@ static std::vector<Tool> makeTools ()
 		              "Write automation",
 		              "Write automation points and ramps (fades, swells, pan sweeps) for a track's volume, pan or mute, in one "
 		              "undo step. Positions: 'pos', or 'start' beats after the top-level 'start'. mode 'replace' first removes "
-		              "the existing points between the first and last written point (or [from, to)). Switches automation "
-		              "read on (read: false to keep it off).",
+		              "the existing points between the first and last written point, or in [from, to) (from alone: to the "
+		              "end). On an empty lane the channel's current value is anchored at the project start, so the shape "
+		              "only takes effect from its first point. Switches the track's automation read (R) on so playback "
+		              "and export follow it (read: false switches it off).",
 		              obj ({{"track", kTrack},
 		                    {"param", oneOf ({"volume", "pan", "mute"}, "default volume")},
 		                    {"start", kPos},
@@ -592,7 +594,7 @@ static std::vector<Tool> makeTools ()
 		                    {"to", kPos},
 		                    {"points", {{"type", "array"}, {"items", point}}},
 		                    {"ramps", {{"type", "array"}, {"items", ramp}}},
-		                    {"read", boolean ("Switch automation read on (default true)")}},
+		                    {"read", boolean ("Track automation read (R): on by default")}},
 		                   {"track"}),
 		              {false, true, false},
 		              [] (const json& a) { return checked (P::writeAutomation (a, timeMap ())); }});
