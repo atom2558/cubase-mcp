@@ -468,17 +468,21 @@ static std::vector<Tool> makeTools ()
 
 	// --- insert effects ---------------------------------------------------
 	t.push_back ({"list_plugins",
-	              "List available effects",
-	              "Effect plug-ins that can be put into an insert slot, as \"Category/Name\" (e.g. \"Delay/StereoDelay\"), "
+	              "List available effects or instruments",
+	              "kind effect (default): plug-ins that can be put into an insert slot, as \"Category/Name\" (e.g. \"Delay/StereoDelay\"), "
 	              "exactly as Cubase offers them in the insert menu (instruments are not inserts). Optional 'filter' "
-	              "(substring, case-insensitive) such as \"reverb\", \"comp\" or \"EQ\".",
-	              obj ({{"filter", str ("Substring of category or name")}, {"track", kTrack}}),
+	              "(substring, case-insensitive) such as \"reverb\", \"comp\" or \"EQ\". kind instrument: VST instruments for "
+	              "set_instrument.",
+	              obj ({{"filter", str ("Substring of category or name")},
+	                    {"kind", oneOf ({"effect", "instrument"}, "default effect")},
+	                    {"track", kTrack}}),
 	              {true, false, true},
 	              [] (const json& a) { return checked (P::listPlugins (a)); }});
 
 	t.push_back ({"get_inserts",
 	              "Read a track's insert effects",
-	              "Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass.",
+	              "Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass; for "
+	              "instrument tracks also the loaded instrument.",
 	              obj ({{"track", kTrack}}, {"track"}),
 	              {true, false, true},
 	              [] (const json& a) { return checked (P::getInserts (a)); }});
@@ -495,6 +499,15 @@ static std::vector<Tool> makeTools ()
 	                   {"track", "slot"}),
 	              {false, true, true},
 	              [] (const json& a) { return checked (P::setInsert (a)); }});
+
+	t.push_back ({"set_instrument",
+	              "Load the instrument of an instrument track",
+	              "Load a VST instrument (name or \"Category/Name\" from list_plugins kind instrument) into an instrument "
+	              "track, or null to remove it (its settings are lost). Not an undo step.",
+	              obj ({{"track", kTrack}, {"plugin", {{"type", {"string", "null"}}, {"description", "Instrument name, or null"}}}},
+	                   {"track", "plugin"}),
+	              {false, true, true},
+	              [] (const json& a) { return checked (P::setInstrument (a)); }});
 
 	t.push_back ({"get_plugin_params",
 	              "Read effect parameters",
@@ -520,6 +533,27 @@ static std::vector<Tool> makeTools ()
 		              {false, false, true},
 		              [] (const json& a) { return checked (P::setPluginParams (a)); }});
 	}
+
+	t.push_back ({"get_sends",
+	              "Read a track's sends",
+	              "Used sends of a track's channel: slot, destination (FX channel or group), on, volume_db, pre_fader.",
+	              obj ({{"track", kTrack}}, {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getSends (a)); }});
+
+	t.push_back ({"set_send",
+	              "Route and level a send",
+	              "Set send 1-8 of a track: destination (name of an FX channel or group track, null to clear), volume_db, "
+	              "on, pre_fader. Only the given fields change; new sends start switched off, so pass on: true. Not an undo step.",
+	              obj ({{"track", kTrack},
+	                    {"slot", integer ("Send 1-8")},
+	                    {"destination", {{"type", {"string", "null"}}, {"description", "FX channel or group track name"}}},
+	                    {"volume_db", {{"type", {"number", "string"}}, {"description", "Send level in dB (at most +6)"}}},
+	                    {"on", boolean ("Send active")},
+	                    {"pre_fader", boolean ("Pre-fader send")}},
+	                   {"track", "slot"}),
+	              {false, false, true},
+	              [] (const json& a) { return checked (P::setSend (a)); }});
 
 	// --- automation ------------------------------------------------------
 	t.push_back ({"get_automation",

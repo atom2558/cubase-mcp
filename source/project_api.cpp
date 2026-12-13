@@ -1689,7 +1689,7 @@ void* effectType (void* ctl, int slot)
 struct MenuEntry { std::string path, name; int tag; };
 
 /** Effects offered by an insert slot's menu (exactly what the UI offers there: no instruments). */
-std::vector<MenuEntry> effectMenu (void* typeValue)
+std::vector<MenuEntry> menuEntries (void* typeValue)
 {
 	vcall<int64> (typeValue, FxSlot::PopulateMenu);
 	vcall<void> (typeValue, FxSlot::UpdateRange);
@@ -1702,6 +1702,7 @@ std::vector<MenuEntry> effectMenu (void* typeValue)
 			if (!item)
 				break;
 			std::string title = readU16 (vcall<const char16_t*> (item, FxSlot::Title));
+			title.erase (0, title.find_first_not_of (' '));
 			std::string cls = Introspect::className (item);
 			void* top = Introspect::subobject (item, cls);
 			if (cls.size () >= 5 && cls.compare (cls.size () - 5, 5, "UMenu") == 0)
@@ -1808,25 +1809,26 @@ json listPlugins (const json& args)
 {
 	return run ([&] {
 		Session s;
-		void* ctl = nullptr;
+		bool instruments = args.value ("kind", "effect") == "instrument";
+		auto typeOf = [&] (void* c) { return instruments ? lookupValue (c, "effectType", "VstEffectTypeValue") : effectType (c, 1); };
+		void* et = nullptr;
 		if (args.contains ("track"))
-			ctl = insertController (s, args);
+			et = typeOf (insertController (s, args));
 		else
 			for (auto t : s.tracks ())
-				if ((ctl = channelController (*t)))
-					break;
-		if (!ctl)
-			throw std::runtime_error ("needs a track with an audio channel to read the effect list (add an audio track first)");
-		void* et = effectType (ctl, 1);
+				if (void* c = channelController (*t))
+					if ((et = typeOf (c)))
+						break;
 		if (!et)
-			throw std::runtime_error ("internal: no insert slot");
+			throw std::runtime_error (instruments ? "needs an instrument track to read the instrument list (add_track type instrument)"
+			                                      : "needs a track with an audio channel to read the effect list (add an audio track first)");
 		std::string filter = lower (args.value ("filter", ""));
 		json list = json::array ();
 		std::set<std::string> seen;
-		for (auto& e : effectMenu (et))
+		for (auto& e : menuEntries (et))
 			if ((filter.empty () || lower (e.path).find (filter) != std::string::npos) && seen.insert (e.path).second)
 				list.push_back (e.path);
-		return json {{"count", list.size ()}, {"effects", list}};
+		return json {{"count", list.size ()}, {instruments ? "instruments" : "effects", list}};
 	});
 }
 
@@ -1836,7 +1838,42 @@ json getInserts (const json& args)
 		Session s;
 		Node* t = nullptr;
 		void* ctl = insertController (s, args, &t);
-		return json {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}};
+		json out = {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}};
+		if (void* inst = lookupValue (ctl, "effectType", "VstEffectTypeValue"))
+			out["instrument"] = vcall<int32> (inst, MixSlot::GetValue) > 0 ? json (valueString (inst)) : json (nullptr);
+		return out;
+	});
+}
+
+json setInstrument (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		void* et = lookupValue (ctl, "effectType", "VstEffectTypeValue");
+		if (!et || t->type != "instrument")
+			throw std::runtime_error ("track '" + Session::name (t->po) + "' is not an instrument track");
+		int value = 0;
+		if (args.contains ("plugin") && !args["plugin"].is_null () && args["plugin"] != "")
+		{
+			std::string want = lower (args["plugin"].get<std::string> ());
+			std::set<int> tags;
+			for (auto& e : menuEntries (et))
+				if (lower (e.path) == want || lower (e.name) == want)
+					tags.insert (e.tag);
+			if (tags.empty ())
+				throw std::runtime_error ("no instrument '" + args["plugin"].get<std::string> () + "' (see list_plugins kind instrument)");
+			if (tags.size () > 1)
+				throw std::runtime_error ("'" + args["plugin"].get<std::string> () + "' is ambiguous; use \"Category/Name\"");
+			value = *tags.begin ();
+		}
+		else
+			vcall<void> (et, FxSlot::UpdateRange);
+		vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
+		if (vcall<int32> (et, MixSlot::GetValue) != value)
+			throw std::runtime_error ("Cubase did not accept the instrument");
+		return json {{"track", Session::name (t->po)}, {"instrument", value ? json (valueString (et)) : json (nullptr)}};
 	});
 }
 
@@ -1857,7 +1894,7 @@ json setInsert (const json& args)
 			{
 				std::string want = lower (args["plugin"].get<std::string> ());
 				std::vector<MenuEntry> hits;
-				for (auto& e : effectMenu (et))
+				for (auto& e : menuEntries (et))
 					if (lower (e.path) == want || lower (e.name) == want)
 						hits.push_back (e);
 				if (hits.empty ())
@@ -1960,6 +1997,109 @@ json setPluginParams (const json& args)
 }
 
 //------------------------------------------------------------------------
+// Sends
+//------------------------------------------------------------------------
+namespace {
+
+constexpr int kMaxSends = 8;
+
+std::string sendName (int slot, const char* what) { return "sends:slot" + std::to_string (slot) + ":" + what; }
+
+json sendJson (void* ctl, int slot, void* bus)
+{
+	json j = {{"slot", slot}, {"destination", valueString (bus)}};
+	if (void* on = lookupValue (ctl, sendName (slot, "on"), nullptr))
+		j["on"] = vcall<int32> (on, MixSlot::GetValue) != 0;
+	if (void* vol = lookupValue (ctl, sendName (slot, "volume"), "VSTVolumeValue"))
+	{
+		double db = gainToDb (vcall<float> (vol, MixSlot::GetGain));
+		j["volume_db"] = std::isfinite (db) ? json (round1 (db)) : json ("-inf");
+	}
+	if (void* pp = lookupValue (ctl, sendName (slot, "prePost"), nullptr))
+		j["pre_fader"] = vcall<int32> (pp, MixSlot::GetValue) != 0;
+	return j;
+}
+
+} // namespace
+
+json getSends (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		json list = json::array ();
+		for (int n = 1; n <= kMaxSends; ++n)
+		{
+			void* bus = lookupValue (ctl, sendName (n, "outputBus"), "VSTBusValue");
+			if (!bus)
+				break;
+			if (vcall<int32> (bus, MixSlot::GetValue) != 0)
+				list.push_back (sendJson (ctl, n, bus));
+		}
+		return json {{"track", Session::name (t->po)}, {"sends", list}};
+	});
+}
+
+json setSend (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		int slot = args.value ("slot", 0);
+		if (slot < 1 || slot > kMaxSends)
+			throw std::runtime_error ("slot: 1.." + std::to_string (kMaxSends));
+		void* bus = lookupValue (ctl, sendName (slot, "outputBus"), "VSTBusValue");
+		if (!bus)
+			throw std::runtime_error ("this channel has no send " + std::to_string (slot));
+		if (args.contains ("destination"))
+		{
+			int value = 0;
+			if (!args["destination"].is_null () && args["destination"] != "")
+			{
+				std::string want = lower (args["destination"].get<std::string> ());
+				std::vector<MenuEntry> hits;
+				std::string offered;
+				for (auto& e : menuEntries (bus))
+				{
+					std::string n = lower (e.name);
+					size_t dash = n.find (" - ");
+					if (n == want || lower (e.path) == want || (dash != std::string::npos && n.substr (dash + 3) == want))
+						hits.push_back (e);
+					offered += (offered.empty () ? "" : ", ") + e.path;
+				}
+				if (hits.empty ())
+					throw std::runtime_error ("no destination '" + args["destination"].get<std::string> () + "'; offered: " + offered);
+				if (hits.size () > 1)
+					throw std::runtime_error ("destination '" + args["destination"].get<std::string> () + "' is ambiguous");
+				value = hits[0].tag;
+			}
+			vcall<void> (iface (bus, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
+			if (vcall<int32> (bus, MixSlot::GetValue) != value)
+				throw std::runtime_error ("Cubase did not accept the destination");
+		}
+		if (args.contains ("volume_db"))
+		{
+			void* vol = lookupValue (ctl, sendName (slot, "volume"), "VSTVolumeValue");
+			const json& v = args["volume_db"];
+			double db = v.is_string () ? -INFINITY : v.get<double> ();
+			if (db > 6.0)
+				throw std::runtime_error ("volume_db: at most +6 dB");
+			if (vol)
+				vcall<void> (vol, MixSlot::SetGain, (!std::isfinite (db) || db <= -120.0) ? 0.0f : (float)std::pow (10.0, db / 20.0));
+		}
+		if (args.contains ("on"))
+			if (void* on = lookupValue (ctl, sendName (slot, "on"), nullptr))
+				vcall<void> (on, MixSlot::SetValue, (int32)(args["on"].get<bool> () ? 1 : 0));
+		if (args.contains ("pre_fader"))
+			if (void* pp = lookupValue (ctl, sendName (slot, "prePost"), nullptr))
+				vcall<void> (pp, MixSlot::SetValue, (int32)(args["pre_fader"].get<bool> () ? 1 : 0));
+		return json {{"track", Session::name (t->po)}, {"send", sendJson (ctl, slot, bus)}};
+	});
+}
+
+//------------------------------------------------------------------------
 // Automation of volume, pan and mute
 //------------------------------------------------------------------------
 namespace {
@@ -2015,7 +2155,7 @@ json fromNorm (const AutoTarget& a, double n)
 {
 	if (a.kind == 0)
 	{
-		float db = vcall<float> (a.strip.volume, AutoSlot::PositionToDb, (float)(n * 32767.0));
+		float db = vcall<float> (a.strip.volume, AutoSlot::PositionToDb, (float)n); // normalized fader position
 		return db <= -254.0f ? json ("-inf") : json (std::round (db * 10.0) / 10.0);
 	}
 	if (a.kind == 1)
@@ -2032,7 +2172,7 @@ double toNorm (const AutoTarget& a, const json& v)
 			throw std::runtime_error ("volume: at most +6 dB");
 		if (!std::isfinite (db) || db <= -120.0)
 			return 0.0;
-		return std::clamp (vcall<float> (a.strip.volume, AutoSlot::DbToPosition, (float)db) / 32767.0, 0.0, 1.0);
+		return std::clamp ((double)vcall<float> (a.strip.volume, AutoSlot::DbToPosition, (float)db), 0.0, 1.0);
 	}
 	if (a.kind == 1)
 		return std::clamp (0.5 + v.get<double> () / 200.0, 0.0, 1.0);
@@ -2123,13 +2263,16 @@ json writeAutomation (const json& args, const TimeMap& tm)
 		int removed = 0;
 		if (args.value ("mode", "add") == "replace")
 		{
-			double from = args.contains ("from") ? tm.parsePosition (args["from"]) : 1e18, to = -1e18;
+			double from = 1e18, to = -1e18;
 			for (auto& p : pts)
 				from = std::min (from, p.first), to = std::max (to, p.first);
-			if (args.contains ("to"))
+			bool halfOpen = args.contains ("to");
+			if (args.contains ("from"))
+				from = tm.parsePosition (args["from"]);
+			if (halfOpen)
 				to = tm.parsePosition (args["to"]);
 			for (auto& p : pointsOf (s, a.lane))
-				if (p.t >= from - 1e-9 && p.t <= to + 1e-9)
+				if (p.t >= from - 1e-9 && (halfOpen ? p.t < to - 1e-9 : p.t <= to + 1e-9))
 					e.remove (ctx, p.po), ++removed;
 		}
 		for (auto& p : pts)
