@@ -85,7 +85,7 @@ res = r.get("result", {})
 check("cubase_status returns structuredContent", isinstance(res.get("structuredContent"), dict) and not res.get("isError"), r)
 check("cubase_status also returns text", res.get("content", [{}])[0].get("type") == "text", r)
 
-st, r = rpc("tools/call", {"name": "project_overview", "arguments": {}})
+st, r = rpc("tools/call", {"name": "get_notes", "arguments": {"track": "__no_such_track__"}})
 res = r.get("result", {})
 check("tool failure -> isError result (not a protocol error)", res.get("isError") is True and "error" not in r, r)
 
