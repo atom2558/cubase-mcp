@@ -466,6 +466,104 @@ static std::vector<Tool> makeTools ()
 	              {false, false, true},
 	              [] (const json& a) { return checked (P::setMixer (a)); }});
 
+	// --- insert effects ---------------------------------------------------
+	t.push_back ({"list_plugins",
+	              "List available effects",
+	              "Effect plug-ins that can be put into an insert slot, as \"Category/Name\" (e.g. \"Delay/StereoDelay\"), "
+	              "exactly as Cubase offers them in the insert menu (instruments are not inserts). Optional 'filter' "
+	              "(substring, case-insensitive) such as \"reverb\", \"comp\" or \"EQ\".",
+	              obj ({{"filter", str ("Substring of category or name")}, {"track", kTrack}}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::listPlugins (a)); }});
+
+	t.push_back ({"get_inserts",
+	              "Read a track's insert effects",
+	              "Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass.",
+	              obj ({{"track", kTrack}}, {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getInserts (a)); }});
+
+	t.push_back ({"set_insert",
+	              "Put an effect into an insert slot",
+	              "Load an effect into insert slot 1-16 of a track ('plugin': name or \"Category/Name\" from list_plugins; "
+	              "null or \"\" empties the slot, replacing a plug-in discards its settings), and/or switch its bypass. "
+	              "Not an undo step: use set_insert with plugin null to remove it again.",
+	              obj ({{"track", kTrack},
+	                    {"slot", integer ("Insert slot 1-16")},
+	                    {"plugin", {{"type", {"string", "null"}}, {"description", "Effect name, or null to empty the slot"}}},
+	                    {"bypass", boolean ("Bypass the effect")}},
+	                   {"track", "slot"}),
+	              {false, true, true},
+	              [] (const json& a) { return checked (P::setInsert (a)); }});
+
+	t.push_back ({"get_plugin_params",
+	              "Read effect parameters",
+	              "Parameters of the effect in an insert slot: index, name, value as Cubase shows it (with unit, e.g. "
+	              "\"150.0 ms\", \"On\", \"-6.0 dB\") and normalized 0..1. Optional name filter.",
+	              obj ({{"track", kTrack}, {"slot", integer ("Insert slot 1-16")}, {"filter", str ("Substring of the parameter name")}},
+	                   {"track", "slot"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getPluginParams (a)); }});
+
+	{
+		json change = obj ({{"name", str ("Parameter name from get_plugin_params")},
+		                    {"index", integer ("Parameter index (when names repeat)")},
+		                    {"value", {{"type", {"string", "number"}}, {"description", "Value as text in the plug-in's units, e.g. \"300 ms\", 300, \"On\", \"-3 dB\""}}},
+		                    {"normalized", number ("0..1")}});
+		t.push_back ({"set_plugin_params",
+		              "Set effect parameters",
+		              "Set parameters of the effect in an insert slot, by name or index, either as a value in the plug-in's "
+		              "own units (text, parsed by the plug-in) or normalized 0..1. Returns the resulting values. Not an undo "
+		              "step: read the old values with get_plugin_params first.",
+		              obj ({{"track", kTrack}, {"slot", integer ("Insert slot 1-16")}, {"params", {{"type", "array"}, {"items", change}}}},
+		                   {"track", "slot", "params"}),
+		              {false, false, true},
+		              [] (const json& a) { return checked (P::setPluginParams (a)); }});
+	}
+
+	// --- automation ------------------------------------------------------
+	t.push_back ({"get_automation",
+	              "Read automation",
+	              "Automation points of a track's volume (dB), pan (-100..100) or mute (true/false), optionally in [from, to), "
+	              "and whether automation read is on.",
+	              obj ({{"track", kTrack}, {"param", oneOf ({"volume", "pan", "mute"}, "default volume")}, {"from", kPos}, {"to", kPos}},
+	                   {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getAutomation (a, timeMap ())); }});
+
+	{
+		json point = obj ({{"pos", kPos},
+		                   {"start", number ("Beats after 'start'")},
+		                   {"value", {{"type", {"number", "string", "boolean"}}, {"description", "volume: dB (\"-inf\"), pan: -100..100, mute: true/false"}}}},
+		                  {"value"});
+		json ramp = obj ({{"pos", kPos},
+		                  {"start", number ("Beats after 'start'")},
+		                  {"length", number ("Beats (default 4)")},
+		                  {"from_value", {{"type", {"number", "string"}}}},
+		                  {"to_value", {{"type", {"number", "string"}}}},
+		                  {"resolution", number ("Beats between points (default 0.25)")},
+		                  {"curve", oneOf ({"linear", "exponential", "logarithmic", "sine"}, "default linear")}},
+		                 {"from_value", "to_value"});
+		t.push_back ({"write_automation",
+		              "Write automation",
+		              "Write automation points and ramps (fades, swells, pan sweeps) for a track's volume, pan or mute, in one "
+		              "undo step. Positions: 'pos', or 'start' beats after the top-level 'start'. mode 'replace' first removes "
+		              "the existing points between the first and last written point (or [from, to)). Switches automation "
+		              "read on (read: false to keep it off).",
+		              obj ({{"track", kTrack},
+		                    {"param", oneOf ({"volume", "pan", "mute"}, "default volume")},
+		                    {"start", kPos},
+		                    {"mode", oneOf ({"add", "replace"}, "default add")},
+		                    {"from", kPos},
+		                    {"to", kPos},
+		                    {"points", {{"type", "array"}, {"items", point}}},
+		                    {"ramps", {{"type", "array"}, {"items", ramp}}},
+		                    {"read", boolean ("Switch automation read on (default true)")}},
+		                   {"track"}),
+		              {false, true, false},
+		              [] (const json& a) { return checked (P::writeAutomation (a, timeMap ())); }});
+	}
+
 	// --- markers -------------------------------------------------------
 	t.push_back ({"get_markers",
 	              "List markers and sections",

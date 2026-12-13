@@ -1513,22 +1513,36 @@ struct Strip
 };
 
 /** Channel strip values of a track, or false when the track has no audio channel (MIDI, folder, marker ...). */
-bool stripOf (Node& t, Strip& out)
+/** IController of a track's VST mixer channel (audio, instrument, group), or nullptr. */
+void* channelController (Node& t)
 {
 	if (t.kind != Kind::Track)
-		return false;
+		return nullptr;
 	void* itrack = Introspect::subobject (t.po, "Steinberg::ITrack");
 	if (!itrack)
-		return false;
+		return nullptr;
 	void* ch = vcall<void*> (itrack, MixSlot::Channel);
 	if (!ch)
-		return false;
+		return nullptr;
 	std::string cls = Introspect::className (ch);
 	for (auto& c : cls)
 		c = (char)tolower ((unsigned char)c);
 	if (cls.find ("vst") == std::string::npos || cls.find ("channel") == std::string::npos)
-		return false; // only VST audio/instrument/group channels have these values
-	void* ctl = Introspect::subobject (ch, "Steinberg::IController");
+		return nullptr; // only VST audio/instrument/group channels have these values
+	return Introspect::subobject (ch, "Steinberg::IController");
+}
+
+void* lookupValue (void* ctl, const std::string& name, const char* wantCls)
+{
+	void* v = vcall<void*> (ctl, MixSlot::Lookup, name.c_str ());
+	if (v && wantCls && Introspect::className (v).find (wantCls) == std::string::npos)
+		return nullptr;
+	return v;
+}
+
+bool stripOf (Node& t, Strip& out)
+{
+	void* ctl = channelController (t);
 	if (!ctl)
 		return false;
 	auto look = [&] (const char* n, const char* wantCls) -> void* {
@@ -1618,6 +1632,522 @@ json setMixer (const json& args)
 		if (args.contains ("solo") && st.solo)
 			vcall<void> (st.solo, MixSlot::SetValue, (int32)(args["solo"].get<bool> () ? 1 : 0));
 		return stripJson (t, st);
+	});
+}
+
+//------------------------------------------------------------------------
+// Insert effects and their parameters
+//------------------------------------------------------------------------
+namespace {
+
+namespace FxSlot {
+// IValue2 (subobject of Binding values)
+constexpr int GetString = 3, SetInt = 6, FromString = 18;
+// VstEffectTypeValue (primary vtable)
+constexpr int PopulateMenu = 106, UpdateRange = 111;
+// IOptionMenu
+constexpr int Menu = 5;
+// IMenu / IMenuItem
+constexpr int ItemAt = 9, Title = 4;
+// UCommandMenuItem (primary): the item's value tag
+constexpr int Tag = 34;
+constexpr int MaxInsertSlots = 16;
+} // namespace FxSlot
+
+void* iface (void* obj, const char* base)
+{
+	void* p = Introspect::subobject (obj, base);
+	if (!p)
+		throw std::runtime_error (std::string ("internal: ") + base + " not found");
+	return p;
+}
+
+std::string valueString (void* value)
+{
+	char16_t buf[130] = {0};
+	vcall<void> (iface (value, "Steinberg::IValue2"), FxSlot::GetString, buf);
+	buf[128] = 0;
+	return utf8 (buf);
+}
+
+std::string readU16 (const char16_t* p, size_t maxLen = 256)
+{
+	char16_t buf[257] = {0};
+	for (size_t i = 0; p && i < maxLen; ++i)
+	{
+		if (!Introspect::readSafe (p + i, &buf[i], sizeof (char16_t)) || !buf[i])
+			break;
+	}
+	return utf8 (buf);
+}
+
+void* effectType (void* ctl, int slot)
+{
+	return lookupValue (ctl, "inserts:slot" + std::to_string (slot) + ":effectType", "VstEffectTypeValue");
+}
+
+struct MenuEntry { std::string path, name; int tag; };
+
+/** Effects offered by an insert slot's menu (exactly what the UI offers there: no instruments). */
+std::vector<MenuEntry> effectMenu (void* typeValue)
+{
+	vcall<int64> (typeValue, FxSlot::PopulateMenu);
+	vcall<void> (typeValue, FxSlot::UpdateRange);
+	void* menu = vcall<void*> (iface (typeValue, "Steinberg::IOptionMenu"), FxSlot::Menu);
+	std::vector<MenuEntry> out;
+	std::function<void (void*, const std::string&, int)> walk = [&] (void* m, const std::string& path, int depth) {
+		for (int i = 0; i < 2000 && m; ++i)
+		{
+			void* item = vcall<void*> (m, FxSlot::ItemAt, (int32)i);
+			if (!item)
+				break;
+			std::string title = readU16 (vcall<const char16_t*> (item, FxSlot::Title));
+			std::string cls = Introspect::className (item);
+			void* top = Introspect::subobject (item, cls);
+			if (cls.size () >= 5 && cls.compare (cls.size () - 5, 5, "UMenu") == 0)
+			{
+				if (depth < 4)
+					walk (Introspect::subobject (top, "Steinberg::IMenu"), path + title + "/", depth + 1);
+			}
+			else if (cls.find ("CommandMenuItem") != std::string::npos && !title.empty () && title != "~-~" && top)
+			{
+				int tag = vcall<int32> (top, FxSlot::Tag);
+				if (tag > 0)
+					out.push_back ({path + title, title, tag});
+			}
+		}
+	};
+	walk (menu, "", 0);
+	return out;
+}
+
+std::string lower (std::string x)
+{
+	for (auto& c : x)
+		c = (char)tolower ((unsigned char)c);
+	return x;
+}
+
+void* insertController (Session& s, const json& args, Node** trackOut = nullptr)
+{
+	Node& t = s.track (args.value ("track", json ()));
+	void* ctl = channelController (t);
+	if (!ctl)
+		throw std::runtime_error ("track '" + Session::name (t.po) + "' has no audio channel (inserts need an audio, instrument or group track)");
+	if (trackOut)
+		*trackOut = &t;
+	return ctl;
+}
+
+int slotArg (const json& args)
+{
+	int slot = args.value ("slot", 0);
+	if (slot < 1 || slot > FxSlot::MaxInsertSlots)
+		throw std::runtime_error ("slot: 1.." + std::to_string (FxSlot::MaxInsertSlots));
+	return slot;
+}
+
+json insertsJson (void* ctl)
+{
+	json slots = json::array ();
+	for (int n = 1; n <= FxSlot::MaxInsertSlots; ++n)
+	{
+		void* et = effectType (ctl, n);
+		if (!et)
+			break;
+		if (vcall<int32> (et, MixSlot::GetValue) <= 0)
+			continue;
+		json j = {{"slot", n}, {"plugin", valueString (et)}};
+		if (void* b = lookupValue (ctl, "inserts:slot" + std::to_string (n) + ":bypass", nullptr))
+			j["bypass"] = vcall<int32> (b, MixSlot::GetValue) != 0;
+		slots.push_back (j);
+	}
+	return slots;
+}
+
+/** title and units of a VstParamValue (Steinberg::String members, see docs/internals.md) */
+std::string paramString (void* v, size_t off)
+{
+	const char16_t* p = nullptr;
+	uint32_t len = 0;
+	if (!Introspect::readSafe ((char*)v + off, &p, sizeof (p)) || !Introspect::readSafe ((char*)v + off + 8, &len, sizeof (len)))
+		return {};
+	len &= 0x3fffffff;
+	return (p && len < 256) ? readU16 (p, len) : std::string ();
+}
+
+struct Param { int index; void* value; std::string title, units; };
+
+std::vector<Param> paramsOf (void* ctl, int slot)
+{
+	std::vector<Param> out;
+	for (int i = 0; i < 4096; ++i)
+	{
+		void* v = lookupValue (ctl, "inserts:slot" + std::to_string (slot) + ":param:" + std::to_string (i), nullptr);
+		if (!v)
+			break;
+		if (Introspect::className (v) != "Steinberg::VstParamValue")
+			continue;
+		out.push_back ({i, v, paramString (v, 0x90), paramString (v, 0xa8)});
+	}
+	return out;
+}
+
+json paramJson (const Param& p)
+{
+	json j = {{"index", p.index}, {"name", p.title}, {"value", valueString (p.value)},
+	          {"normalized", std::round (vcall<float> (p.value, MixSlot::GetNormalized) * 10000.0) / 10000.0}};
+	if (!p.units.empty ())
+		j["units"] = p.units;
+	return j;
+}
+
+} // namespace
+
+json listPlugins (const json& args)
+{
+	return run ([&] {
+		Session s;
+		void* ctl = nullptr;
+		if (args.contains ("track"))
+			ctl = insertController (s, args);
+		else
+			for (auto t : s.tracks ())
+				if ((ctl = channelController (*t)))
+					break;
+		if (!ctl)
+			throw std::runtime_error ("needs a track with an audio channel to read the effect list (add an audio track first)");
+		void* et = effectType (ctl, 1);
+		if (!et)
+			throw std::runtime_error ("internal: no insert slot");
+		std::string filter = lower (args.value ("filter", ""));
+		json list = json::array ();
+		std::set<std::string> seen;
+		for (auto& e : effectMenu (et))
+			if ((filter.empty () || lower (e.path).find (filter) != std::string::npos) && seen.insert (e.path).second)
+				list.push_back (e.path);
+		return json {{"count", list.size ()}, {"effects", list}};
+	});
+}
+
+json getInserts (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		return json {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}};
+	});
+}
+
+json setInsert (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		int slot = slotArg (args);
+		void* et = effectType (ctl, slot);
+		if (!et)
+			throw std::runtime_error ("this channel has no insert slot " + std::to_string (slot));
+		if (args.contains ("plugin"))
+		{
+			int value = 0;
+			if (!args["plugin"].is_null () && args["plugin"] != "")
+			{
+				std::string want = lower (args["plugin"].get<std::string> ());
+				std::vector<MenuEntry> hits;
+				for (auto& e : effectMenu (et))
+					if (lower (e.path) == want || lower (e.name) == want)
+						hits.push_back (e);
+				if (hits.empty ())
+					throw std::runtime_error ("no effect '" + args["plugin"].get<std::string> () + "' (see list_plugins; instruments cannot be inserts)");
+				std::set<int> tags;
+				for (auto& h : hits)
+					tags.insert (h.tag);
+				if (tags.size () > 1)
+				{
+					std::string paths;
+					for (auto& h : hits)
+						paths += (paths.empty () ? "" : ", ") + h.path;
+					throw std::runtime_error ("'" + args["plugin"].get<std::string> () + "' is ambiguous: " + paths);
+				}
+				value = hits[0].tag;
+			}
+			else
+				vcall<void> (et, FxSlot::UpdateRange);
+			vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
+			if (vcall<int32> (et, MixSlot::GetValue) != value)
+				throw std::runtime_error ("Cubase did not accept the plug-in for this slot");
+		}
+		if (args.contains ("bypass"))
+		{
+			void* b = lookupValue (ctl, "inserts:slot" + std::to_string (slot) + ":bypass", nullptr);
+			if (!b)
+				throw std::runtime_error ("slot has no bypass switch");
+			vcall<void> (b, MixSlot::SetValue, (int32)(args["bypass"].get<bool> () ? 1 : 0));
+		}
+		return json {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}};
+	});
+}
+
+json getPluginParams (const json& args)
+{
+	return run ([&] {
+		Session s;
+		void* ctl = insertController (s, args);
+		int slot = slotArg (args);
+		void* et = effectType (ctl, slot);
+		if (!et || vcall<int32> (et, MixSlot::GetValue) <= 0)
+			throw std::runtime_error ("insert slot " + std::to_string (slot) + " is empty");
+		std::string filter = lower (args.value ("filter", ""));
+		json list = json::array ();
+		for (auto& p : paramsOf (ctl, slot))
+			if (filter.empty () || lower (p.title).find (filter) != std::string::npos)
+				list.push_back (paramJson (p));
+		return json {{"plugin", valueString (et)}, {"slot", slot}, {"params", list}};
+	});
+}
+
+json setPluginParams (const json& args)
+{
+	return run ([&] {
+		Session s;
+		void* ctl = insertController (s, args);
+		int slot = slotArg (args);
+		void* et = effectType (ctl, slot);
+		if (!et || vcall<int32> (et, MixSlot::GetValue) <= 0)
+			throw std::runtime_error ("insert slot " + std::to_string (slot) + " is empty");
+		auto params = paramsOf (ctl, slot);
+		json changed = json::array ();
+		for (auto& c : args.value ("params", json::array ()))
+		{
+			const Param* p = nullptr;
+			if (c.contains ("index"))
+			{
+				int i = c["index"].get<int> ();
+				for (auto& x : params)
+					if (x.index == i)
+						p = &x;
+			}
+			else
+			{
+				std::string n = lower (c.value ("name", ""));
+				for (auto& x : params)
+					if (lower (x.title) == n)
+					{
+						if (p)
+							throw std::runtime_error ("parameter name '" + c.value ("name", "") + "' is ambiguous; use index");
+						p = &x;
+					}
+			}
+			if (!p)
+				throw std::runtime_error ("no parameter " + c.dump () + " (see get_plugin_params)");
+			if (c.contains ("normalized"))
+				vcall<void> (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
+			else if (c.contains ("value"))
+			{
+				std::string v = c["value"].is_string () ? c["value"].get<std::string> () : c["value"].dump ();
+				auto u = utf16 (v);
+				vcall<void> (iface (p->value, "Steinberg::IValue2"), FxSlot::FromString, u.c_str (), (int32)0);
+			}
+			else
+				throw std::runtime_error ("give 'value' (as shown, e.g. \"300 ms\", \"On\") or 'normalized' (0..1)");
+			changed.push_back (paramJson (*p));
+		}
+		return json {{"plugin", valueString (et)}, {"slot", slot}, {"changed", changed}};
+	});
+}
+
+//------------------------------------------------------------------------
+// Automation of volume, pan and mute
+//------------------------------------------------------------------------
+namespace {
+
+const TUID kParamEventCID = INLINE_UID (0x501B33DD, 0xB7174533, 0xB793E140, 0x8425375F); // MParamEvent
+
+namespace AutoSlot {
+constexpr int Automation = 6;                 // ITrack -> IAutomation
+constexpr int TrackFor = 4;                   // IAutomation: (int kind, int create) -> IAutomationTrack
+constexpr int SetRead = 9, IsRead = 10;       // IAutomation
+constexpr int GetValue = 7, SetValue = 8;     // ICurvePoint: normalized double
+constexpr int DbToPosition = 120, PositionToDb = 121; // VSTVolumeValue (float)
+} // namespace AutoSlot
+
+struct AutoTarget
+{
+	Node* track = nullptr;
+	void* automation = nullptr; // IAutomation
+	FUnknown* lane = nullptr;   // IProjectObject2 of the MAutomationTrackEvent (nullptr: none yet)
+	int kind = 0;               // 0 volume, 1 pan, 2 mute
+	Strip strip;
+};
+
+int kindOf (const std::string& p)
+{
+	if (p == "volume") return 0;
+	if (p == "pan") return 1;
+	if (p == "mute") return 2;
+	throw std::runtime_error ("param must be volume, pan or mute");
+}
+
+AutoTarget autoTarget (Session& s, const json& args, bool create)
+{
+	AutoTarget a;
+	a.track = &s.track (args.value ("track", json ()));
+	if (!stripOf (*a.track, a.strip))
+		throw std::runtime_error ("track '" + Session::name (a.track->po) + "' has no audio channel (MIDI tracks: use write_controllers)");
+	a.kind = kindOf (args.value ("param", "volume"));
+	void* itrack = iface (a.track->po, "Steinberg::ITrack");
+	a.automation = vcall<void*> (itrack, AutoSlot::Automation);
+	if (!a.automation)
+		throw std::runtime_error ("internal: track has no automation");
+	void* at = vcall<void*> (a.automation, AutoSlot::TrackFor, (int32)a.kind, (int32)(create ? 1 : 0));
+	if (at)
+		a.lane = (FUnknown*)Introspect::subobject (at, "Steinberg::IProjectObject2");
+	if (create && !a.lane)
+		throw std::runtime_error ("Cubase could not create the automation lane");
+	return a;
+}
+
+/** normalized automation value <-> musical value */
+json fromNorm (const AutoTarget& a, double n)
+{
+	if (a.kind == 0)
+	{
+		float db = vcall<float> (a.strip.volume, AutoSlot::PositionToDb, (float)(n * 32767.0));
+		return db <= -254.0f ? json ("-inf") : json (std::round (db * 10.0) / 10.0);
+	}
+	if (a.kind == 1)
+		return std::round ((n - 0.5) * 200.0);
+	return n >= 0.5;
+}
+
+double toNorm (const AutoTarget& a, const json& v)
+{
+	if (a.kind == 0)
+	{
+		double db = v.is_string () ? -INFINITY : v.get<double> ();
+		if (db > 6.0)
+			throw std::runtime_error ("volume: at most +6 dB");
+		if (!std::isfinite (db) || db <= -120.0)
+			return 0.0;
+		return std::clamp (vcall<float> (a.strip.volume, AutoSlot::DbToPosition, (float)db) / 32767.0, 0.0, 1.0);
+	}
+	if (a.kind == 1)
+		return std::clamp (0.5 + v.get<double> () / 200.0, 0.0, 1.0);
+	return (v.is_boolean () ? v.get<bool> () : v.get<double> () != 0) ? 1.0 : 0.0;
+}
+
+struct AutoPoint { FUnknown* po; double t, norm; };
+
+std::vector<AutoPoint> pointsOf (Session& s, FUnknown* lane)
+{
+	std::vector<AutoPoint> v;
+	if (!lane)
+		return v;
+	auto ctx = s.context (lane);
+	for (auto c : Session::children (lane))
+	{
+		if (Introspect::className (c).find ("MParamEvent") == std::string::npos)
+			continue;
+		void* cp = Introspect::subobject (c, "Steinberg::ICurvePoint");
+		if (!cp)
+			continue;
+		v.push_back ({c, Session::start (c, ctx), vcall<double> (cp, AutoSlot::GetValue)});
+	}
+	std::sort (v.begin (), v.end (), [] (auto& x, auto& y) { return x.t < y.t; });
+	return v;
+}
+
+} // namespace
+
+json getAutomation (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		AutoTarget a = autoTarget (s, args, false);
+		double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e18;
+		double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
+		json pts = json::array ();
+		for (auto& p : pointsOf (s, a.lane))
+			if (p.t >= from && p.t < to)
+				pts.push_back ({{"id", idOf ("aut_", p.po)}, {"pos", tm.format (p.t)}, {"value", fromNorm (a, p.norm)},
+				                {"normalized", std::round (p.norm * 10000.0) / 10000.0}});
+		json out = {{"track", Session::name (a.track->po)}, {"param", args.value ("param", "volume")},
+		            {"read", vcall<int32> (a.automation, AutoSlot::IsRead) != 0}, {"points", pts}};
+		if (a.lane)
+			out["lane"] = Session::name (a.lane);
+		return out;
+	});
+}
+
+json writeAutomation (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		AutoTarget a = autoTarget (s, args, true);
+		auto ctx = s.context (a.lane);
+		double base = tm.secondsToBeats (tm.parsePosition (args.value ("start", json (1))));
+		auto at = [&] (const json& e) {
+			if (e.contains ("pos"))
+				return tm.parsePosition (e["pos"]);
+			return tm.beatsToSeconds (base + e.value ("start", 0.0));
+		};
+		std::vector<std::pair<double, double>> pts; // seconds, normalized
+		for (auto& e : args.value ("points", json::array ()))
+		{
+			if (!e.contains ("value"))
+				throw std::runtime_error ("each point needs a 'value'");
+			pts.push_back ({at (e), toNorm (a, e["value"])});
+		}
+		for (auto& r : args.value ("ramps", json::array ()))
+		{
+			if (a.kind == 2)
+				throw std::runtime_error ("mute has no ramps");
+			double t0 = tm.secondsToBeats (at (r));
+			double len = r.value ("length", 4.0), res = r.value ("resolution", 0.25);
+			if (len <= 0 || res <= 0)
+				throw std::runtime_error ("ramp length and resolution must be > 0");
+			double v0 = toNorm (a, r.value ("from_value", json ())), v1 = toNorm (a, r.value ("to_value", json ()));
+			std::string curve = r.value ("curve", "linear");
+			int n = std::max (1, (int)std::round (len / res));
+			for (int i = 0; i <= n; ++i)
+			{
+				double x = (double)i / n;
+				double y = curve == "exponential" ? x * x : curve == "logarithmic" ? std::sqrt (x) : curve == "sine" ? 0.5 - 0.5 * std::cos (M_PI * x) : x;
+				pts.push_back ({tm.beatsToSeconds (t0 + x * len), v0 + (v1 - v0) * y});
+			}
+		}
+		Edit e (s);
+		int removed = 0;
+		if (args.value ("mode", "add") == "replace")
+		{
+			double from = args.contains ("from") ? tm.parsePosition (args["from"]) : 1e18, to = -1e18;
+			for (auto& p : pts)
+				from = std::min (from, p.first), to = std::max (to, p.first);
+			if (args.contains ("to"))
+				to = tm.parsePosition (args["to"]);
+			for (auto& p : pointsOf (s, a.lane))
+				if (p.t >= from - 1e-9 && p.t <= to + 1e-9)
+					e.remove (ctx, p.po), ++removed;
+		}
+		for (auto& p : pts)
+		{
+			FUnknown* obj = s.create (kParamEventCID);
+			FUnknown* po = qiNoRef (obj, kProjectObject2IID);
+			void* cp = Introspect::subobject (obj, "Steinberg::ICurvePoint");
+			if (!po || !cp)
+				throw std::runtime_error ("internal: automation point interfaces missing");
+			vcall<int32> (po, Slot::SetStart, ctx, p.first, (FUnknown*)nullptr);
+			vcall<void> (cp, AutoSlot::SetValue, p.second);
+			e.insert (ctx, obj);
+		}
+		e.commit ("MCP: Automation");
+		if (args.value ("read", true))
+			vcall<int32> (a.automation, AutoSlot::SetRead, (int32)1);
+		return json {{"track", Session::name (a.track->po)}, {"lane", Session::name (a.lane)}, {"added", pts.size ()}, {"removed", removed},
+		             {"read", vcall<int32> (a.automation, AutoSlot::IsRead) != 0}};
 	});
 }
 

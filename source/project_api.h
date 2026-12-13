@@ -53,6 +53,13 @@ nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json humanizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getMixer (const nlohmann::json& args);
 nlohmann::json setMixer (const nlohmann::json& args);
+nlohmann::json listPlugins (const nlohmann::json& args);
+nlohmann::json getInserts (const nlohmann::json& args);
+nlohmann::json setInsert (const nlohmann::json& args);
+nlohmann::json getPluginParams (const nlohmann::json& args);
+nlohmann::json setPluginParams (const nlohmann::json& args);
+nlohmann::json getAutomation (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json writeAutomation (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getMarkers (const TimeMap& tm);
 nlohmann::json writeMarkers (const nlohmann::json& args, const TimeMap& tm);
 /** Range of a marker by name (case-insensitive): cycle marker -> [start, end), position marker -> start == end. */
