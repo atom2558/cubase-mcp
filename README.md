@@ -1,40 +1,63 @@
 # cubase-mcp
 
-Ein MCP-Server, der **in Cubase Pro 16 (macOS, Apple Silicon)** läuft und das offene Projekt live bearbeitet:
-Spuren, MIDI-Parts und Noten lesen, schreiben und ändern, Abschnitte einfügen oder herausschneiden,
-einen Bereich als Audiodatei exportieren und abhören. Der Arbeitsablauf ist
-*Bereich editieren → abhören → ändern*. Jede Änderung ist genau ein benannter Undo-Schritt in Cubase.
+An [MCP](https://modelcontextprotocol.io) server that runs **inside Cubase Pro 16** and edits the open project
+live: read and write MIDI notes, create and rename tracks, insert or cut out sections, render a range to an
+audio file to listen to it, and undo. It is built for an iterative loop:
 
-Der Server ist ein VST3-Plug-in, das Cubase als **Erweiterung** (Project-Plug-in) lädt. Er benutzt
-Cubases interne Projekt- und Edit-Schnittstellen, die per Reverse Engineering erschlossen wurden
-(siehe [docs/cubase16-schnittstellen.md](docs/cubase16-schnittstellen.md)). Das ist keine
-offizielle Steinberg-API: Mit jedem Cubase-Update können sich Vtable-Slots verschieben.
-Getestet ist Cubase Pro 16.0.5.
+> edit a section → render it and listen → change it → undo what got worse
 
-## Tools
+Every edit is one named undo step in Cubase and appears in Cubase's editors immediately.
 
-| Tool | Zweck |
+cubase-mcp is a VST3 plug-in that Cubase loads as an extension. It drives Cubase's own internal project and
+edit interfaces, worked out by reverse engineering ([docs/internals.md](docs/internals.md)). It does not script
+the UI, needs no MIDI Remote scripts and opens no dialogs.
+
+> **Status:** experimental. Tested with Cubase Pro 16.0.5 on macOS (Apple Silicon). The internal interfaces are
+> undocumented and may change with any Cubase update. Save your project before you let an agent loose on it.
+
+## What it can do
+
+| Tool | What it does |
 |---|---|
-| `project_overview` | Tempo- und Taktartkarte, alle Spuren (id, Name, Typ, Ordner) mit ihren Parts und deren Positionen |
-| `get_notes` | Noten einer Spur, optional in einem Bereich: Tonhöhe (Zahl + Name, C3 = 60), Position, Start und Länge in Beats, Velocity, Kanal |
-| `write_notes` | Noten schreiben. `mode: "replace"` schreibt einen Abschnitt neu. Fehlt ein Part, wird er über ganze Takte angelegt; ein direkt anschließender Part wird verlängert |
-| `edit_notes` | Tonhöhe, Transposition, Velocity, Verschiebung oder Länge ändern; Noten löschen |
-| `add_track` / `update_track` | Spur anlegen (midi, instrument, audio, folder, group), umbenennen, löschen |
-| `edit_time` | Über alle Spuren: Zeit einfügen, herausschneiden (Lücke schließen), Bereich leeren |
-| `undo` | Schritte rückgängig machen oder wiederholen |
-| `export_mix` | Bereich als WAV/AIFF rendern, zum Abhören |
-| `locators`, `transport` | Locatoren lesen und setzen, Wiedergabe steuern |
-| `create_tracks` | Audiospuren mit WAV-Dateien an Positionen anlegen |
-| `get_musical_track` | Tempo-, Taktart-, Tonart- und Akkord-Events lesen |
-| `run_command`, `list_commands` | Beliebige Cubase-Befehle aus dem Tastaturbefehle-Katalog ausführen |
-| `debug_inspect`, `raw_request` | Werkzeuge fürs Reverse Engineering |
+| `project_overview` | Tempo map, time signatures, all tracks with their parts |
+| `get_notes` | Notes of a track, optionally in a range: pitch, position, length, velocity |
+| `write_notes` | Write notes; `replace` rewrites a section; creates or extends parts as needed |
+| `edit_notes` | Change pitch, velocity, position or length of notes; delete notes |
+| `add_track`, `update_track` | Add, rename or delete tracks |
+| `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
+| `import_audio` | New audio track with WAV/AIFF files at given positions |
+| `export_mix` | Render a range of the mix to a file to listen to |
+| `locators`, `transport` | Locators, play/stop/record/cycle |
+| `get_chords_and_keys` | Chord track and key signature events |
+| `undo` | Undo or redo edit steps |
+| `run_command`, `list_commands` | Any Cubase command from the Key Commands catalogue (quantize, split, …) |
 
-Positionen werden als Taktnummer (`9`, `9.5`), als `"bar.beat.sixteenth.tick"` (`"5.3.1.0"`) oder in Sekunden
-(`"12.5s"`) angegeben, Längen in Beats (1 = Viertel), Tonhöhen als `60` oder `"C3"`.
+Full reference with all parameters: [docs/tools.md](docs/tools.md).
 
-## Bauen
+Positions are bars (`9`, `9.5`), `"bar.beat.sixteenth.tick"` (`"5.3.1.0"`) or seconds (`"12.5s"`); note starts
+and lengths are beats; pitches are MIDI numbers or names (C3 = 60). Example `write_notes` call:
 
-Voraussetzungen: CMake ≥ 3.25, Ninja, Xcode Command Line Tools.
+```json
+{
+  "track": "Bass",
+  "start": 9,
+  "mode": "replace",
+  "length": 4,
+  "notes": [
+    {"pitch": "C2", "start": 0,   "length": 1},
+    {"pitch": "G1", "start": 1,   "length": 0.5},
+    {"pitch": "A#1", "start": 1.5, "length": 0.5, "velocity": 90},
+    {"pitch": "F1", "start": 2,   "length": 2}
+  ]
+}
+```
+
+## Requirements
+
+- Cubase Pro 16 on macOS with Apple Silicon
+- To build: CMake 3.25 or newer, Ninja, Xcode Command Line Tools
+
+## Build
 
 ```bash
 git clone --recurse-submodules https://github.com/johannhartmann/cubase-mcp.git
@@ -45,38 +68,85 @@ cd cubase-mcp
 ```
 
 ```bash
-XCODE_VERSION=16.0 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXCODE_VERSION=16.0
+cmake -S . -B build -G Ninja
 ```
 
 ```bash
-cmake --build build --target FlowMCPBridge
+cmake --build build
 ```
 
-Ohne vollständiges Xcode findet das VST3-SDK keine Xcode-Version. Deshalb steht `XCODE_VERSION`
-sowohl als Umgebungsvariable als auch als CMake-Variable da.
+This builds `build/VST3/Release/CubaseMCP.vst3` and `build/bin/Release/cubase-mcp-testhost`.
 
-## Installieren
+## Install
 
 ```bash
-cp -R build/VST3/Release/FlowMCPBridge.vst3 ~/Library/Audio/Plug-Ins/VST3/
+cp -R build/VST3/Release/CubaseMCP.vst3 ~/Library/Audio/Plug-Ins/VST3/
 ```
 
-In Cubase das Plug-in einmalig als Erweiterung aktivieren. Danach lädt Cubase es bei jedem Start.
-Der Server lauscht auf `http://127.0.0.1:7720/mcp`; der Port lässt sich mit `CUBASE_MCP_PORT` ändern.
+Start Cubase, open the right zone and activate **Cubase MCP** as an extension (it is listed among the project
+plug-ins). Cubase loads it at every start from then on. The server listens on
+`http://127.0.0.1:7720/mcp`; set `CUBASE_MCP_PORT` for the Cubase process to use another port.
 
-In Claude Code eintragen:
+Versions before 0.6.0 were installed as `FlowMCPBridge.vst3`. Delete that bundle when you install
+`CubaseMCP.vst3`: both contain the same plug-in class.
+
+## Connect a client
+
+The endpoint speaks MCP's Streamable HTTP transport (protocol versions 2024-11-05 to 2025-11-25). With
+Claude Code:
 
 ```bash
 claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp
 ```
 
-Das Log steht unter `~/Library/Logs/CubaseMCP.log`.
+Any other MCP client that supports Streamable HTTP can use the same URL. Cubase has to be running with the
+extension active; `cubase_status` reports whether the extension is connected.
 
-## Aufbau
+## Development
 
-- `source/plugin.cpp`: VST3-/Project-Plug-in-Einstieg; startet den MCP-Server
-- `source/mcp_server.cpp`: MCP über HTTP (JSON-RPC), Tool-Definitionen
-- `source/project_api.cpp`: musikalische API auf Cubases internem Projektmodell (Tracks, Parts, Noten, Edit-Transaktionen, Tempo- und Taktartkarte)
-- `source/host_bridge.cpp`: JSON-Requests an Cubases `projectplugin.bundle` (Export, Locatoren, Transport, …)
-- `source/introspect.cpp`: geschützte Live-Inspektion von Host-Objekten (`debug_inspect`), Cubase-Befehle
-- `docs/`: Reverse-Engineering-Notizen und Hilfsskripte (radare2/Python)
+The MCP server can run without Cubase in a test host that answers "not connected" for everything that needs
+Cubase:
+
+```bash
+build/bin/Release/cubase-mcp-testhost 7799 &
+```
+
+```bash
+python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
+```
+
+The protocol test also runs against the real extension (`http://127.0.0.1:7720/mcp`). After changing tools,
+regenerate the reference:
+
+```bash
+CUBASE_MCP_DEBUG=1 build/bin/Release/cubase-mcp-testhost 7799 &
+```
+
+```bash
+python3 scripts/gen_tool_docs.py http://127.0.0.1:7799/mcp > docs/tools.md
+```
+
+How the pieces fit together: [docs/architecture.md](docs/architecture.md). Cubase internals and the
+reverse-engineering tools: [docs/internals.md](docs/internals.md), [docs/re/](docs/re/).
+
+## Troubleshooting
+
+- **Log:** `~/Library/Logs/CubaseMCP.log` (requests, tool calls, errors).
+- **`not connected` / host not available:** the extension is not active in Cubase.
+- **Connection refused:** Cubase is not running, the extension is not loaded, or another process uses port 7720
+  (see the log).
+- **403 Forbidden:** the request came with a non-local `Host` or `Origin` header. The server only accepts local
+  requests, so web pages cannot drive Cubase.
+
+## Security
+
+The server listens on 127.0.0.1 only and rejects requests from web pages (DNS-rebinding protection). It has no
+authentication: any local process can edit the open project. The debug tools that can call arbitrary code in
+Cubase are off by default ([docs/internals.md](docs/internals.md#8-debug-tools)).
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Cubase and VST are trademarks of Steinberg Media Technologies GmbH. This project is not affiliated with or
+endorsed by Steinberg or Yamaha.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 // Musical project API on top of Cubase's internal project model (reverse engineered, see docs).
 // Exposes tracks, parts and notes in musical terms (bars/beats, note names); every change is one
 // named undo step in Cubase. Internal interfaces, vtable slots and object lifetimes stay in here.
@@ -7,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace CubaseFlow::ProjectApi {
+namespace CubaseMcp::ProjectApi {
 
 /** Tempo + time signature map: converts seconds <-> quarter-note beats <-> bar positions. */
 class TimeMap
@@ -50,4 +52,4 @@ nlohmann::json editTime (const nlohmann::json& args, const TimeMap& tm);
 std::string noteName (int pitch);
 int parsePitch (const nlohmann::json& v); // number or "C3", "F#2", "Bb4"; throws on bad input
 
-} // namespace CubaseFlow::ProjectApi
+} // namespace CubaseMcp::ProjectApi

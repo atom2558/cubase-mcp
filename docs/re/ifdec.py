@@ -1,7 +1,7 @@
 # usage: ifdec.py HANDLE_OF_BASE_OBJECT IFACE_OFFSET NSLOTS LABEL
 # Decompiles every interface method, following thunks into the primary vtable.
 import sys, re, json, subprocess
-sys.path.insert(0,"/private/tmp/claude-501/s/202616100356/scratchpad/plugtest")
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from insp import *
 base=int(sys.argv[1],16); off=int(sys.argv[2]); n=int(sys.argv[3]); lab=sys.argv[4]
 def q(addr,k=1): return [int(x,16) for x in I(action="read",address=hex(addr),size=8*k)["qwords"]]

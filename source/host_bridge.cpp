@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 #include "host_bridge.h"
 
 #include <dispatch/dispatch.h>
@@ -13,7 +15,7 @@
 
 using namespace Steinberg;
 
-namespace CubaseFlow {
+namespace CubaseMcp {
 
 //------------------------------------------------------------------------
 void log (const char* fmt, ...)
@@ -203,4 +205,4 @@ RequestResult HostBridge::request (const std::string& json, double timeoutSecond
 	return r;
 }
 
-} // namespace CubaseFlow
+} // namespace CubaseMcp

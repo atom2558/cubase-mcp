@@ -1,4 +1,6 @@
-// Flow MCP Bridge: a Cubase 16 project plug-in that exposes Cubase's project plug-in API as an MCP server.
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
+// cubase-mcp: a Cubase 16 project plug-in (extension) that runs an MCP server inside Cubase.
 #include "projectplugin_iface.h"
 
 #include "host_bridge.h"
@@ -17,7 +19,7 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-namespace CubaseFlow {
+namespace CubaseMcp {
 
 static const FUID kPluginUID (0x5B7E2A11, 0x6C4D4F0A, 0x9E3B1C77, 0x0F1A2B3C);
 
@@ -29,7 +31,7 @@ static void logIID (const char* what, const TUID iid)
 }
 
 //------------------------------------------------------------------------
-class FlowPlugin : public SingleComponentEffect, public IProjectPlugin, public IProjectPlugin2
+class CubaseMcpPlugin : public SingleComponentEffect, public IProjectPlugin, public IProjectPlugin2
 {
 public:
 	tresult PLUGIN_API initialize (FUnknown* context) override
@@ -140,23 +142,23 @@ public:
 	}
 	REFCOUNT_METHODS (SingleComponentEffect)
 
-	static FUnknown* createInstance (void*) { return (IAudioProcessor*)new FlowPlugin; }
+	static FUnknown* createInstance (void*) { return (IAudioProcessor*)new CubaseMcpPlugin; }
 };
 
-} // namespace CubaseFlow
+} // namespace CubaseMcp
 
 //------------------------------------------------------------------------
-BEGIN_FACTORY_DEF (CUBASE_FLOW_VENDOR, "https://github.com/", "mailto:none@example.invalid")
+BEGIN_FACTORY_DEF (CUBASE_MCP_VENDOR, "https://github.com/johannhartmann/cubase-mcp", "")
 
-	DEF_CLASS2 (INLINE_UID_FROM_FUID (CubaseFlow::kPluginUID),
+	DEF_CLASS2 (INLINE_UID_FROM_FUID (CubaseMcp::kPluginUID),
 	            PClassInfo::kManyInstances,
 	            CUBASE_PROJECT_PLUGIN_CLASS,
-	            CUBASE_FLOW_NAME,
+	            CUBASE_MCP_NAME,
 	            Vst::kDistributable,
 	            "Fx",
-	            CUBASE_FLOW_VERSION_STR,
+	            CUBASE_MCP_VERSION_STR,
 	            kVstVersionString,
-	            CubaseFlow::FlowPlugin::createInstance)
+	            CubaseMcp::CubaseMcpPlugin::createInstance)
 
 END_FACTORY
 

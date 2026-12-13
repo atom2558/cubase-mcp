@@ -1,0 +1,225 @@
+# Cubase 16 internals used by cubase-mcp
+
+Reverse-engineering reference for Cubase Pro **16.0.5.174** on macOS (arm64 slice), worked out with radare2,
+r2ghidra, the scripts in [re/](re/) and live inspection through `debug_inspect`. None of this is a public
+Steinberg API. Vtable slots, offsets and addresses can change with any Cubase update.
+
+Addresses are static addresses of the arm64 slice of the `Cubase 16` executable (image base 0x100000000), or
+offsets in the named bundle. The live address is the static address plus the ASLR slide of the session.
+**Slot numbers** count vtable entries; slots 0–2 are `queryInterface`, `addRef`, `release`.
+
+Status marks: **verified** = exercised live in Cubase and checked in the UI or by reading back;
+**static** = from disassembly only.
+
+---
+
+## 1. Getting in: the project plug-in host
+
+Cubase 16 hosts *project plug-ins* (the extensions in the right zone, used by Celemony Tonalic and Waves
+Illugen). A VST3 class with the category **`"Project Plugin Audio Class"`** is listed there. When the user
+activates it, Cubase loads it at every start.
+
+The context passed to `IPluginBase::initialize` (a `Steinberg::InterfaceProvider`) provides two entry points:
+
+| Interface | IID | Use |
+|---|---|---|
+| `IProjectPluginHost` | `575879F1-B270-48BF-821D-BE119CD3835F` | JSON requests to `projectplugin.bundle` (section 2) — verified |
+| `IHostClasses` | `EEC89683-80DB-4336-9177-273E138A763B` | Creates Cubase's internal objects (section 3) — verified |
+
+Interfaces of the plug-in side (declared in `source/projectplugin_iface.h`):
+
+| Interface | IID | Notes |
+|---|---|---|
+| `IProjectPlugin` | `7352BE70-C2C6-4F31-96D1-5C588BBBBAE7` | [3] `void`, Cubase's own `AXtFlowPlugin` leaves it empty |
+| `IProjectPlugin2` | `1BCAC41C-0F03-46AE-A4A9-29B2AA9B925A` | [3] `int32` flag that Cubase stores per plug-in |
+| `IProjectPluginRequestCallback` | (called directly, no QI) | [3] `started(id)`, [4] `finished(id, const char* const& json)`, [5] `failed(id)` |
+
+`ProjectPluginHost::request` (0x10189e56c) queries `IProjectPluginService` (`E20B81BA-5D39-4949-9C8E-E9693872DEF6`)
+on `projectplugin.bundle`, copies the JSON and returns a request id. The answer arrives asynchronously on the
+main thread through the callback.
+
+**Callback lifetime (verified, caused a crash before it was understood):** Cubase releases the callback object
+some time *after* `finished` — the request record's destructor (0x10189f96c) calls `release`. The callback
+must be truly reference counted and delete itself at zero.
+
+## 2. The JSON service (`projectplugin.bundle`)
+
+Every request has `command` and `payload_version` (`^\d{4}\.\d{2}\.\d{2}$`; the bundle's build date
+`"2026.10.01"` works). Answers carry `response_name`, `response_status` (`Success` / `Failure`) and for some
+commands `response_action`. All times are **seconds**.
+
+| `command` | Working request | Answer and notes (verified) |
+|---|---|---|
+| `CreateTracks` | `{"tracks":[{"type":"Audio","name":"X","clips":[{"type":"Audio","file_path":"/abs.wav","start_time":8.0,"length":1.0,"name":"Sine"}]}]}` | Creates tracks without a dialog. Track `type` is `Audio`, `folder` or `folderGroup` (`MIDI` silently makes an audio track). Clips need `"type":"Audio"`, a numeric `start_time` and a `length` (otherwise the event has length 0); `auto_convert` makes the request fail. |
+| `ExportMix` | `{"file_type":"WAV","range":{"mode":"Seconds","start_time":7,"duration":3}}` | Renders the mix to `<project>/MixDown/audiopreview.wav` (then `-01`, `-02` …); answer has `file_path`, `file_type`, `file_length`. `file_type` is `WAV` or `AIFF`. `range.mode` is `Seconds` or `Locators`. A `file_path` in the request is ignored. |
+| `Locators` | `{"action":"Get"}`, `{"action":"Set","left_locator_time":7,"right_locator_time":10}` | `action` is required. The answer to `Set` shows the old values; read with `Get` afterwards. |
+| `Transport` | `{"action":"Start","state":true}` | `action`: `Start`, `Stop`, `Record`, `Cycle`; `state` (bool) is required. |
+| `GetMusicalTrack` | `{"type":"Tempo","range":{"mode":"Seconds","start_time":0,"duration":30}}` | `type`: `Tempo`, `Key Signature`, `Chord`, `Bar Signature`. Answer `track[].events[]` with `start_time` and type-specific fields (`tempo`; `numerator`/`denominator` as strings; chord and key fields). |
+
+Request classes (RTTI): `CreateTracksRequest`, `MixExportRequest`, `TransportRequest`, `LocatorsRequest`,
+`GetMusicalTrackRequest`; the parser is at bundle offset 0x11230.
+
+## 3. Host classes
+
+`IHostClasses` has one method: slot 3 `tresult createInstance(const TUID cid, FUnknown** obj)`. It looks the
+cid up in a global hash table of 253 classes (registry static 0x1049f6bf0; list in
+[re/hostclasses_named.txt](re/hostclasses_named.txt)). **Class ids are interface IIDs**: asking for
+`IProjectEdit` yields a `PProjectEdit`.
+
+| cid | Class | Notes |
+|---|---|---|
+| `3D7C2813-8ABF-4AAE-A23A-11BF37214C36` | `MProject` | **Singleton.** Returns `IProjectInformation` (at +16). |
+| `3F322518-90F4-462A-B9E9-535C454C265E` | `PProjectEdit` | New edit transaction (`IProjectEdit2`). |
+| `127806AF-826D-4B67-BB4E-6A0748E32BC3` | `MMidiPartEvent` | New MIDI part (returns `IMidiPart`). |
+| `838CF1B8-1800-4443-8CA7-96B53B9E1238` | `MMidiNote` | New note (returns `IMidiEvent`, at +64). |
+| `762F3F61-11D1-4115-92F9-7AC6F239460F` | `GCommandManager` | Singleton; returns `IActionManager2`. |
+| `6B73C0E8-5531-44F3-A9BB-4038949E9F95` | `MAudioPartEvent` | Audio part (not used yet). |
+| `C0227FE4-0BEB-4AF2-950C-1B813D20E779` | `SelectionProvider` | `ISelectionProvider` (not used yet). |
+| `D9014178-1B1A-4C99-961F-84B8035F8E09` | `PTrackCreator` | `ITrackCreator` (not used yet). |
+
+IIDs live in Cubase as global `FUID` objects that are filled at start-up; [re/iid_names.txt](re/iid_names.txt)
+maps them to interface names.
+
+> **Warning.** On a *primary* vtable, slots 4 and 5 are the destructors. Calling them on the `MProject`
+> singleton deletes it and crashes Cubase. `debug_inspect` refuses primary slots 2/4/5 unless `force` is set.
+
+## 4. The project tree
+
+### IProjectInformation (MProject +16) — verified
+
+| Slot | Function |
+|---|---|
+| 3 | number of open projects |
+| 4 | `getProject(int index)` → `IProject4` |
+| 5 | **active project** → `IProject4` (field +0xe0, `MRoot` + 0x98) |
+| 6/7 | add/remove listener |
+
+### MRoot (the project)
+
+`MRoot` has `IProjectObject2` at +40 and `IProject4` at +152.
+
+`IProject4`:
+
+| Slot | Function | Status |
+|---|---|---|
+| 16 | `getEditContext(event or null)` → the `IProjectContext` of an `MEditContext`. `null` = root (track list); a track = its event list; a part = its content | verified |
+| 17 | `createTrack(const char* type)` → new track, not yet inserted. Types: `"midi"`, `"audio"`, `"instrument"`, `"folder"`, `"group"`, `"sampler"`, `"marker"`, `"folderGroup"` | verified for midi |
+| 3/4, 7, 9, 11–15 | length, sample rate, path, pool, marker/tempo/signature tracks | static |
+| 19/20 | add/remove listener | static |
+
+### IProjectObject / IProjectObject2 (at +40 on tracks, parts, notes) — verified
+
+IIDs `7A6F999F-BDBC-4BCC-AC40-3DABACE8A171` and `744BD8D2-5042-4DB1-B182-EE9103928774` resolve to the same
+sub-object.
+
+| Slot | Function |
+|---|---|
+| 10 | name as `const char16_t*` (**tracks only**; on parts it returns garbage) |
+| 11 | `setName(ctx, const char16_t*, edit)` |
+| 12 | is selected; 11/13–19 other flags |
+| 20 / 21 | `getStart(ctx)` / `setStart(ctx, double seconds, edit)` |
+| 22 | `getLength(ctx)` |
+| 24 / 25 | `getEnd(ctx)` / `setEnd(ctx, double seconds, edit)` |
+| 28 | `getChildren()` → `IProjectIterator` (caller releases it) |
+| 29 | parent |
+
+Setters write directly when `edit` is null and create an undo step when `edit` is an `IProjectEdit`.
+
+### IProjectIterator — verified
+
+Slot 5 `first()`, slot 3 `next()` (returns the current object, then advances; null at the end), slot 4
+`isDone()`, slot 8 `at(int index)`. Loop: `first(); while ((o = next())) …`.
+
+Observed tree: `MRoot` → `MFolderTrack` ("Eingang/Ausgang") → `MDeviceTrackEvent`; `MRoot` →
+`MMidiTrackEvent` → `MMidiPartEvent` → `MMidiNote` …
+
+### Notes — verified
+
+`MMidiNote`: `IProjectObject2` +40, `IMidiEvent` +64, `IMidiNoteEvent` +152.
+
+`IMidiEvent` (`280D584E-88EF-43EC-908F-7C22AE6994FB`):
+
+| Slot | Function |
+|---|---|
+| 3 | status byte (0x90) |
+| 4 / 5 | get/set channel (+0x20) |
+| 6 / 7 | get/set **pitch** (u16 at +0x22; the setter writes directly, without undo) |
+| 8 / 9 | get/set **velocity** (`(ctx, int, edit)`, undoable) |
+| 10 / 11 | get/set +0xa8 (probably release velocity) |
+
+### MIDI parts — verified
+
+`MMidiPartEvent` has `IMidiPart2` at +104: slots 3/4 transpose, 5/6 velocity shift, 7
+`initContent(unused, part)` creates the part's content container. Call `initContent` **before** setting the
+times, because it resets the length.
+
+## 5. Edit transactions: IProjectEdit
+
+`PProjectEdit` from `createInstance`. One commit is one undo step.
+
+| Slot | Function | Status |
+|---|---|---|
+| 3 | `setMode(int)`; 0 = undo (default), 2 = direct | static |
+| 4 | `commit(project, const char* label)` | verified |
+| 5 | `insert(ctx, event)`: tracks, parts, notes | verified |
+| 6 | `remove(ctx, event)`: notes, parts; tracks need a context whose container is the track list | verified |
+| 8 | insert track into a track list | static |
+| 11 | `insertTime(project, from, to)`: moves everything after `from` back | verified |
+| 12 | `deleteTime(project, int flag, from, to)`: flag 1 cuts and closes the gap (`MDeleteTimeAction`), flag 0 clears the range and splits crossing parts (`MDeleteRangeAction`) | verified |
+| 13 | `addStep(IEditStep*)` | static |
+
+### Recipes (all verified)
+
+`ctx(x)` = `IProject4.getEditContext(x)`, `edit` = new `PProjectEdit`.
+
+| Operation | Steps |
+|---|---|
+| Add track | `IProject4.createTrack("midi")` → optional `setName(ctx(null), name, null)` → `edit.insert(ctx(null), track)` → `edit.commit(project, label)` |
+| Rename track | `IProjectObject.setName(ctx(null), name, edit)` → commit |
+| Delete track | `edit.remove(ctx(null), track)` → commit |
+| New MIDI part | create `MMidiPartEvent` → `initContent(null, part)` → `setStart`/`setEnd` with `ctx(track)` and `edit = null` → `edit.insert(ctx(track), part)` → commit |
+| Write notes | create `MMidiNote` → set pitch (slot 7), velocity (slot 9), start/end with `ctx(part)` → `edit.insert(ctx(part), note)` for each note → one commit |
+| Delete notes | `edit.remove(ctx(part), note)` → commit |
+| Change velocity | `IMidiEvent.setVelocity(ctx(part), v, edit)` → commit |
+| Change pitch or timing | remove the note and insert a changed copy in the same edit |
+| Insert / delete / clear time | `edit.insertTime(project, a, b)` or `edit.deleteTime(project, 1 or 0, a, b)` → commit |
+| Undo | command `Edit/Undo` |
+
+## 6. Commands — verified
+
+`GCommandManager` (singleton, `*0x104b585d0 + 0x18`) returns `IActionManager2`:
+
+- slot 7 `dispatch(const char* category, const char* name)` → 0 executed, 1 not executed (unknown or disabled), 4 failed
+- slot 8 `isDisabled(category, name)` → 0 = available
+
+Names are the English internal names from `~/Library/Preferences/Cubase 16/Key Commands.xml` (about 2250
+commands in 68 categories), e.g. `Edit/Undo`, `Edit/Split at Cursor`, `MIDI/Quantize`, `Transport/Start`.
+Commands that open a dialog (for example `AddTrack/MIDI`) block until the user closes it.
+
+## 7. Other interfaces found (not used)
+
+| Where | Interfaces | Possible use |
+|---|---|---|
+| `OmnivocalAgent.bundle` (Yamaha) | `IProjectEditHook`, `IEditStep`, `ISKIEditExecution` | Writes notes and lyrics into parts; another route into edits |
+| `araservice` | `IARAContentAccess`, `IARAAudioReader`, `IARAPlaybackRegion` | Read audio and note content |
+| `hostchannelaccess` | `IMixerGainPropertyNotification`, `IProjectNotification` | Observe the mixer |
+| `linkservice` | `ITransportStartResolver`, `ITimerCallback` | Ableton Link, transport |
+| `Filters/dawproject.bundle` | DAWproject import/export | Project snapshots |
+| almost all components | `IActionHandler` (`7A43C28E-BAC2-48D1-B72D-1AA220FEBF10`, probable) | How actions reach components |
+
+Cubase has the entitlements `get-task-allow` and `disable-library-validation`: debuggers can attach and unsigned
+bundles load.
+
+## 8. Debug tools
+
+`debug_inspect` and `raw_request` are hidden unless debug mode is on:
+
+```bash
+mkdir -p ~/Library/Application\ Support/cubase-mcp && touch ~/Library/Application\ Support/cubase-mcp/debug
+```
+
+Then restart Cubase. `debug_inspect` actions: `describe` (class, bases, RTTI), `qi`, `vtable`, `call` (vtable
+slot or static `function` address; arguments: numbers, `'#N'` handles, `'str:..'`, `'str16:..'`, `'buf:N'`,
+`'f:1.0'`), `adopt` (raw pointer → handle) and `read` (memory). Roots: `context`, `host`, `plugin`, `handler`.
+Calls are guarded against `SIGSEGV`/`SIGBUS`, but a wrong call can still corrupt Cubase's state or delete
+objects. [re/insp.py](re/insp.py) is a small Python client.

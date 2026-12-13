@@ -1,13 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 // Live introspection of host objects (RE aid): object handles, queryInterface probing,
 // RTTI class/base names, vtable addresses, guarded calls. All object access runs on the main thread.
 #pragma once
 
 #include "pluginterfaces/base/funknown.h"
-#include "../third_party/nlohmann/json.hpp"
+#include "nlohmann/json.hpp"
 #include <functional>
 #include <string>
 
-namespace CubaseFlow::Introspect {
+namespace CubaseMcp::Introspect {
 
 /** Register a root object (e.g. "context", "host"). addRef'd while registered. */
 void registerRoot (const std::string& name, Steinberg::FUnknown* obj);
@@ -41,4 +43,4 @@ bool runGuarded (const std::function<void ()>& fn, std::string& error);
 /** Run fn on the main thread and wait (fn must not throw). */
 void onMain (void (*fn) (void*), void* ctx);
 
-} // namespace CubaseFlow::Introspect
+} // namespace CubaseMcp::Introspect

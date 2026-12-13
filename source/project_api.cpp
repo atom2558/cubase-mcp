@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 #include "project_api.h"
 #include "introspect.h"
 
@@ -13,7 +15,7 @@
 using json = nlohmann::json;
 using namespace Steinberg;
 
-namespace CubaseFlow::ProjectApi {
+namespace CubaseMcp::ProjectApi {
 
 //========================================================================
 // Time map
@@ -969,4 +971,4 @@ json editTime (const json& args, const TimeMap& tm)
 	});
 }
 
-} // namespace CubaseFlow::ProjectApi
+} // namespace CubaseMcp::ProjectApi

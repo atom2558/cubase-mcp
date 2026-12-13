@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 #include "projectplugin_iface.h"
 
 namespace Steinberg {

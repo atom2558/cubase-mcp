@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
+#include "tools.h"
+#include "host_bridge.h"
+#include "introspect.h"
+#include "project_api.h"
+#include "version.h"
+
+#include <sys/stat.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <stdexcept>
+#include <vector>
+
+using json = nlohmann::json;
+
+namespace CubaseMcp::Tools {
+
+namespace P = CubaseMcp::ProjectApi;
+
+static const char* kPayloadVersion = "2026.10.01"; // format ^\d{4}\.\d{2}\.\d{2}$ (projectplugin.bundle)
+
+//------------------------------------------------------------------------
+// Audio file length (seconds) from WAV/RF64/AIFF headers; < 0 if unknown.
+//------------------------------------------------------------------------
+static uint32_t le32 (const unsigned char* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint16_t le16 (const unsigned char* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t be32 (const unsigned char* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+
+static double audioFileSeconds (const std::string& path)
+{
+	FILE* f = fopen (path.c_str (), "rb");
+	if (!f)
+		return -1;
+	unsigned char hdr[12];
+	double result = -1;
+	if (fread (hdr, 1, 12, f) == 12)
+	{
+		bool riff = !memcmp (hdr, "RIFF", 4) || !memcmp (hdr, "RF64", 4);
+		bool aiff = !memcmp (hdr, "FORM", 4) && (!memcmp (hdr + 8, "AIFF", 4) || !memcmp (hdr + 8, "AIFC", 4));
+		uint64_t ds64Data = 0;
+		uint32_t byteRate = 0;
+		unsigned char ch[8];
+		while (result < 0 && fread (ch, 1, 8, f) == 8)
+		{
+			uint32_t size = riff ? le32 (ch + 4) : be32 (ch + 4);
+			long next = ftell (f) + (long)size + (size & 1);
+			if (riff && !memcmp (ch, "ds64", 4))
+			{
+				unsigned char b[16];
+				if (fread (b, 1, 16, f) == 16)
+					ds64Data = (uint64_t)le32 (b + 8) | ((uint64_t)le32 (b + 12) << 32);
+			}
+			else if (riff && !memcmp (ch, "fmt ", 4))
+			{
+				unsigned char b[16];
+				if (fread (b, 1, 16, f) == 16)
+					byteRate = le32 (b + 8);
+			}
+			else if (riff && !memcmp (ch, "data", 4) && byteRate)
+			{
+				uint64_t dataSize = (size == 0xFFFFFFFF && ds64Data) ? ds64Data : size;
+				result = (double)dataSize / byteRate;
+			}
+			else if (aiff && !memcmp (ch, "COMM", 4))
+			{
+				unsigned char b[18];
+				if (fread (b, 1, 18, f) == 18)
+				{
+					uint32_t frames = be32 (b + 2);
+					// 80-bit IEEE extended sample rate
+					int exp = ((b[8] & 0x7F) << 8) | b[9];
+					uint64_t mant = 0;
+					for (int i = 0; i < 8; ++i)
+						mant = (mant << 8) | b[10 + i];
+					double rate = ldexp ((double)mant, exp - 16383 - 63);
+					if (rate > 0)
+						result = frames / rate;
+				}
+			}
+			if (fseek (f, next, SEEK_SET) != 0)
+				break;
+		}
+	}
+	fclose (f);
+	return result;
+}
+
+//------------------------------------------------------------------------
+// Cubase project plug-in service (projectplugin.bundle)
+//------------------------------------------------------------------------
+/** Runs a request and returns Cubase's response document; throws on failure. */
+static json cubase (json payload, double timeout = 30.0)
+{
+	payload["payload_version"] = kPayloadVersion;
+	auto r = HostBridge::instance ().request (payload.dump (), timeout);
+	if (!r.ok)
+		throw std::runtime_error (r.error.empty () ? "Cubase did not answer" : r.error);
+	auto resp = json::parse (r.json, nullptr, false);
+	if (resp.is_discarded ())
+		throw std::runtime_error ("unreadable answer from Cubase");
+	std::string status = resp.value ("response_status", "");
+	if (!status.empty () && status != "Success")
+		throw std::runtime_error ("Cubase answered " + status + ": " + resp.dump ());
+	return resp;
+}
+
+static json musicalTrack (const char* type, double from = 0, double duration = 360000.0)
+{
+	try
+	{
+		return {{"response", cubase ({{"command", "GetMusicalTrack"},
+		                              {"type", type},
+		                              {"range", {{"mode", "Seconds"}, {"start_time", from}, {"duration", duration}}}},
+		                             10.0)}};
+	}
+	catch (const std::exception&)
+	{
+		return json::object (); // the time map falls back to 120 bpm, 4/4
+	}
+}
+
+static P::TimeMap timeMap () { return P::TimeMap::fromCubase (musicalTrack ("Tempo"), musicalTrack ("Bar Signature")); }
+
+/** project_api functions report errors as {"error": "..."} */
+static json checked (json r)
+{
+	if (r.is_object () && r.contains ("error"))
+		throw std::runtime_error (r["error"].get<std::string> ());
+	return r;
+}
+
+static double num (const json& v, double def) { return v.is_number () ? v.get<double> () : def; }
+
+//------------------------------------------------------------------------
+// Schema helpers
+//------------------------------------------------------------------------
+static json obj (json props, json required = json::array ())
+{
+	return {{"type", "object"}, {"properties", std::move (props)}, {"required", std::move (required)}, {"additionalProperties", false}};
+}
+static json str (const std::string& d) { return {{"type", "string"}, {"description", d}}; }
+static json integer (const std::string& d) { return {{"type", "integer"}, {"description", d}}; }
+static json number (const std::string& d) { return {{"type", "number"}, {"description", d}}; }
+static json boolean (const std::string& d) { return {{"type", "boolean"}, {"description", d}}; }
+static json oneOf (std::vector<std::string> values, const std::string& d) { return {{"type", "string"}, {"enum", values}, {"description", d}}; }
+
+static const json kPos = {
+    {"type", {"number", "string"}},
+    {"description", "Project position: bar number (1 = project start, 9.5 = middle of bar 9), \"bar.beat.sixteenth.tick\" such as "
+                    "\"5.3.1.0\" (120 ticks per sixteenth), or seconds such as \"12.5s\""}};
+static const json kTrack = {{"type", {"string", "integer"}},
+                            {"description", "Track id from project_overview (\"trk_...\"), 1-based index, or exact track name"}};
+static const json kPitch = {{"type", {"integer", "string"}}, {"description", "MIDI note number or name: 60 = \"C3\", \"F#2\", \"Bb4\""}};
+
+struct Hints
+{
+	bool readOnly = false, destructive = false, idempotent = false;
+};
+
+struct Tool
+{
+	std::string name, title, description;
+	json input;
+	Hints hints;
+	std::function<json (const json&)> run;
+	bool debug = false;
+};
+
+//------------------------------------------------------------------------
+// Tool table
+//------------------------------------------------------------------------
+static std::vector<Tool> makeTools ()
+{
+	std::vector<Tool> t;
+
+	// --- reading -------------------------------------------------------
+	t.push_back ({"project_overview",
+	              "Project overview",
+	              "The open project at a glance: tempo map, time signatures and every track (id, index, name, type, folder) "
+	              "with its parts (id, start/end position, note count). Call this first; the ids are used by the other tools.",
+	              obj (json::object ()),
+	              {true, false, true},
+	              [] (const json&) { return checked (P::overview (timeMap ())); }});
+
+	t.push_back ({"get_notes",
+	              "Read MIDI notes",
+	              "MIDI notes of a track, optionally only those starting in [from, to). Per note: id, pitch (number and name, "
+	              "C3 = 60), pos (bar.beat.sixteenth.tick), start (beats after 'from', or after the project start), length "
+	              "(beats, 1 = quarter note), velocity, channel. Notes are grouped by part.",
+	              obj ({{"track", kTrack}, {"from", kPos}, {"to", kPos}}, {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getNotes (a, timeMap ())); }});
+
+	t.push_back ({"get_chords_and_keys",
+	              "Read chord and key tracks",
+	              "Events of the chord track and the key signature track, optionally in [from, to).",
+	              obj ({{"from", kPos}, {"to", kPos}}),
+	              {true, false, true},
+	              [] (const json& a) {
+		              auto tm = timeMap ();
+		              double from = a.contains ("from") ? tm.parsePosition (a["from"]) : 0.0;
+		              double to = a.contains ("to") ? tm.parsePosition (a["to"]) : 360000.0;
+		              if (to <= from)
+			              throw std::runtime_error ("'to' must be after 'from'");
+		              auto collect = [&] (const char* type) {
+			              json out = json::array ();
+			              auto r = musicalTrack (type, from, to - from);
+			              if (r.contains ("response") && r["response"].contains ("track"))
+				              for (auto& trk : r["response"]["track"])
+					              for (auto e : trk.value ("events", json::array ()))
+					              {
+						              if (e.contains ("start_time") && e["start_time"].is_number ())
+							              e["pos"] = tm.format (e["start_time"].get<double> ());
+						              out.push_back (e);
+					              }
+			              return out;
+		              };
+		              return json {{"chords", collect ("Chord")}, {"keys", collect ("Key Signature")}};
+	              }});
+
+	// --- MIDI editing --------------------------------------------------
+	t.push_back (
+	    {"write_notes",
+	     "Write MIDI notes",
+	     "Write notes onto a MIDI or instrument track. Note start is given in beats after 'start' (0, 0.5, 1.25 ...) or as an "
+	     "absolute 'pos'; length in beats. The notes go into the part under 'start' or the part ending exactly there (which "
+	     "is extended); otherwise a new part spanning whole bars is created. mode 'replace' first removes the notes that start "
+	     "in [start, start + length) - use it to rewrite a section in place. One undo step (two when a part is created).",
+	     obj ({{"track", kTrack},
+	           {"start", kPos},
+	           {"length", number ("Length of the range in beats (default: up to the end of the last note)")},
+	           {"mode", oneOf ({"add", "replace"}, "add (default) or replace")},
+	           {"notes",
+	            {{"type", "array"},
+	             {"items",
+	              obj ({{"pitch", kPitch},
+	                    {"start", number ("Beats after the range start (default 0)")},
+	                    {"pos", kPos},
+	                    {"length", number ("Beats (default 1)")},
+	                    {"velocity", integer ("1-127 (default 100)")},
+	                    {"channel", integer ("1-16 (default 1)")}},
+	                   {"pitch"})}}}},
+	          {"track", "start", "notes"}),
+	     {false, true, false},
+	     [] (const json& a) { return checked (P::writeNotes (a, timeMap ())); }});
+
+	t.push_back ({"edit_notes",
+	              "Edit or delete MIDI notes",
+	              "Change or delete existing notes by id (from get_notes) in one undo step. Per change: pitch or transpose "
+	              "(semitones), velocity, move (beats, +/-) or pos (absolute), length (beats). Notes whose pitch or timing "
+	              "change are replaced and get new ids, returned in replaced_ids.",
+	              obj ({{"changes",
+	                     {{"type", "array"},
+	                      {"items",
+	                       obj ({{"id", str ("Note id")},
+	                             {"pitch", kPitch},
+	                             {"transpose", integer ("Semitones, +/-")},
+	                             {"velocity", integer ("1-127")},
+	                             {"move", number ("Beats, +/-")},
+	                             {"pos", kPos},
+	                             {"length", number ("Beats")}},
+	                            {"id"})}}},
+	                    {"delete", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Ids of notes to delete"}}}}),
+	              {false, true, false},
+	              [] (const json& a) { return checked (P::editNotes (a, timeMap ())); }});
+
+	// --- tracks and arrangement ----------------------------------------
+	t.push_back ({"add_track",
+	              "Add a track",
+	              "Add an empty track at the end of the track list (one undo step).",
+	              obj ({{"type", oneOf ({"midi", "instrument", "audio", "folder", "group"}, "default midi")},
+	                    {"name", str ("Track name")}}),
+	              {false, false, false},
+	              [] (const json& a) { return checked (P::addTrack (a)); }});
+
+	t.push_back ({"update_track",
+	              "Rename or delete a track",
+	              "Rename a track, or delete it together with all its parts (delete: true). One undo step.",
+	              obj ({{"track", kTrack}, {"name", str ("New name")}, {"delete", boolean ("Delete the track")}}, {"track"}),
+	              {false, true, false},
+	              [] (const json& a) { return checked (P::updateTrack (a)); }});
+
+	t.push_back ({"edit_time",
+	              "Insert, delete or clear time",
+	              "Arrange sections across all tracks in one undo step. insert: insert empty time in [from, to) and move "
+	              "everything after it back. delete: cut [from, to) out and close the gap. clear: remove the content of "
+	              "[from, to) and keep the gap; parts crossing the borders are split.",
+	              obj ({{"action", oneOf ({"insert", "delete", "clear"}, "What to do")}, {"from", kPos}, {"to", kPos}},
+	                   {"action", "from", "to"}),
+	              {false, true, false},
+	              [] (const json& a) { return checked (P::editTime (a, timeMap ())); }});
+
+	t.push_back ({"import_audio",
+	              "Import audio files",
+	              "Create a new audio track with audio files (WAV/AIFF) placed at project positions.",
+	              obj ({{"track_name", str ("Name of the new audio track")},
+	                    {"files",
+	                     {{"type", "array"},
+	                      {"items",
+	                       obj ({{"path", str ("Absolute path of a WAV or AIFF file")},
+	                             {"pos", kPos},
+	                             {"name", str ("Event name")}},
+	                            {"path"})}}}},
+	                   {"files"}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              auto tm = timeMap ();
+		              json clips = json::array ();
+		              for (auto& f : a.value ("files", json::array ()))
+		              {
+			              std::string path = f.value ("path", "");
+			              double len = audioFileSeconds (path);
+			              if (len <= 0)
+				              throw std::runtime_error ("not a readable WAV/AIFF file: " + path);
+			              json c = {{"type", "Audio"},
+			                        {"file_path", path},
+			                        {"start_time", f.contains ("pos") ? tm.parsePosition (f["pos"]) : 0.0},
+			                        {"length", len}};
+			              if (f.contains ("name"))
+				              c["name"] = f["name"];
+			              clips.push_back (c);
+		              }
+		              json track = {{"type", "Audio"}, {"clips", clips}};
+		              if (a.contains ("track_name"))
+			              track["name"] = a["track_name"];
+		              auto r = cubase ({{"command", "CreateTracks"}, {"tracks", json::array ({track})}});
+		              return json {{"created", r.value ("tracks", json::array ())}};
+	              }});
+
+	t.push_back ({"undo",
+	              "Undo or redo",
+	              "Undo the last edit steps in Cubase (or redo them with redo: true), e.g. to go back after listening.",
+	              obj ({{"steps", integer ("Number of steps, default 1")}, {"redo", boolean ("Redo instead of undo")}}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              int steps = std::clamp ((int)num (a.value ("steps", json (1)), 1), 1, 50);
+		              bool redo = a.value ("redo", false);
+		              int done = 0;
+		              for (; done < steps; ++done)
+			              if (!Introspect::command ("Edit", redo ? "Redo" : "Undo", false).value ("executed", false))
+				              break;
+		              if (!done)
+			              throw std::runtime_error (redo ? "nothing to redo" : "nothing to undo");
+		              return json {{redo ? "redone" : "undone", done}};
+	              }});
+
+	// --- listening -----------------------------------------------------
+	t.push_back ({"export_mix",
+	              "Render audio to listen",
+	              "Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, "
+	              "so the result can be listened to. Cubase writes to the project's MixDown folder (audiopreview.wav, numbered "
+	              "-01, -02 ... when the file exists).",
+	              obj ({{"from", kPos}, {"to", kPos}, {"format", oneOf ({"wav", "aiff"}, "default wav")}}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              auto tm = timeMap ();
+		              json range = {{"mode", "Locators"}};
+		              if (a.contains ("from") || a.contains ("to"))
+		              {
+			              if (!a.contains ("from") || !a.contains ("to"))
+				              throw std::runtime_error ("give both 'from' and 'to', or neither (locators)");
+			              double from = tm.parsePosition (a["from"]), to = tm.parsePosition (a["to"]);
+			              if (to <= from)
+				              throw std::runtime_error ("'to' must be after 'from'");
+			              range = {{"mode", "Seconds"}, {"start_time", from}, {"duration", to - from}};
+		              }
+		              std::string fmt = a.value ("format", "wav") == "aiff" ? "AIFF" : "WAV";
+		              auto r = cubase ({{"command", "ExportMix"}, {"file_type", fmt}, {"range", range}}, 600.0);
+		              return json {{"file", r.value ("file_path", "")},
+		                           {"format", r.value ("file_type", fmt)},
+		                           {"length_s", r.value ("file_length", 0.0)}};
+	              }});
+
+	t.push_back ({"locators",
+	              "Get or set the locators",
+	              "Get the left and right locators, or set them when both 'left' and 'right' are given.",
+	              obj ({{"left", kPos}, {"right", kPos}}),
+	              {false, false, true},
+	              [] (const json& a) {
+		              auto tm = timeMap ();
+		              if (a.contains ("left") || a.contains ("right"))
+		              {
+			              if (!a.contains ("left") || !a.contains ("right"))
+				              throw std::runtime_error ("give both 'left' and 'right'");
+			              double l = tm.parsePosition (a["left"]), r = tm.parsePosition (a["right"]);
+			              if (r <= l)
+				              throw std::runtime_error ("'right' must be after 'left'");
+			              cubase ({{"command", "Locators"}, {"action", "Set"}, {"left_locator_time", l}, {"right_locator_time", r}});
+		              }
+		              auto g = cubase ({{"command", "Locators"}, {"action", "Get"}});
+		              double l = g.value ("left_locator_time", 0.0), r = g.value ("right_locator_time", 0.0);
+		              return json {{"left", tm.format (l)}, {"right", tm.format (r)}, {"left_s", l}, {"right_s", r}};
+	              }});
+
+	t.push_back ({"transport",
+	              "Transport",
+	              "Start or stop playback, switch recording or cycle on or off.",
+	              obj ({{"action", oneOf ({"play", "stop", "record", "cycle"}, "What to do")},
+	                    {"state", boolean ("For record/cycle: on (default) or off")}},
+	                   {"action"}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              std::string act = a.value ("action", "");
+		              static const std::map<std::string, std::string> m = {{"play", "Start"}, {"stop", "Stop"}, {"record", "Record"}, {"cycle", "Cycle"}};
+		              if (!m.count (act))
+			              throw std::runtime_error ("action must be play, stop, record or cycle");
+		              cubase ({{"command", "Transport"}, {"action", m.at (act)}, {"state", a.value ("state", true)}});
+		              return json {{"action", act}, {"done", true}};
+	              }});
+
+	// --- Cubase commands -----------------------------------------------
+	t.push_back ({"run_command",
+	              "Run a Cubase command",
+	              "Execute any Cubase command from the Key Commands catalogue (English internal names, see list_commands), "
+	              "e.g. {category: 'Edit', name: 'Split At Cursor'} or {category: 'MIDI', name: 'Quantize'}. Commands act on "
+	              "the current selection and cursor like the menu item. Commands that open dialogs wait for the user. "
+	              "check_only reports whether the command is currently available without running it.",
+	              obj ({{"category", str ("Command category")}, {"name", str ("Command name")}, {"check_only", boolean ("Only check")}},
+	                   {"category", "name"}),
+	              {false, true, false},
+	              [] (const json& a) {
+		              auto r = Introspect::command (a.value ("category", ""), a.value ("name", ""), a.value ("check_only", false));
+		              if (r.contains ("error"))
+			              throw std::runtime_error (r["error"].get<std::string> ());
+		              if (r.contains ("executed") && !r["executed"].get<bool> ())
+			              throw std::runtime_error ("Cubase did not execute the command (unknown or not available now)");
+		              return r;
+	              }});
+
+	t.push_back ({"list_commands",
+	              "Search Cubase commands",
+	              "Search the Key Commands catalogue (category + name) for run_command.",
+	              obj ({{"filter", str ("Case-insensitive substring, e.g. 'split' or 'quantize'")}, {"limit", integer ("Default 100")}}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (Introspect::listCommands (a.value ("filter", ""), (int)num (a.value ("limit", json (100)), 100))); }});
+
+	t.push_back ({"cubase_status",
+	              "Connection status",
+	              "Version of the extension and whether it is connected to Cubase.",
+	              obj (json::object ()),
+	              {true, false, true},
+	              [] (const json&) {
+		              return json {{"version", CUBASE_MCP_VERSION_STR}, {"connected", HostBridge::instance ().hasHost ()}, {"debug_tools", debugEnabled ()}};
+	              }});
+
+	// --- debug (reverse engineering) -----------------------------------
+	t.push_back ({"debug_inspect",
+	              "Inspect host objects (debug)",
+	              "Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | "
+	              "vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | "
+	              "adopt(address) | read(address, size). Roots: context, host, plugin, handler. call args: numbers, '#N', "
+	              "'str:..', 'str16:..', 'buf:N', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes "
+	              "but can corrupt Cubase's state.",
+	              obj ({{"action", oneOf ({"describe", "qi", "vtable", "call", "adopt", "read"}, "")},
+	                    {"handle", {{"type", "string"}}},
+	                    {"iids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+	                    {"first", {{"type", "integer"}}},
+	                    {"count", {{"type", "integer"}}},
+	                    {"slot", {{"type", "integer"}}},
+	                    {"args", {{"type", "array"}}},
+	                    {"ret", {{"type", "string"}}},
+	                    {"address", {{"type", "string"}}},
+	                    {"size", {{"type", "integer"}}},
+	                    {"function", str ("Static (unslid) code address in the Cubase executable; this = handle (or 'none')")},
+	                    {"force", boolean ("Allow release/destructor slots")}},
+	                   {"action"}),
+	              {false, true, false},
+	              [] (const json& a) {
+		              namespace I = CubaseMcp::Introspect;
+		              std::string act = a.value ("action", "describe");
+		              std::string h = a.value ("handle", "context");
+		              json out;
+		              if (act == "describe") out = I::describe (h);
+		              else if (act == "qi") out = I::queryInterfaces (h, a.value ("iids", json::array ()));
+		              else if (act == "vtable") out = I::vtable (h, a.value ("first", 0), a.value ("count", 16));
+		              else if (act == "call") out = I::call (h, a.value ("slot", 0), a.value ("args", json::array ()), a.value ("ret", "u64"), a.value ("function", ""), a.value ("force", false));
+		              else if (act == "adopt") out = I::adopt (a.value ("address", ""));
+		              else if (act == "read") out = I::readMemory (a.value ("address", ""), a.value ("size", 64));
+		              else throw std::runtime_error ("unknown action");
+		              if (!out.is_object ())
+			              out = json {{"result", out}};
+		              return checked (out);
+	              },
+	              true});
+
+	t.push_back ({"raw_request",
+	              "Raw project plug-in request (debug)",
+	              "Send a raw JSON request to Cubase's project plug-in service (command: CreateTracks | ExportMix | Transport | "
+	              "Locators | GetMusicalTrack). payload_version is added automatically.",
+	              obj ({{"payload", {{"type", "object"}}}, {"timeout_s", number ("Default 60")}}, {"payload"}),
+	              {false, true, false},
+	              [] (const json& a) { return cubase (a.value ("payload", json::object ()), num (a.value ("timeout_s", json (60)), 60)); },
+	              true});
+	return t;
+}
+
+static const std::vector<Tool>& tools ()
+{
+	static const std::vector<Tool> t = makeTools ();
+	return t;
+}
+
+//------------------------------------------------------------------------
+bool debugEnabled ()
+{
+	if (const char* e = getenv ("CUBASE_MCP_DEBUG"))
+		if (*e && strcmp (e, "0") != 0)
+			return true;
+	const char* home = getenv ("HOME");
+	if (!home)
+		return false;
+	struct stat st {};
+	return stat ((std::string (home) + "/Library/Application Support/cubase-mcp/debug").c_str (), &st) == 0;
+}
+
+json list ()
+{
+	json out = json::array ();
+	bool dbg = debugEnabled ();
+	for (auto& t : tools ())
+	{
+		if (t.debug && !dbg)
+			continue;
+		out.push_back ({{"name", t.name},
+		                {"title", t.title},
+		                {"description", t.description},
+		                {"inputSchema", t.input},
+		                {"annotations",
+		                 {{"title", t.title},
+		                  {"readOnlyHint", t.hints.readOnly},
+		                  {"destructiveHint", t.hints.destructive},
+		                  {"idempotentHint", t.hints.idempotent},
+		                  {"openWorldHint", false}}}});
+	}
+	return out;
+}
+
+Result call (const std::string& name, const json& args)
+{
+	Result r;
+	auto it = std::find_if (tools ().begin (), tools ().end (), [&] (const Tool& t) { return t.name == name; });
+	if (it == tools ().end () || (it->debug && !debugEnabled ()))
+	{
+		r.known = false;
+		return r;
+	}
+	if (!args.is_object ())
+	{
+		r.isError = true;
+		r.text = "arguments must be an object";
+		return r;
+	}
+	try
+	{
+		json out = it->run (args);
+		r.structured = out.is_object () ? out : json {{"result", out}};
+		r.text = r.structured.dump (1);
+	}
+	catch (const std::exception& e)
+	{
+		r.isError = true;
+		r.text = std::string ("Error: ") + e.what ();
+	}
+	log ("tool %s -> %s", name.c_str (), r.isError ? r.text.c_str () : "ok");
+	return r;
+}
+
+const char* instructions ()
+{
+	return "cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes "
+	       "-> change with write_notes / edit_notes / edit_time -> export_mix the section and listen -> undo if it is "
+	       "worse. Positions are bars (1 = project start), \"bar.beat.sixteenth.tick\" strings or \"<seconds>s\"; note "
+	       "starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Every edit "
+	       "is one named undo step in Cubase. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after "
+	       "undo.";
+}
+
+} // namespace CubaseMcp::Tools

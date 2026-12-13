@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 #include "introspect.h"
 #include "host_bridge.h"
 
@@ -24,7 +26,7 @@
 using json = nlohmann::json;
 using namespace Steinberg;
 
-namespace CubaseFlow::Introspect {
+namespace CubaseMcp::Introspect {
 
 //------------------------------------------------------------------------
 // Handle registry
@@ -756,4 +758,4 @@ json listCommands (const std::string& filter, int limit)
 	return {{"total", total}, {"commands", out}};
 }
 
-} // namespace CubaseFlow::Introspect
+} // namespace CubaseMcp::Introspect

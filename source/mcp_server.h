@@ -1,7 +1,9 @@
-// Minimal MCP server (Streamable HTTP transport, JSON responses) running inside Cubase.
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
+// MCP server running inside Cubase: Streamable HTTP transport (JSON responses) on 127.0.0.1.
 #pragma once
 
-namespace CubaseFlow {
+namespace CubaseMcp {
 
 constexpr int kDefaultPort = 7720; // override with env CUBASE_MCP_PORT
 
@@ -9,4 +11,4 @@ constexpr int kDefaultPort = 7720; // override with env CUBASE_MCP_PORT
 void mcpServerAcquire ();
 void mcpServerRelease ();
 
-} // namespace CubaseFlow
+} // namespace CubaseMcp

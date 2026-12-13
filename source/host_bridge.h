@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
 // Bridge between the MCP server thread and Cubase's IProjectPluginHost (main thread).
 #pragma once
 
@@ -5,7 +7,7 @@
 #include <string>
 #include <optional>
 
-namespace CubaseFlow {
+namespace CubaseMcp {
 
 struct RequestResult
 {
@@ -35,4 +37,4 @@ private:
 
 void log (const char* fmt, ...);
 
-} // namespace CubaseFlow
+} // namespace CubaseMcp
