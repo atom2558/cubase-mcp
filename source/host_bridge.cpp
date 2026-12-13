@@ -1,0 +1,206 @@
+#include "host_bridge.h"
+
+#include <dispatch/dispatch.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <ctime>
+#include <memory>
+#include <mutex>
+#include <unistd.h>
+
+using namespace Steinberg;
+
+namespace CubaseFlow {
+
+//------------------------------------------------------------------------
+void log (const char* fmt, ...)
+{
+	static std::mutex m;
+	std::lock_guard<std::mutex> lock (m);
+	std::string path = std::string (getenv ("HOME") ? getenv ("HOME") : "/tmp") + "/Library/Logs/CubaseMCP.log";
+	FILE* f = fopen (path.c_str (), "a");
+	if (!f)
+		return;
+	time_t t = time (nullptr);
+	char ts[32];
+	strftime (ts, sizeof (ts), "%Y-%m-%d %H:%M:%S", localtime (&t));
+	fprintf (f, "%s [%d] ", ts, getpid ());
+	va_list ap;
+	va_start (ap, fmt);
+	vfprintf (f, fmt, ap);
+	va_end (ap);
+	fputc ('\n', f);
+	fclose (f);
+}
+
+//------------------------------------------------------------------------
+/** One pending request; also the callback object handed to Cubase. */
+class PendingRequest : public IProjectPluginRequestCallback
+{
+public:
+	std::mutex m;
+	std::condition_variable cv;
+	bool done = false;
+	bool ok = false;
+	std::string json;
+	uint64 id = 0;
+
+	void PLUGIN_API requestStarted (uint64 requestId) override { log ("request %llu started", requestId); }
+	void PLUGIN_API requestFinished (uint64 requestId, const char* const& response) override
+	{
+		std::lock_guard<std::mutex> lock (m);
+		json = response ? response : "";
+		ok = true;
+		done = true;
+		log ("request %llu finished: %.300s", requestId, json.c_str ());
+		cv.notify_all ();
+	}
+	void PLUGIN_API requestFailed (uint64 requestId) override
+	{
+		std::lock_guard<std::mutex> lock (m);
+		ok = false;
+		done = true;
+		log ("request %llu failed", requestId);
+		cv.notify_all ();
+	}
+
+	// FUnknown – real COM refcounting. Cubase releases the callback some time after the request
+	// finished (crash 2026-12-13 when it was freed earlier), so the object deletes itself at 0.
+	tresult PLUGIN_API queryInterface (const TUID _iid, void** obj) override
+	{
+		if (FUnknownPrivate::iidEqual (_iid, FUnknown::iid))
+		{
+			*obj = this;
+			addRef ();
+			return kResultOk;
+		}
+		*obj = nullptr;
+		return kNoInterface;
+	}
+	uint32 PLUGIN_API addRef () override { return ++refs; }
+	uint32 PLUGIN_API release () override
+	{
+		uint32 r = --refs;
+		if (r == 0)
+			delete this;
+		return r;
+	}
+	std::atomic<uint32> refs {1};
+};
+
+//------------------------------------------------------------------------
+struct HostBridge::Impl
+{
+	std::mutex m;
+	IProjectPluginHost* host = nullptr;
+};
+
+HostBridge& HostBridge::instance ()
+{
+	static HostBridge b;
+	return b;
+}
+
+HostBridge::Impl* HostBridge::impl ()
+{
+	static Impl i;
+	return &i;
+}
+
+void HostBridge::setHost (IProjectPluginHost* host)
+{
+	std::lock_guard<std::mutex> lock (impl ()->m);
+	if (host)
+		host->addRef ();
+	if (impl ()->host)
+		impl ()->host->release ();
+	impl ()->host = host;
+}
+
+bool HostBridge::hasHost () const
+{
+	auto* i = const_cast<HostBridge*> (this)->impl ();
+	std::lock_guard<std::mutex> lock (i->m);
+	return i->host != nullptr;
+}
+
+RequestResult HostBridge::request (const std::string& json, double timeoutSeconds)
+{
+	RequestResult r;
+	IProjectPluginHost* host = nullptr;
+	{
+		std::lock_guard<std::mutex> lock (impl ()->m);
+		host = impl ()->host;
+		if (host)
+			host->addRef ();
+	}
+	if (!host)
+	{
+		r.error = "Cubase project plugin host not available (is the Cubase MCP extension active?)";
+		return r;
+	}
+
+	// refs: 1 for this function, 1 for the dispatch context, 1 handed to Cubase (which releases the
+	// callback when it is done; if Cubase also addRefs itself, the object leaks a few bytes instead
+	// of being freed while Cubase still holds it)
+	auto* pending = new PendingRequest ();
+	pending->addRef (); // Ctx
+	pending->addRef (); // Cubase
+	struct Ctx
+	{
+		IProjectPluginHost* host;
+		PendingRequest* pending;
+		std::string json;
+		tresult result = kResultFalse;
+	};
+	auto* ctx = new Ctx {host, pending, json};
+
+	log ("request -> %.500s", json.c_str ());
+	// Cubase's object model is single-threaded: issue the request on the main thread.
+	dispatch_async_f (dispatch_get_main_queue (), ctx, [] (void* p) {
+		auto* c = static_cast<Ctx*> (p);
+		const char* s = c->json.c_str ();
+		uint64 id = 0;
+		c->result = c->host->request (s, c->pending, id);
+		c->pending->id = id;
+		log ("host->request returned %d, id %llu", c->result, id);
+		if (c->result != kResultOk)
+		{
+			std::lock_guard<std::mutex> lock (c->pending->m);
+			if (!c->pending->done)
+			{
+				c->pending->done = true;
+				c->pending->ok = false;
+				c->pending->cv.notify_all ();
+			}
+			c->pending->release (); // Cubase never took the callback
+		}
+		c->pending->release ();
+		c->host->release ();
+		delete c;
+	});
+
+	std::unique_lock<std::mutex> lock (pending->m);
+	bool finished = pending->cv.wait_for (lock, std::chrono::duration<double> (timeoutSeconds),
+	                                      [&] { return pending->done; });
+	if (!finished)
+	{
+		r.timedOut = true;
+		r.error = "timeout waiting for Cubase";
+		lock.unlock ();
+		pending->release ();
+		return r;
+	}
+	r.ok = pending->ok;
+	r.json = pending->json;
+	lock.unlock ();
+	pending->release ();
+	if (!r.ok)
+		r.error = "Cubase reported the request as failed";
+	return r;
+}
+
+} // namespace CubaseFlow

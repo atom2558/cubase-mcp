@@ -1,0 +1,759 @@
+#include "introspect.h"
+#include "host_bridge.h"
+
+#include <cxxabi.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <typeinfo>
+
+#include <cstdio>
+#include <functional>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
+#include <deque>
+#include <fstream>
+#include <sstream>
+#include <mach-o/dyld.h>
+
+using json = nlohmann::json;
+using namespace Steinberg;
+
+namespace CubaseFlow::Introspect {
+
+//------------------------------------------------------------------------
+// Handle registry
+//------------------------------------------------------------------------
+static std::mutex gMutex;
+static std::map<std::string, FUnknown*> gObjects;
+static int gNext = 1;
+
+void registerRoot (const std::string& name, FUnknown* obj)
+{
+	if (!obj)
+		return;
+	std::lock_guard<std::mutex> l (gMutex);
+	obj->addRef ();
+	auto it = gObjects.find (name);
+	if (it != gObjects.end () && it->second)
+		it->second->release ();
+	gObjects[name] = obj;
+}
+
+void unregisterRoot (const std::string& name)
+{
+	std::lock_guard<std::mutex> l (gMutex);
+	auto it = gObjects.find (name);
+	if (it == gObjects.end ())
+		return;
+	if (it->second)
+		it->second->release ();
+	gObjects.erase (it);
+}
+
+FUnknown* lookup (const std::string& handle)
+{
+	std::lock_guard<std::mutex> l (gMutex);
+	auto it = gObjects.find (handle);
+	return it == gObjects.end () ? nullptr : it->second;
+}
+
+std::string store (FUnknown* obj, bool addRef)
+{
+	std::lock_guard<std::mutex> l (gMutex);
+	for (auto& kv : gObjects)
+		if (kv.second == obj)
+			return kv.first;
+	if (addRef && obj)
+		obj->addRef ();
+	std::string h = "#" + std::to_string (gNext++);
+	gObjects[h] = obj;
+	return h;
+}
+
+//------------------------------------------------------------------------
+// Main thread
+//------------------------------------------------------------------------
+void onMain (void (*fn) (void*), void* ctx)
+{
+	if (pthread_main_np ())
+		fn (ctx);
+	else
+		dispatch_sync_f (dispatch_get_main_queue (), ctx, fn);
+}
+
+//------------------------------------------------------------------------
+// Safe memory access
+//------------------------------------------------------------------------
+static bool safeRead (const void* addr, void* out, size_t n)
+{
+	vm_size_t got = 0;
+	return vm_read_overwrite (mach_task_self (), (vm_address_t)addr, n, (vm_address_t)out, &got) == KERN_SUCCESS &&
+	       got == n;
+}
+
+template <typename T>
+static bool safeLoad (const void* addr, T& out)
+{
+	return safeRead (addr, &out, sizeof (T));
+}
+
+static std::string hex (uint64_t v)
+{
+	char b[24];
+	snprintf (b, sizeof (b), "0x%llx", (unsigned long long)v);
+	return b;
+}
+
+static json codeAddress (const void* p)
+{
+	json j;
+	j["addr"] = hex ((uint64_t)p);
+	Dl_info info {};
+	if (p && dladdr (p, &info) && info.dli_fbase)
+	{
+		const char* base = strrchr (info.dli_fname, '/');
+		j["image"] = base ? base + 1 : info.dli_fname;
+		// static address as seen in a disassembler (images are linked at 0x100000000 or 0)
+		uint64_t rva = (uint64_t)p - (uint64_t)info.dli_fbase;
+		j["rva"] = hex (rva);
+		if (info.dli_sname)
+			j["symbol"] = info.dli_sname;
+	}
+	return j;
+}
+
+static std::string demangle (const char* n)
+{
+	int st = 0;
+	char* d = abi::__cxa_demangle (n, nullptr, nullptr, &st);
+	std::string r = (st == 0 && d) ? d : n;
+	free (d);
+	return r;
+}
+
+// Itanium C++ ABI type_info layouts (libc++abi does not expose them in cxxabi.h).
+struct TI { void* vptr; const char* name; };
+struct SITI { TI base; const TI* baseType; };
+struct BaseInfo { const TI* type; long offsetFlags; };
+struct VMITI { TI base; unsigned flags; unsigned baseCount; BaseInfo info[1]; };
+
+static void* tiVtable (const char* sym)
+{
+	void* v = dlsym (RTLD_DEFAULT, sym);
+	return v ? (char*)v + 2 * sizeof (void*) : nullptr;
+}
+
+static std::string tiName (const TI* ti)
+{
+	const char* n = nullptr;
+	if (!safeLoad (&ti->name, n) || !n)
+		return "?";
+	char buf[512] = {0};
+	safeRead (n, buf, 1); // probe
+	strncpy (buf, n, sizeof (buf) - 1);
+	return demangle (buf);
+}
+
+// Collect bases (non-virtual) with their offsets inside the most-derived object.
+static void collectBases (const TI* ti, long offset, json& out, int depth)
+{
+	static void* siV = tiVtable ("_ZTVN10__cxxabiv120__si_class_type_infoE");
+	static void* vmiV = tiVtable ("_ZTVN10__cxxabiv121__vmi_class_type_infoE");
+	void* v = nullptr;
+	if (!ti || depth > 12 || !safeLoad (&ti->vptr, v))
+		return;
+	if (v == siV)
+	{
+		const TI* b = nullptr;
+		if (!safeLoad (&((const SITI*)ti)->baseType, b) || !b)
+			return;
+		out.push_back ({{"name", tiName (b)}, {"offset", offset}});
+		collectBases (b, offset, out, depth + 1);
+	}
+	else if (v == vmiV)
+	{
+		unsigned count = 0;
+		if (!safeLoad (&((const VMITI*)ti)->baseCount, count) || count > 64)
+			return;
+		for (unsigned i = 0; i < count; ++i)
+		{
+			BaseInfo bi {};
+			if (!safeLoad (&((const VMITI*)ti)->info[i], bi) || !bi.type)
+				break;
+			bool isVirtual = bi.offsetFlags & 1;
+			long off = bi.offsetFlags >> 8;
+			if (isVirtual)
+			{
+				out.push_back ({{"name", tiName (bi.type)}, {"offset", -1}, {"virtual", true}});
+				continue;
+			}
+			out.push_back ({{"name", tiName (bi.type)}, {"offset", offset + off}});
+			collectBases (bi.type, offset + off, out, depth + 1);
+		}
+	}
+}
+
+static json describePtr (FUnknown* obj)
+{
+	json j;
+	j["ptr"] = hex ((uint64_t)obj);
+	void** vptr = nullptr;
+	if (!safeLoad (obj, vptr) || !vptr)
+	{
+		j["error"] = "unreadable object";
+		return j;
+	}
+	j["vtable"] = codeAddress (vptr);
+	intptr_t offsetToTop = 0;
+	const TI* ti = nullptr;
+	if (!safeLoad (vptr - 2, offsetToTop) || !safeLoad (vptr - 1, ti))
+		return j;
+	j["offset_to_top"] = (long)offsetToTop;
+	Dl_info info {};
+	if (!ti || !dladdr (ti, &info))
+	{
+		j["rtti"] = false;
+		return j;
+	}
+	j["class"] = tiName (ti);
+	json bases = json::array ();
+	collectBases (ti, 0, bases, 0);
+	long sub = -offsetToTop;
+	json here = json::array ();
+	for (auto& b : bases)
+		if (b["offset"].get<long> () == sub)
+			here.push_back (b["name"]);
+	j["subobject_offset"] = sub;
+	j["interfaces_at_this_offset"] = here;
+	j["bases"] = bases;
+	return j;
+}
+
+//------------------------------------------------------------------------
+// Signal guard for calls into host code
+//------------------------------------------------------------------------
+static sigjmp_buf gJmp;
+static volatile sig_atomic_t gGuardActive = 0;
+static void guardHandler (int sig)
+{
+	if (gGuardActive)
+		siglongjmp (gJmp, sig);
+	signal (sig, SIG_DFL);
+	raise (sig);
+}
+
+//------------------------------------------------------------------------
+// Public API (each wraps its work in onMain)
+//------------------------------------------------------------------------
+struct Job
+{
+	std::function<void ()> fn;
+};
+static void runJob (void* p) { static_cast<Job*> (p)->fn (); }
+static void mainSync (std::function<void ()> fn)
+{
+	Job j {std::move (fn)};
+	onMain (runJob, &j);
+}
+
+static bool parseTUID (const std::string& s, TUID out)
+{
+	std::string h;
+	for (char c : s)
+		if (isxdigit ((unsigned char)c))
+			h += c;
+	if (h.size () != 32)
+		return false;
+	for (int i = 0; i < 16; ++i)
+		out[i] = (char)strtoul (h.substr (i * 2, 2).c_str (), nullptr, 16);
+	return true;
+}
+
+json describe (const std::string& handle)
+{
+	json r;
+	mainSync ([&] {
+		auto obj = lookup (handle);
+		r = obj ? describePtr (obj) : json {{"error", "unknown handle"}};
+	});
+	r["handle"] = handle;
+	return r;
+}
+
+json queryInterfaces (const std::string& handle, const json& iids)
+{
+	json r = json::array ();
+	mainSync ([&] {
+		auto obj = lookup (handle);
+		if (!obj)
+		{
+			r = json {{"error", "unknown handle"}};
+			return;
+		}
+		for (auto& v : iids)
+		{
+			TUID t;
+			std::string s = v.is_string () ? v.get<std::string> () : "";
+			if (!parseTUID (s, t))
+				continue;
+			void* out = nullptr;
+			tresult res = obj->queryInterface (t, &out);
+			if (res == kResultOk && out)
+			{
+				auto u = static_cast<FUnknown*> (out);
+				std::string h = store (u, false); // keeps the reference from queryInterface
+				json d = describePtr (u);
+				r.push_back ({{"iid", s},
+				              {"handle", h},
+				              {"class", d.value ("class", "")},
+				              {"interfaces_at_this_offset", d.value ("interfaces_at_this_offset", json::array ())},
+				              {"subobject_offset", d.value ("subobject_offset", 0)}});
+			}
+		}
+	});
+	return r;
+}
+
+json vtable (const std::string& handle, int first, int count)
+{
+	json r;
+	mainSync ([&] {
+		auto obj = lookup (handle);
+		void** vptr = nullptr;
+		if (!obj || !safeLoad (obj, vptr) || !vptr)
+		{
+			r = json {{"error", "unknown handle or unreadable"}};
+			return;
+		}
+		json slots = json::array ();
+		for (int i = first; i < first + count && i < 512; ++i)
+		{
+			void* fn = nullptr;
+			if (!safeLoad (vptr + i, fn))
+				break;
+			json a = codeAddress (fn);
+			a["slot"] = i;
+			slots.push_back (a);
+		}
+		r = {{"vtable", codeAddress (vptr)}, {"slots", slots}};
+	});
+	return r;
+}
+
+json adopt (const std::string& address)
+{
+	json r;
+	mainSync ([&] {
+		auto p = (FUnknown*)strtoull (address.c_str (), nullptr, 0);
+		void** vptr = nullptr;
+		Dl_info info {};
+		if (!p || !safeLoad (p, vptr) || !vptr || !dladdr (vptr, &info))
+		{
+			r = json {{"error", "no object with a vtable at this address"}};
+			return;
+		}
+		std::string h = store (p, false);
+		r = describePtr (p);
+		r["handle"] = h;
+	});
+	return r;
+}
+
+json readMemory (const std::string& address, int size)
+{
+	size = std::max (1, std::min (size, 4096));
+	std::vector<unsigned char> buf (size);
+	auto p = (const void*)strtoull (address.c_str (), nullptr, 0);
+	if (!safeRead (p, buf.data (), buf.size ()))
+		return {{"error", "unreadable"}};
+	std::string h;
+	char b[4];
+	for (auto c : buf)
+	{
+		snprintf (b, sizeof (b), "%02x", c);
+		h += b;
+	}
+	json q = json::array ();
+	for (int i = 0; i + 8 <= size; i += 8)
+	{
+		uint64_t v;
+		memcpy (&v, buf.data () + i, 8);
+		q.push_back (hex (v));
+	}
+	return {{"hex", h}, {"qwords", q}};
+}
+
+/* args: list of
+     integer (number)          -> passed as is
+     "handle:#N" / "#N"        -> object pointer
+     "str:text"                -> const char* to UTF-8 text
+     "str16:text"              -> const char16_t* (UTF-16) text
+     "buf:N"                   -> pointer to N zeroed bytes (dumped after the call)
+     "f:1.5"                   -> double (passed in a floating-point register)
+   ret: "u64" (default), "i32", "double", "obj" (x0 is an FUnknown*, stored as handle), "void" */
+json call (const std::string& handle, int slot, const json& args, const std::string& ret, const std::string& function, bool force)
+{
+	json r;
+	mainSync ([&] {
+		FUnknown* obj = (handle.empty () || handle == "none") ? nullptr : lookup (handle);
+		void** vptr = nullptr;
+		void* fn = nullptr;
+		if (!function.empty ())
+		{
+			// static (unslid) address inside the host executable, e.g. "0x102c1a840"
+			fn = (void*)(strtoull (function.c_str (), nullptr, 0) + (uint64_t)_dyld_get_image_vmaddr_slide (0));
+			if (!handle.empty () && handle != "none" && !obj)
+			{
+				r = json {{"error", "unknown handle"}};
+				return;
+			}
+		}
+		else if (!obj || !safeLoad (obj, vptr) || !vptr || !safeLoad (vptr + slot, fn) || !fn)
+		{
+			r = json {{"error", "unknown handle / unreadable vtable slot"}};
+			return;
+		}
+		if (function.empty () && !force)
+		{
+			// Primary vtables of Steinberg objects: 2 = release, 4/5 = destructors -> never call by accident.
+			int64_t offsetToTop = 1;
+			safeLoad (vptr - 2, offsetToTop);
+			if (offsetToTop == 0 && (slot == 2 || slot == 4 || slot == 5))
+			{
+				r = json {{"error", "refused: slot 2/4/5 of a primary vtable is release/destructor (pass force:true)"}};
+				return;
+			}
+			if (slot == 2)
+			{
+				r = json {{"error", "refused: slot 2 is release (pass force:true)"}};
+				return;
+			}
+		}
+		Dl_info info {};
+		if (!dladdr (fn, &info))
+		{
+			r = json {{"error", "vtable slot does not point into a loaded image"}};
+			return;
+		}
+		uint64_t x[7] = {0};
+		double d[4] = {0};
+		int nx = 0, nd = 0;
+		// deques: push_back never moves existing elements, so c_str()/data() pointers stay valid
+		std::deque<std::vector<unsigned char>> bufs;
+		std::deque<std::string> strs;
+		std::deque<std::u16string> strs16;
+		std::vector<int> bufIndex;
+		for (auto& a : args)
+		{
+			if (nx >= 7)
+				break;
+			if (a.is_number_float () && nd < 4)
+			{
+				d[nd++] = a.get<double> ();
+				continue;
+			}
+			if (a.is_number ())
+			{
+				x[nx++] = a.is_number_unsigned () ? a.get<uint64_t> () : (uint64_t)a.get<int64_t> ();
+				continue;
+			}
+			if (a.is_boolean ())
+			{
+				x[nx++] = a.get<bool> () ? 1 : 0;
+				continue;
+			}
+			std::string s = a.is_string () ? a.get<std::string> () : "";
+			if (s.rfind ("f:", 0) == 0 && nd < 4)
+				d[nd++] = atof (s.c_str () + 2);
+			else if (s.rfind ("str16:", 0) == 0)
+			{
+				std::u16string u;
+				for (unsigned char c : s.substr (6))
+					u += (char16_t)c; // ASCII only
+				strs16.push_back (u);
+				x[nx++] = (uint64_t)strs16.back ().c_str ();
+			}
+			else if (s.rfind ("str:", 0) == 0)
+			{
+				strs.push_back (s.substr (4));
+				x[nx++] = (uint64_t)strs.back ().c_str ();
+			}
+			else if (s.rfind ("buf:", 0) == 0)
+			{
+				int n = std::max (8, std::min (atoi (s.c_str () + 4), 65536));
+				bufs.emplace_back (n, 0);
+				bufIndex.push_back (nx);
+				x[nx++] = (uint64_t)bufs.back ().data ();
+			}
+			else
+			{
+				std::string h = s.rfind ("handle:", 0) == 0 ? s.substr (7) : s;
+				auto o = lookup (h);
+				x[nx++] = (uint64_t)o;
+			}
+		}
+		// vectors of buffers may reallocate: fix pointers after all pushes
+		for (size_t i = 0; i < bufs.size (); ++i)
+			x[bufIndex[i]] = (uint64_t)bufs[i].data ();
+
+		using FnU = uint64_t (*) (void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double,
+		                          double, double, double);
+		using FnD = double (*) (void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double,
+		                        double, double, double);
+
+		struct sigaction sa {}, oldSegv {}, oldBus {};
+		sa.sa_handler = guardHandler;
+		sigemptyset (&sa.sa_mask);
+		sigaction (SIGSEGV, &sa, &oldSegv);
+		sigaction (SIGBUS, &sa, &oldBus);
+		uint64_t rx = 0;
+		double rd = 0;
+		int sig = sigsetjmp (gJmp, 1);
+		if (sig == 0)
+		{
+			gGuardActive = 1;
+			if (ret == "double")
+				rd = ((FnD)fn) (obj, x[0], x[1], x[2], x[3], x[4], x[5], x[6], d[0], d[1], d[2], d[3]);
+			else
+				rx = ((FnU)fn) (obj, x[0], x[1], x[2], x[3], x[4], x[5], x[6], d[0], d[1], d[2], d[3]);
+		}
+		gGuardActive = 0;
+		sigaction (SIGSEGV, &oldSegv, nullptr);
+		sigaction (SIGBUS, &oldBus, nullptr);
+		r["function"] = codeAddress (fn);
+		if (sig != 0)
+		{
+			r["error"] = std::string ("crashed with signal ") + std::to_string (sig) + " (recovered)";
+			log ("introspect call %s[%d] crashed with signal %d", handle.c_str (), slot, sig);
+			return;
+		}
+		if (ret == "double")
+			r["result"] = rd;
+		else if (ret == "i32")
+			r["result"] = (int32_t)rx;
+		else if (ret == "obj")
+		{
+			r["result"] = hex (rx);
+			if (rx)
+			{
+				auto o = (FUnknown*)rx;
+				void** v = nullptr;
+				Dl_info i2 {};
+				if (safeLoad (o, v) && v && dladdr (v, &i2))
+				{
+					r["handle"] = store (o, false);
+					r["object"] = describePtr (o);
+				}
+			}
+		}
+		else if (ret != "void")
+		{
+			r["result"] = hex (rx);
+			r["result_i32"] = (int32_t)rx;
+		}
+		json outBufs = json::array ();
+		for (auto& b : bufs)
+		{
+			json q = json::array ();
+			for (size_t i = 0; i + 8 <= b.size () && i < 512; i += 8)
+			{
+				uint64_t v;
+				memcpy (&v, b.data () + i, 8);
+				q.push_back (hex (v));
+			}
+			// also as UTF-16 text (String128 etc.)
+			std::string t16;
+			for (size_t i = 0; i + 1 < b.size () && i < 1024; i += 2)
+			{
+				char16_t c = b[i] | (b[i + 1] << 8);
+				if (!c)
+					break;
+				t16 += c < 128 ? (char)c : '?';
+			}
+			outBufs.push_back ({{"qwords", q}, {"utf16", t16}});
+		}
+		if (!outBufs.empty ())
+			r["buffers"] = outBufs;
+	});
+	return r;
+}
+
+//------------------------------------------------------------------------
+// Helpers for other modules
+//------------------------------------------------------------------------
+bool readSafe (const void* addr, void* out, size_t n) { return safeRead (addr, out, n); }
+
+std::string className (const void* iface)
+{
+	void** vptr = nullptr;
+	if (!iface || !safeLoad (iface, vptr) || !vptr)
+		return {};
+	const TI* ti = nullptr;
+	Dl_info info {};
+	if (!safeLoad (vptr - 1, ti) || !ti || !dladdr (ti, &info))
+		return {};
+	return tiName (ti);
+}
+
+bool runGuarded (const std::function<void ()>& fn, std::string& error)
+{
+	bool ok = true;
+	mainSync ([&] {
+		struct sigaction sa {}, oldSegv {}, oldBus {};
+		sa.sa_handler = guardHandler;
+		sigemptyset (&sa.sa_mask);
+		sigaction (SIGSEGV, &sa, &oldSegv);
+		sigaction (SIGBUS, &sa, &oldBus);
+		int sig = sigsetjmp (gJmp, 1);
+		if (sig == 0)
+		{
+			gGuardActive = 1;
+			try
+			{
+				fn ();
+			}
+			catch (const std::exception& e)
+			{
+				ok = false;
+				error = e.what ();
+			}
+		}
+		gGuardActive = 0;
+		sigaction (SIGSEGV, &oldSegv, nullptr);
+		sigaction (SIGBUS, &oldBus, nullptr);
+		if (sig != 0)
+		{
+			ok = false;
+			error = "Cubase raised signal " + std::to_string (sig) + " inside the operation (recovered)";
+			log ("project api: signal %d recovered", sig);
+		}
+	});
+	return ok;
+}
+
+//------------------------------------------------------------------------
+// Cubase commands (Key Commands) via the application's GCommandManager singleton
+//------------------------------------------------------------------------
+static const TUID kHostClassesIID = INLINE_UID (0xEEC89683, 0x80DB4336, 0x9177273E, 0x138A763B);
+static const TUID kCommandManagerCID = INLINE_UID (0x762F3F61, 0x11D14115, 0x92F97AC6, 0xF239460F);
+
+struct IHostClassesRaw : FUnknown
+{
+	virtual tresult PLUGIN_API createInstance (const TUID cid, FUnknown** obj) = 0;
+};
+
+json command (const std::string& category, const std::string& name, bool checkOnly)
+{
+	json r;
+	mainSync ([&] {
+		auto ctx = lookup ("context");
+		if (!ctx)
+		{
+			r = json {{"error", "no host context (extension not initialized)"}};
+			return;
+		}
+		IHostClassesRaw* hc = nullptr;
+		if (ctx->queryInterface (kHostClassesIID, (void**)&hc) != kResultOk || !hc)
+		{
+			r = json {{"error", "IHostClasses not available"}};
+			return;
+		}
+		FUnknown* am = nullptr; // IActionManager2 sub-object of GCommandManager
+		tresult cr = hc->createInstance (kCommandManagerCID, &am);
+		hc->release ();
+		if (cr != kResultOk || !am)
+		{
+			r = json {{"error", "command manager not available"}};
+			return;
+		}
+		using Fn = int32_t (*) (void*, const char*, const char*);
+		void** vt = *(void***)am;
+		// IActionManager2 slot 7: dispatch(category, name)  -> 0 executed, 1 not executed, 4 failed
+		// IActionManager2 slot 8: isEnabled(category, name) -> 0 enabled, 1 disabled/unknown
+		auto fn = (Fn)vt[checkOnly ? 8 : 7];
+		int32_t res = fn (am, category.c_str (), name.c_str ());
+		am->release ();
+		if (checkOnly)
+			r = json {{"category", category}, {"name", name}, {"enabled", res == 0}};
+		else
+			r = json {{"category", category}, {"name", name}, {"executed", res == 0}, {"code", res}};
+	});
+	return r;
+}
+
+json listCommands (const std::string& filter, int limit)
+{
+	const char* home = getenv ("HOME");
+	std::string path = std::string (home ? home : "") + "/Library/Preferences/Cubase 16/Key Commands.xml";
+	std::ifstream f (path);
+	if (!f)
+		return {{"error", "cannot read " + path}};
+	std::stringstream ss;
+	ss << f.rdbuf ();
+	std::string x = ss.str ();
+	auto lower = [] (std::string s) {
+		for (auto& c : s)
+			c = (char)tolower ((unsigned char)c);
+		return s;
+	};
+	auto unesc = [] (std::string s) {
+		const std::pair<const char*, const char*> m[] = {{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}};
+		for (auto& [a, b] : m)
+			for (size_t p; (p = s.find (a)) != std::string::npos;)
+				s.replace (p, strlen (a), b);
+		return s;
+	};
+	std::string flt = lower (filter);
+	json out = json::array ();
+	int total = 0;
+	// structure: <list name="Categories"> <item> <string name="Name" value="CAT"/> <list name="Commands"> <item>
+	//              <string name="Name" value="CMD"/> ... ; scanned with a stack of open <list> names
+	std::vector<std::string> stack;
+	std::string cat;
+	for (size_t pos = x.find ('<'); pos != std::string::npos; pos = x.find ('<', pos + 1))
+	{
+		size_t end = x.find ('>', pos);
+		if (end == std::string::npos)
+			break;
+		std::string tag = x.substr (pos, end - pos + 1);
+		auto attr = [&] (const char* n) {
+			std::string k = std::string (n) + "=\"";
+			size_t p0 = tag.find (k);
+			if (p0 == std::string::npos)
+				return std::string ();
+			p0 += k.size ();
+			return unesc (tag.substr (p0, tag.find ('"', p0) - p0));
+		};
+		bool selfClosing = tag.size () > 2 && tag[tag.size () - 2] == '/';
+		if (tag.rfind ("<list", 0) == 0 && !selfClosing)
+			stack.push_back (attr ("name"));
+		else if (tag.rfind ("</list", 0) == 0)
+		{
+			if (!stack.empty ())
+				stack.pop_back ();
+		}
+		else if (tag.rfind ("<string", 0) == 0 && attr ("name") == "Name" && !stack.empty ())
+		{
+			if (stack.size () == 1 && stack[0] == "Categories")
+				cat = attr ("value");
+			else if (stack.size () == 2 && stack[0] == "Categories" && stack[1] == "Commands" && cat != "Preferences")
+			{
+				std::string val = attr ("value");
+				if (!flt.empty () && lower (cat + " " + val).find (flt) == std::string::npos)
+					continue;
+				++total;
+				if ((int)out.size () < limit)
+					out.push_back ({{"category", cat}, {"name", val}});
+			}
+		}
+	}
+	return {{"total", total}, {"commands", out}};
+}
+
+} // namespace CubaseFlow::Introspect

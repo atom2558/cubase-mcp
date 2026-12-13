@@ -1,0 +1,44 @@
+// Live introspection of host objects (RE aid): object handles, queryInterface probing,
+// RTTI class/base names, vtable addresses, guarded calls. All object access runs on the main thread.
+#pragma once
+
+#include "pluginterfaces/base/funknown.h"
+#include "../third_party/nlohmann/json.hpp"
+#include <functional>
+#include <string>
+
+namespace CubaseFlow::Introspect {
+
+/** Register a root object (e.g. "context", "host"). addRef'd while registered. */
+void registerRoot (const std::string& name, Steinberg::FUnknown* obj);
+void unregisterRoot (const std::string& name);
+
+/** Look up a handle ("context", "host", "#12"); returns nullptr if unknown. Not addRef'd. */
+Steinberg::FUnknown* lookup (const std::string& handle);
+/** Store an object pointer and return its handle "#N" (addRef'd if addRef is true). */
+std::string store (Steinberg::FUnknown* obj, bool addRef);
+
+nlohmann::json describe (const std::string& handle);                         // class, bases, vtable info
+nlohmann::json queryInterfaces (const std::string& handle, const nlohmann::json& iids);
+nlohmann::json vtable (const std::string& handle, int first, int count);
+nlohmann::json call (const std::string& handle, int slot, const nlohmann::json& args, const std::string& ret,
+                     const std::string& function = {}, bool force = false); // function: static address in the host executable instead of a vtable slot
+nlohmann::json adopt (const std::string& address);                           // raw pointer -> handle
+nlohmann::json readMemory (const std::string& address, int size);
+
+/** Execute (or only check) a Cubase key command, e.g. ("Edit", "Split At Cursor"). */
+nlohmann::json command (const std::string& category, const std::string& name, bool checkOnly);
+/** Key command names from the user's Key Commands.xml (filter: substring, case-insensitive). */
+nlohmann::json listCommands (const std::string& filter, int limit);
+
+/** Most-derived C++ class name of an object given any of its interface pointers ("" if unknown). */
+std::string className (const void* iface);
+/** copy n bytes from addr; false if unreadable */
+bool readSafe (const void* addr, void* out, size_t n);
+/** Run fn on the main thread with a SIGSEGV/SIGBUS guard; false + error if it threw or crashed. */
+bool runGuarded (const std::function<void ()>& fn, std::string& error);
+
+/** Run fn on the main thread and wait (fn must not throw). */
+void onMain (void (*fn) (void*), void* ctx);
+
+} // namespace CubaseFlow::Introspect

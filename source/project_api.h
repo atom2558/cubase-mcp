@@ -1,0 +1,53 @@
+// Musical project API on top of Cubase's internal project model (reverse engineered, see docs).
+// Exposes tracks, parts and notes in musical terms (bars/beats, note names); every change is one
+// named undo step in Cubase. Internal interfaces, vtable slots and object lifetimes stay in here.
+#pragma once
+
+#include "nlohmann/json.hpp"
+#include <string>
+#include <vector>
+
+namespace CubaseFlow::ProjectApi {
+
+/** Tempo + time signature map: converts seconds <-> quarter-note beats <-> bar positions. */
+class TimeMap
+{
+public:
+	/** responses of the GetMusicalTrack service for "Tempo" and "Bar Signature" (may be empty). */
+	static TimeMap fromCubase (const nlohmann::json& tempoResponse, const nlohmann::json& signatureResponse);
+
+	double secondsToBeats (double s) const;
+	double beatsToSeconds (double b) const;
+	/** "bar.beat.sixteenth.tick" (1-based bar/beat/sixteenth, ticks 0..119 per sixteenth, like Cubase) */
+	std::string format (double seconds) const;
+	/** bar 1-based, fractional allowed; beat 1-based in signature units; sixteenth 1-based; tick 0..119 */
+	double barToBeats (double bar, double beat = 1, double sixteenth = 1, double tick = 0) const;
+	/** Position: number = bar (1-based, fractional), "b.b.s.t" string, or "<seconds>s". Throws on bad input. */
+	double parsePosition (const nlohmann::json& v) const;
+	/** quarter notes per bar at a position */
+	double barLengthBeats (double beats) const;
+	/** start of the bar containing the position (beats) */
+	double barStartBeats (double beats) const;
+	nlohmann::json describe () const;
+
+private:
+	struct Tempo { double sec, bpm, beat; };
+	struct Sig { double beat; int num, den; double bar; };
+	std::vector<Tempo> tempi;
+	std::vector<Sig> sigs;
+	const Sig& sigAtBeats (double b) const;
+};
+
+nlohmann::json overview (const TimeMap& tm);
+nlohmann::json getNotes (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json writeNotes (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json editNotes (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json addTrack (const nlohmann::json& args);
+nlohmann::json updateTrack (const nlohmann::json& args);
+nlohmann::json editTime (const nlohmann::json& args, const TimeMap& tm);
+
+/** MIDI note number <-> name (Cubase convention: C3 = 60). */
+std::string noteName (int pitch);
+int parsePitch (const nlohmann::json& v); // number or "C3", "F#2", "Bb4"; throws on bad input
+
+} // namespace CubaseFlow::ProjectApi
