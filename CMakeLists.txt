@@ -38,6 +38,7 @@ smtg_add_vst3plugin(CubaseMCP
     source/introspect.cpp
     source/mcp_server.cpp
     source/tools.cpp
+    source/audio_analysis.cpp
     source/project_api.cpp
     source/iids.cpp
     ${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp
@@ -55,6 +56,7 @@ if(CUBASE_MCP_BUILD_TESTHOST)
         tests/testhost.cpp
         source/mcp_server.cpp
         source/tools.cpp
+        source/audio_analysis.cpp
         source/project_api.cpp
     )
     target_include_directories(cubase-mcp-testhost PRIVATE source third_party)

@@ -27,6 +27,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |
 | `export_mix` | Render a range of the mix to a file to listen to |
+| `analyze_audio` | Render and measure a range: loudness (LUFS, range), true peak, RMS, frequency bands, stereo image, per-bar timeline; A/B comparison with an earlier render |
 | `locators`, `transport` | Locators, play/stop/record/cycle |
 | `get_chords_and_keys` | Chord track and key signature events |
 | `undo` | Undo or redo edit steps |
@@ -114,6 +115,13 @@ build/bin/Release/cubase-mcp-testhost 7799 &
 ```bash
 python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
 ```
+
+```bash
+python3 tests/audio_test.py http://127.0.0.1:7799/mcp
+```
+
+`audio_test.py` checks `analyze_audio` against reference signals (EBU Tech 3341/3342 loudness, true peak, file formats,
+spectrum, comparison).
 
 The protocol test also runs against the real extension (`http://127.0.0.1:7720/mcp`). After changing tools,
 regenerate the reference:

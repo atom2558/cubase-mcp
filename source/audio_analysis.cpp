@@ -1,0 +1,708 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
+#include "audio_analysis.h"
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+using json = nlohmann::json;
+
+namespace CubaseMcp::Audio {
+
+//------------------------------------------------------------------------
+// Reading
+//------------------------------------------------------------------------
+namespace {
+
+uint32_t le32 (const unsigned char* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+uint16_t le16 (const unsigned char* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+uint32_t be32 (const unsigned char* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+uint16_t be16 (const unsigned char* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+
+enum class Enc { Int, UInt8, Float };
+
+struct Format
+{
+	int channels = 0, bytes = 0; // bytes per sample
+	double rate = 0;
+	Enc enc = Enc::Int;
+	bool bigEndian = false;
+	uint64_t dataOffset = 0, dataSize = 0;
+	bool haveFmt = false, haveData = false;
+};
+
+constexpr uint64_t kMaxDataBytes = 1ull << 31; // 2 GiB of sample data
+
+double extended80 (const unsigned char* b)
+{
+	int exp = ((b[0] & 0x7F) << 8) | b[1];
+	uint64_t mant = 0;
+	for (int i = 0; i < 8; ++i)
+		mant = (mant << 8) | b[2 + i];
+	return ldexp ((double)mant, exp - 16383 - 63);
+}
+
+struct File
+{
+	FILE* f;
+	explicit File (const std::string& p) : f (fopen (p.c_str (), "rb")) {}
+	~File ()
+	{
+		if (f)
+			fclose (f);
+	}
+};
+
+Format parseHeader (FILE* f, const std::string& path)
+{
+	unsigned char hdr[12];
+	if (fread (hdr, 1, 12, f) != 12)
+		throw std::runtime_error ("not an audio file: " + path);
+	bool riff = !memcmp (hdr, "RIFF", 4) || !memcmp (hdr, "RF64", 4);
+	bool aiff = !memcmp (hdr, "FORM", 4) && (!memcmp (hdr + 8, "AIFF", 4) || !memcmp (hdr + 8, "AIFC", 4));
+	bool aifc = aiff && !memcmp (hdr + 8, "AIFC", 4);
+	if (!(riff && !memcmp (hdr + 8, "WAVE", 4)) && !aiff)
+		throw std::runtime_error ("unsupported file type (WAV or AIFF expected): " + path);
+
+	Format fm;
+	fm.bigEndian = aiff;
+	uint64_t ds64Data = 0;
+	int bits = 0;
+	unsigned char ch[8];
+	while (fread (ch, 1, 8, f) == 8)
+	{
+		uint32_t size = riff ? le32 (ch + 4) : be32 (ch + 4);
+		long pos = ftell (f);
+		if (riff && !memcmp (ch, "ds64", 4))
+		{
+			unsigned char b[16];
+			if (fread (b, 1, 16, f) == 16)
+				ds64Data = (uint64_t)le32 (b + 8) | ((uint64_t)le32 (b + 12) << 32);
+		}
+		else if (riff && !memcmp (ch, "fmt ", 4))
+		{
+			unsigned char b[40] = {};
+			if (fread (b, 1, std::min<uint32_t> (size, 40), f) < 16)
+				break;
+			int tag = le16 (b);
+			fm.channels = le16 (b + 2);
+			fm.rate = le32 (b + 4);
+			int blockAlign = le16 (b + 12);
+			bits = le16 (b + 14);
+			if (tag == 0xFFFE && size >= 26)
+				tag = le16 (b + 24); // WAVE_FORMAT_EXTENSIBLE: sub format GUID starts with the format tag
+			if (fm.channels <= 0)
+				break;
+			fm.bytes = blockAlign / fm.channels;
+			if (tag == 1)
+				fm.enc = (fm.bytes == 1) ? Enc::UInt8 : Enc::Int;
+			else if (tag == 3)
+				fm.enc = Enc::Float;
+			else
+				throw std::runtime_error ("unsupported WAV encoding (format tag " + std::to_string (tag) + ")");
+			fm.haveFmt = true;
+		}
+		else if (riff && !memcmp (ch, "data", 4))
+		{
+			fm.dataOffset = pos;
+			fm.dataSize = (size == 0xFFFFFFFF && ds64Data) ? ds64Data : size;
+			fm.haveData = true;
+			if (fm.haveFmt)
+				break;
+		}
+		else if (aiff && !memcmp (ch, "COMM", 4))
+		{
+			unsigned char b[22] = {};
+			if (fread (b, 1, std::min<uint32_t> (size, 22), f) < 18)
+				break;
+			fm.channels = be16 (b);
+			bits = be16 (b + 6);
+			fm.rate = extended80 (b + 8);
+			fm.bytes = (bits + 7) / 8;
+			fm.enc = Enc::Int;
+			if (aifc && size >= 22)
+			{
+				std::string comp ((const char*)b + 18, 4);
+				if (comp == "sowt")
+					fm.bigEndian = false;
+				else if (comp == "fl32" || comp == "FL32")
+					fm.enc = Enc::Float, fm.bytes = 4;
+				else if (comp == "fl64" || comp == "FL64")
+					fm.enc = Enc::Float, fm.bytes = 8;
+				else if (comp != "NONE" && comp != "twos")
+					throw std::runtime_error ("unsupported AIFC compression '" + comp + "'");
+			}
+			fm.haveFmt = true;
+		}
+		else if (aiff && !memcmp (ch, "SSND", 4))
+		{
+			unsigned char b[8];
+			if (fread (b, 1, 8, f) != 8)
+				break;
+			fm.dataOffset = pos + 8 + be32 (b);
+			fm.dataSize = size >= 8 + be32 (b) ? size - 8 - be32 (b) : 0;
+			fm.haveData = true;
+		}
+		if (fseek (f, pos + (long)size + (size & 1), SEEK_SET) != 0)
+			break;
+	}
+	if (!fm.haveFmt || !fm.haveData)
+		throw std::runtime_error ("no audio data found in " + path);
+	if (fm.channels < 1 || fm.channels > 64 || fm.rate < 1000 || fm.rate > 1e6)
+		throw std::runtime_error ("implausible audio format in " + path);
+	if (fm.enc == Enc::Float ? (fm.bytes != 4 && fm.bytes != 8) : (fm.bytes < 1 || fm.bytes > 4))
+		throw std::runtime_error ("unsupported sample size (" + std::to_string (bits) + " bit) in " + path);
+	if (fm.dataSize > kMaxDataBytes)
+		throw std::runtime_error ("audio file too large to analyze (more than 2 GiB of samples)");
+	return fm;
+}
+
+} // namespace
+
+Buffer read (const std::string& path)
+{
+	File file (path);
+	if (!file.f)
+		throw std::runtime_error ("cannot open " + path);
+	Format fm = parseHeader (file.f, path);
+
+	size_t frame = (size_t)fm.bytes * fm.channels;
+	size_t frames = fm.dataSize / frame;
+	std::vector<unsigned char> raw (frames * frame);
+	if (fseek (file.f, (long)fm.dataOffset, SEEK_SET) != 0)
+		throw std::runtime_error ("cannot read " + path);
+	frames = fread (raw.data (), 1, raw.size (), file.f) / frame; // tolerate truncated files
+
+	Buffer b;
+	b.sampleRate = fm.rate;
+	b.channels.assign (fm.channels, std::vector<float> (frames));
+	const double intScale = 1.0 / std::ldexp (1.0, 8 * fm.bytes - 1);
+	for (size_t i = 0; i < frames; ++i)
+	{
+		for (int c = 0; c < fm.channels; ++c)
+		{
+			const unsigned char* p = raw.data () + i * frame + (size_t)c * fm.bytes;
+			unsigned char s[8];
+			for (int k = 0; k < fm.bytes; ++k) // to little endian
+				s[k] = fm.bigEndian ? p[fm.bytes - 1 - k] : p[k];
+			double v;
+			if (fm.enc == Enc::UInt8)
+				v = (s[0] - 128) / 128.0;
+			else if (fm.enc == Enc::Float)
+			{
+				if (fm.bytes == 4)
+				{
+					float x;
+					memcpy (&x, s, 4);
+					v = x;
+				}
+				else
+					memcpy (&v, s, 8);
+			}
+			else
+			{
+				int64_t x = 0;
+				for (int k = 0; k < fm.bytes; ++k)
+					x |= (int64_t)s[k] << (8 * k);
+				int shift = 64 - 8 * fm.bytes;
+				x = (int64_t)((uint64_t)x << shift) >> shift; // sign extend
+				v = x * intScale;
+			}
+			b.channels[c][i] = (float)v;
+		}
+	}
+	return b;
+}
+
+//------------------------------------------------------------------------
+// Analysis
+//------------------------------------------------------------------------
+namespace {
+
+constexpr double kTiny = 1e-20;
+
+/** dB value rounded to 0.1, or null for silence */
+json db (double power, double offset = 0)
+{
+	if (!(power > kTiny))
+		return nullptr;
+	return std::round ((10.0 * std::log10 (power) + offset) * 10.0) / 10.0;
+}
+json dbAmp (double amp) { return db (amp * amp); }
+double round2 (double v) { return std::round (v * 100.0) / 100.0; }
+
+/** loudness of a mean-square energy (already K-weighted and channel-weighted) */
+double lufs (double energy) { return -0.691 + 10.0 * std::log10 (std::max (energy, kTiny)); }
+
+struct Biquad
+{
+	double b0, b1, b2, a1, a2, z1 = 0, z2 = 0;
+	double operator() (double x)
+	{
+		double y = b0 * x + z1;
+		z1 = b1 * x - a1 * y + z2;
+		z2 = b2 * x - a2 * y;
+		return y;
+	}
+};
+
+/** BS.1770 K-weighting (pre-filter + RLB high-pass) for any sample rate */
+std::pair<Biquad, Biquad> kWeighting (double rate)
+{
+	double f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
+	double K = std::tan (M_PI * f0 / rate);
+	double Vh = std::pow (10.0, G / 20.0), Vb = std::pow (Vh, 0.4996667741545416);
+	double a0 = 1.0 + K / Q + K * K;
+	Biquad pre {(Vh + Vb * K / Q + K * K) / a0, 2.0 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0,
+	            2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0};
+	f0 = 38.13547087602444, Q = 0.5003270373238773;
+	K = std::tan (M_PI * f0 / rate);
+	a0 = 1.0 + K / Q + K * K;
+	Biquad rlb {1.0, -2.0, 1.0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0};
+	return {pre, rlb};
+}
+
+/** BS.1770 channel weights: 1.0, LFE (4th of 6) ignored, surrounds 1.41 */
+double channelWeight (size_t c, size_t n)
+{
+	if (n == 6 || n == 5)
+	{
+		if (n == 6 && c == 3)
+			return 0.0;
+		if (c >= n - 2)
+			return 1.41;
+	}
+	return 1.0;
+}
+
+/** Peak after 4x oversampling (ITU-R BS.1770-4 annex 2 style true peak). */
+double truePeak (const std::vector<float>& x)
+{
+	constexpr int L = 4, T = 12, N = L * T; // 4 phases of 12 taps
+	static const std::vector<double> h = [] {
+		std::vector<double> h (N);
+		for (int n = 0; n < N; ++n)
+		{
+			double t = (n - (N - 1) / 2.0) / L;
+			double sinc = t == 0 ? 1.0 : std::sin (M_PI * t) / (M_PI * t);
+			double w = 0.42 - 0.5 * std::cos (2 * M_PI * (n + 0.5) / N) + 0.08 * std::cos (4 * M_PI * (n + 0.5) / N);
+			h[n] = sinc * w;
+		}
+		for (int p = 0; p < L; ++p) // unity gain per phase
+		{
+			double s = 0;
+			for (int k = 0; k < T; ++k)
+				s += h[k * L + p];
+			for (int k = 0; k < T; ++k)
+				h[k * L + p] /= s;
+		}
+		return h;
+	}();
+	double peak = 0;
+	for (float v : x)
+		peak = std::max (peak, (double)std::fabs (v));
+	const size_t n = x.size ();
+	for (size_t i = 0; i < n; ++i)
+		for (int p = 0; p < L; ++p)
+		{
+			double s = 0;
+			for (int k = 0; k < T; ++k)
+			{
+				size_t j = i + T / 2 - k; // centre the filter on sample i
+				if (j < n)
+					s += x[j] * h[k * L + p];
+			}
+			peak = std::max (peak, std::fabs (s));
+		}
+	return peak;
+}
+
+void fft (std::vector<std::complex<double>>& a)
+{
+	const size_t n = a.size ();
+	for (size_t i = 1, j = 0; i < n; ++i)
+	{
+		size_t bit = n >> 1;
+		for (; j & bit; bit >>= 1)
+			j ^= bit;
+		j ^= bit;
+		if (i < j)
+			std::swap (a[i], a[j]);
+	}
+	for (size_t len = 2; len <= n; len <<= 1)
+	{
+		std::complex<double> wl = std::polar (1.0, -2 * M_PI / len);
+		for (size_t i = 0; i < n; i += len)
+		{
+			std::complex<double> w (1);
+			for (size_t k = 0; k < len / 2; ++k, w *= wl)
+			{
+				auto u = a[i + k], v = a[i + k + len / 2] * w;
+				a[i + k] = u + v;
+				a[i + k + len / 2] = u - v;
+			}
+		}
+	}
+}
+
+struct Band
+{
+	const char* name;
+	double lo, hi;
+};
+const Band kBands[] = {{"sub", 20, 60},           {"bass", 60, 250},          {"low_mid", 250, 500},
+                       {"mid", 500, 2000},         {"high_mid", 2000, 4000},   {"presence", 4000, 6000},
+                       {"brilliance", 6000, 20000}};
+
+/** Welch power spectrum averaged over channels; P[k] sums to the mean square of the signal. */
+std::vector<double> powerSpectrum (const Buffer& b, size_t& fftSize)
+{
+	size_t n = 4096;
+	while (n > 256 && n > b.frames ())
+		n >>= 1;
+	fftSize = n;
+	std::vector<double> P (n / 2 + 1, 0.0), w (n);
+	double wPow = 0;
+	for (size_t i = 0; i < n; ++i)
+	{
+		w[i] = 0.5 - 0.5 * std::cos (2 * M_PI * i / n);
+		wPow += w[i] * w[i];
+	}
+	wPow /= n;
+	size_t frames = 0;
+	std::vector<std::complex<double>> a (n);
+	for (auto& ch : b.channels)
+	{
+		for (size_t start = 0; start + n <= std::max (ch.size (), n); start += n / 2)
+		{
+			for (size_t i = 0; i < n; ++i)
+				a[i] = (start + i < ch.size () ? ch[start + i] : 0.0f) * w[i];
+			fft (a);
+			for (size_t k = 0; k <= n / 2; ++k)
+				P[k] += std::norm (a[k]) * ((k == 0 || k == n / 2) ? 1.0 : 2.0) / ((double)n * n * wPow);
+			++frames;
+			if (ch.size () < n)
+				break;
+		}
+	}
+	for (auto& p : P)
+		p /= std::max<size_t> (frames, 1);
+	return P;
+}
+
+double percentile (std::vector<double> v, double q)
+{
+	std::sort (v.begin (), v.end ());
+	double idx = q * (v.size () - 1);
+	size_t i = (size_t)idx;
+	return i + 1 < v.size () ? v[i] + (v[i + 1] - v[i]) * (idx - i) : v[i];
+}
+
+/** K-weighted, channel-weighted energy sums per 100 ms hop and per timeline segment, plus segment peaks. */
+struct Energies
+{
+	size_t hop = 0;
+	std::vector<double> hops; // sum of weighted squares per hop
+	std::vector<double> seg, segPeak;
+	std::vector<size_t> segLen;
+	double total = 0; // sum over all frames
+};
+
+Energies kEnergies (const Buffer& b, const std::vector<Segment>& segs)
+{
+	Energies e;
+	const size_t n = b.frames ();
+	e.hop = std::max<size_t> (1, (size_t)std::lround (b.sampleRate * 0.1));
+	e.hops.assign (n / e.hop, 0.0);
+	e.seg.assign (segs.size (), 0.0);
+	e.segPeak.assign (segs.size (), 0.0);
+	e.segLen.assign (segs.size (), 0);
+	std::vector<std::pair<size_t, size_t>> range;
+	for (auto& s : segs)
+	{
+		size_t a = (size_t)std::max (0.0, std::floor (s.from * b.sampleRate));
+		size_t z = (size_t)std::max (0.0, std::floor (s.to * b.sampleRate));
+		range.push_back ({std::min (a, n), std::min (z, n)});
+	}
+	for (size_t c = 0; c < b.channels.size (); ++c)
+	{
+		double G = channelWeight (c, b.channels.size ());
+		if (G == 0)
+			continue;
+		auto [pre, rlb] = kWeighting (b.sampleRate);
+		const auto& x = b.channels[c];
+		size_t s = 0;
+		for (size_t i = 0; i < n; ++i)
+		{
+			double z = rlb (pre (x[i]));
+			double en = G * z * z;
+			e.total += en;
+			size_t h = i / e.hop;
+			if (h < e.hops.size ())
+				e.hops[h] += en;
+			while (s < range.size () && i >= range[s].second)
+				++s;
+			for (size_t k = s; k < range.size () && range[k].first <= i; ++k)
+				if (i < range[k].second)
+				{
+					e.seg[k] += en;
+					e.segPeak[k] = std::max (e.segPeak[k], (double)std::fabs (x[i]));
+					if (c == 0 || channelWeight (0, b.channels.size ()) == 0)
+						e.segLen[k]++;
+				}
+		}
+	}
+	return e;
+}
+
+} // namespace
+
+std::vector<Segment> evenSegments (double seconds, int count)
+{
+	std::vector<Segment> s;
+	if (seconds <= 0)
+		return s;
+	double step = std::max (0.5, seconds / std::max (1, count));
+	for (double t = 0; t < seconds - 1e-9; t += step)
+	{
+		char buf[32];
+		snprintf (buf, sizeof buf, "%.1fs", t);
+		s.push_back ({t, std::min (seconds, t + step), buf});
+	}
+	return s;
+}
+
+json analyze (const Buffer& b, const std::vector<Segment>& timeline)
+{
+	const size_t n = b.frames (), nch = b.channels.size ();
+	json r;
+	r["sample_rate"] = b.sampleRate;
+	r["channels"] = nch;
+	r["length_s"] = std::round (b.seconds () * 1000.0) / 1000.0;
+	if (n == 0)
+		throw std::runtime_error ("the file contains no samples");
+
+	// --- levels ------------------------------------------------------------
+	double peak = 0, sumSq = 0, tp = 0;
+	size_t clipped = 0;
+	for (auto& ch : b.channels)
+	{
+		for (float v : ch)
+		{
+			double a = std::fabs (v);
+			peak = std::max (peak, a);
+			sumSq += (double)v * v;
+			if (a >= 0.99997) // within 1 LSB of 16-bit full scale
+				++clipped;
+		}
+		tp = std::max (tp, truePeak (ch));
+	}
+	double meanSq = sumSq / ((double)n * nch);
+	bool silent = peak < 1e-5; // below -100 dBFS
+	r["level"] = {{"peak_dbfs", dbAmp (peak)},
+	              {"true_peak_dbtp", dbAmp (tp)},
+	              {"rms_dbfs", db (meanSq)},
+	              {"crest_db", silent ? json (nullptr) : json (std::round (10.0 * std::log10 (peak * peak / meanSq) * 10.0) / 10.0)},
+	              {"clipped_samples", clipped}};
+
+	// --- loudness (BS.1770-4 / EBU R128) -------------------------------------
+	Energies e = kEnergies (b, timeline);
+	const double hopLen = (double)e.hop;
+	std::vector<double> blocks; // 400 ms, 75 % overlap: energies
+	for (size_t i = 0; i + 4 <= e.hops.size (); ++i)
+		blocks.push_back ((e.hops[i] + e.hops[i + 1] + e.hops[i + 2] + e.hops[i + 3]) / (4 * hopLen));
+	if (blocks.empty ()) // shorter than 400 ms: one block over everything
+		blocks.push_back (e.total / n);
+	auto gatedMean = [] (const std::vector<double>& en, double relGateLU, double& absGated) {
+		double sum = 0;
+		size_t cnt = 0;
+		for (double v : en)
+			if (lufs (v) > -70.0)
+				sum += v, ++cnt;
+		if (!cnt)
+			return -1.0;
+		absGated = sum / cnt;
+		double gate = lufs (absGated) + relGateLU;
+		sum = 0, cnt = 0;
+		for (double v : en)
+			if (lufs (v) > -70.0 && lufs (v) > gate)
+				sum += v, ++cnt;
+		return cnt ? sum / cnt : -1.0;
+	};
+	double absMean = 0;
+	double integrated = gatedMean (blocks, -10.0, absMean);
+	double momentaryMax = *std::max_element (blocks.begin (), blocks.end ());
+
+	std::vector<double> shortTerm; // 3 s windows every 100 ms
+	for (size_t i = 0; i + 30 <= e.hops.size (); ++i)
+	{
+		double s = 0;
+		for (size_t k = 0; k < 30; ++k)
+			s += e.hops[i + k];
+		shortTerm.push_back (s / (30 * hopLen));
+	}
+	json range = nullptr;
+	if (!shortTerm.empty ())
+	{
+		double stAbs = 0;
+		double gate = 0;
+		std::vector<double> vals;
+		if (gatedMean (shortTerm, -20.0, stAbs) >= 0)
+		{
+			gate = lufs (stAbs) - 20.0;
+			for (double v : shortTerm)
+				if (lufs (v) > -70.0 && lufs (v) > gate)
+					vals.push_back (lufs (v));
+		}
+		if (vals.size () >= 2)
+			range = std::round ((percentile (vals, 0.95) - percentile (vals, 0.10)) * 10.0) / 10.0;
+	}
+	auto lu = [] (double energy) { return energy < 0 || lufs (energy) <= -70.0 ? json (nullptr) : json (std::round (lufs (energy) * 10.0) / 10.0); };
+	r["loudness"] = {{"integrated_lufs", lu (integrated)},
+	                 {"short_term_max_lufs", shortTerm.empty () ? json (nullptr) : lu (*std::max_element (shortTerm.begin (), shortTerm.end ()))},
+	                 {"momentary_max_lufs", lu (momentaryMax)},
+	                 {"range_lu", range}};
+
+	// --- stereo --------------------------------------------------------------
+	if (nch == 2)
+	{
+		double ll = 0, rr = 0, lr = 0;
+		const auto &L = b.channels[0], &R = b.channels[1];
+		for (size_t i = 0; i < n; ++i)
+			ll += (double)L[i] * L[i], rr += (double)R[i] * R[i], lr += (double)L[i] * R[i];
+		double mid = (ll + rr + 2 * lr) / 4, side = (ll + rr - 2 * lr) / 4;
+		r["stereo"] = {{"correlation", (ll > kTiny && rr > kTiny) ? json (round2 (lr / std::sqrt (ll * rr))) : json (nullptr)},
+		               {"side_to_mid_db", (mid > kTiny && side > kTiny) ? db (side / mid) : json (nullptr)},
+		               {"balance_db", (ll > kTiny && rr > kTiny) ? db (ll / rr) : json (nullptr)}};
+	}
+
+	// --- spectrum ------------------------------------------------------------
+	size_t fftSize = 0;
+	auto P = powerSpectrum (b, fftSize);
+	const double binHz = b.sampleRate / fftSize;
+	json bands = json::array ();
+	double cen = 0, cenW = 0;
+	for (auto& band : kBands)
+	{
+		double hi = std::min (band.hi, b.sampleRate / 2);
+		if (band.lo >= hi)
+			continue;
+		double s = 0;
+		for (size_t k = 1; k < P.size (); ++k)
+		{
+			double f = k * binHz;
+			if (f >= band.lo && f < hi)
+				s += P[k];
+		}
+		bands.push_back ({{"band", band.name}, {"hz", {band.lo, hi}}, {"level_db", db (s)}});
+	}
+	for (size_t k = 1; k < P.size (); ++k)
+		if (k * binHz >= 20)
+			cen += k * binHz * P[k], cenW += P[k];
+	r["spectrum"] = {{"bands", bands}, {"centroid_hz", cenW > kTiny ? json (std::lround (cen / cenW)) : json (nullptr)}};
+
+	// --- timeline --------------------------------------------------------------
+	if (!timeline.empty ())
+	{
+		json tl = json::array ();
+		for (size_t k = 0; k < timeline.size (); ++k)
+		{
+			double en = e.segLen[k] ? e.seg[k] / e.segLen[k] : 0;
+			tl.push_back ({{"at", timeline[k].label},
+			               {"loudness_lufs", e.segLen[k] && lufs (en) > -70.0 ? json (std::round (lufs (en) * 10.0) / 10.0) : json (nullptr)},
+			               {"peak_dbfs", dbAmp (e.segPeak[k])}});
+		}
+		r["timeline"] = tl;
+	}
+
+	// --- plain-language findings -------------------------------------------------
+	json notes = json::array ();
+	if (silent)
+		notes.push_back ("The audio is silent (peak below -100 dBFS). Do the tracks in this range have instruments or audio, and are they unmuted?");
+	else
+	{
+		if (clipped > 0 || tp > 1.0)
+			notes.push_back ("Clipping: " + std::to_string (clipped) + " samples at full scale, true peak above 0 dBTP.");
+		else if (tp > std::pow (10.0, -1.0 / 20))
+			notes.push_back ("True peak above -1 dBTP: may clip after lossy encoding.");
+		if (nch == 2 && r["stereo"]["correlation"].is_number () && r["stereo"]["correlation"].get<double> () < 0)
+			notes.push_back ("Negative stereo correlation: phase problems, the mix may lose content in mono.");
+		if (peak < std::pow (10.0, -40.0 / 20))
+			notes.push_back ("Very quiet: peak below -40 dBFS.");
+	}
+	r["notes"] = notes;
+	r["silent"] = silent;
+	return r;
+}
+
+json compare (const Buffer& before, const json& a, const Buffer& after, json& b, const std::vector<Segment>& segments)
+{
+	auto delta = [] (const json& x, const json& y) -> json {
+		if (!x.is_number () || !y.is_number ())
+			return nullptr;
+		return std::round ((y.get<double> () - x.get<double> ()) * 10.0) / 10.0;
+	};
+	json c;
+	c["length_s"] = delta (a["length_s"], b["length_s"]);
+	c["loudness_lu"] = delta (a["loudness"]["integrated_lufs"], b["loudness"]["integrated_lufs"]);
+	c["range_lu"] = delta (a["loudness"]["range_lu"], b["loudness"]["range_lu"]);
+	c["true_peak_db"] = delta (a["level"]["true_peak_dbtp"], b["level"]["true_peak_dbtp"]);
+	c["rms_db"] = delta (a["level"]["rms_dbfs"], b["level"]["rms_dbfs"]);
+	c["crest_db"] = delta (a["level"]["crest_db"], b["level"]["crest_db"]);
+	if (a.contains ("stereo") && b.contains ("stereo"))
+	{
+		c["correlation"] = (a["stereo"]["correlation"].is_number () && b["stereo"]["correlation"].is_number ())
+		                       ? json (round2 (b["stereo"]["correlation"].get<double> () - a["stereo"]["correlation"].get<double> ()))
+		                       : json (nullptr);
+		c["side_to_mid_db"] = delta (a["stereo"]["side_to_mid_db"], b["stereo"]["side_to_mid_db"]);
+	}
+	json bands = json::object ();
+	for (auto& bb : b["spectrum"]["bands"])
+		for (auto& ab : a["spectrum"]["bands"])
+			if (ab["band"] == bb["band"])
+				bands[bb["band"].get<std::string> ()] = delta (ab["level_db"], bb["level_db"]);
+	c["bands_db"] = bands;
+	c["centroid_hz"] = (a["spectrum"]["centroid_hz"].is_number () && b["spectrum"]["centroid_hz"].is_number ())
+	                       ? json (b["spectrum"]["centroid_hz"].get<long> () - a["spectrum"]["centroid_hz"].get<long> ())
+	                       : json (nullptr);
+
+	// difference signal, sample-aligned from the start
+	if (before.sampleRate == after.sampleRate && before.channels.size () == after.channels.size ())
+	{
+		size_t n = std::min (before.frames (), after.frames ());
+		double diff = 0, ref = 0, maxDiff = 0;
+		for (size_t ch = 0; ch < before.channels.size (); ++ch)
+			for (size_t i = 0; i < n; ++i)
+			{
+				double d = (double)after.channels[ch][i] - before.channels[ch][i];
+				diff += d * d;
+				ref += (double)before.channels[ch][i] * before.channels[ch][i];
+				maxDiff = std::max (maxDiff, std::fabs (d));
+			}
+		c["identical"] = maxDiff < 1e-5 && before.frames () == after.frames ();
+		c["difference_db"] = (diff > kTiny && ref > kTiny) ? db (diff / ref) : json (nullptr);
+	}
+	else
+		c["difference_db"] = nullptr, c["identical"] = false;
+
+	// per segment: change in loudness against the same stretch of 'before'
+	if (!segments.empty () && b.contains ("timeline") && before.sampleRate > 0)
+	{
+		Energies e = kEnergies (before, segments);
+		for (size_t k = 0; k < segments.size () && k < b["timeline"].size (); ++k)
+		{
+			auto& t = b["timeline"][k];
+			json was = (e.segLen[k] && lufs (e.seg[k] / e.segLen[k]) > -70.0)
+			               ? json (std::round (lufs (e.seg[k] / e.segLen[k]) * 10.0) / 10.0)
+			               : json (nullptr);
+			t["change_lu"] = delta (was, t["loudness_lufs"]);
+		}
+	}
+	return c;
+}
+
+} // namespace CubaseMcp::Audio

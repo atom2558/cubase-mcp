@@ -29,6 +29,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
+| [`analyze_audio`](#analyze_audio) | Measure how it sounds |  |
 | [`locators`](#locators) | Get or set the locators | idempotent |
 | [`transport`](#transport) | Transport |  |
 | [`run_command`](#run_command) | Run a Cubase command | destructive |
@@ -176,6 +177,20 @@ Render the project mix of [from, to) (default: between the locators) to an audio
 |---|---|---|---|
 | `format` | `wav` \| `aiff` |  | default wav |
 | `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+
+## analyze_audio
+
+**Measure how it sounds**
+
+Measure a rendered section so changes can be judged by numbers: loudness (integrated LUFS, short-term and momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation and width, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness timeline per bar, plus plain-language notes (silence, clipping, phase problems). Without 'file' it first renders [from, to) of the mix (default: between the locators), like export_mix. With 'compare_to' (an earlier render of the same range) it adds the changes: loudness, peaks, bands, stereo, per-bar change_lu, and difference_db, the level of what changed relative to the earlier render (identical: true if nothing did). Typical loop: analyze_audio -> edit -> analyze_audio with compare_to = the previous file.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `compare_to` | string |  | Earlier render (file path) to compare with, e.g. the 'file' of a previous analyze_audio |
+| `file` | string |  | Audio file to measure (WAV or AIFF). Default: render the mix of [from, to) now |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `timeline` | `bars` \| `even` \| `none` |  | Loudness timeline per bar (default when the project range is known), in even pieces, or none |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
 
 ## locators

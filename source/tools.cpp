@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 #include "tools.h"
+#include "audio_analysis.h"
 #include "host_bridge.h"
 #include "introspect.h"
 #include "project_api.h"
@@ -171,6 +172,67 @@ struct Tool
 	std::function<json (const json&)> run;
 	bool debug = false;
 };
+
+//------------------------------------------------------------------------
+// Rendering and analysis
+//------------------------------------------------------------------------
+struct Render
+{
+	std::string file, format;
+	double from = 0, to = 0; // project seconds
+};
+
+/** Renders [from, to) of the mix, or the locator range when neither is given. */
+static Render renderMix (const json& a, const P::TimeMap& tm, const std::string& format)
+{
+	Render r;
+	if (a.contains ("from") || a.contains ("to"))
+	{
+		if (!a.contains ("from") || !a.contains ("to"))
+			throw std::runtime_error ("give both 'from' and 'to', or neither (locators)");
+		r.from = tm.parsePosition (a["from"]);
+		r.to = tm.parsePosition (a["to"]);
+	}
+	else
+	{
+		auto g = cubase ({{"command", "Locators"}, {"action", "Get"}});
+		r.from = g.value ("left_locator_time", 0.0);
+		r.to = g.value ("right_locator_time", 0.0);
+	}
+	if (r.to <= r.from)
+		throw std::runtime_error ("'to' must be after 'from'");
+	std::string fmt = format == "aiff" ? "AIFF" : "WAV";
+	auto resp = cubase ({{"command", "ExportMix"},
+	                     {"file_type", fmt},
+	                     {"range", {{"mode", "Seconds"}, {"start_time", r.from}, {"duration", r.to - r.from}}}},
+	                    600.0);
+	r.file = resp.value ("file_path", "");
+	r.format = resp.value ("file_type", fmt);
+	if (r.file.empty ())
+		throw std::runtime_error ("Cubase did not report the rendered file");
+	return r;
+}
+
+/** One timeline segment per bar of [from, to) (project seconds), grouped to at most 64 entries. */
+static std::vector<Audio::Segment> barSegments (const P::TimeMap& tm, double from, double to)
+{
+	std::vector<double> starts; // bar starts in seconds
+	double b = tm.barStartBeats (tm.secondsToBeats (from));
+	for (int guard = 0; tm.beatsToSeconds (b) < to - 1e-6 && guard < 100000; ++guard)
+	{
+		starts.push_back (tm.beatsToSeconds (b));
+		b += tm.barLengthBeats (b);
+	}
+	size_t group = (starts.size () + 63) / 64;
+	std::vector<Audio::Segment> segs;
+	for (size_t i = 0; i < starts.size (); i += std::max<size_t> (group, 1))
+	{
+		double s0 = std::max (from, starts[i]);
+		double s1 = i + group < starts.size () ? starts[i + group] : to;
+		segs.push_back ({s0 - from, std::min (s1, to) - from, tm.format (s0)});
+	}
+	return segs;
+}
 
 //------------------------------------------------------------------------
 // Tool table
@@ -359,22 +421,68 @@ static std::vector<Tool> makeTools ()
 	              obj ({{"from", kPos}, {"to", kPos}, {"format", oneOf ({"wav", "aiff"}, "default wav")}}),
 	              {false, false, false},
 	              [] (const json& a) {
-		              auto tm = timeMap ();
-		              json range = {{"mode", "Locators"}};
-		              if (a.contains ("from") || a.contains ("to"))
+		              auto r = renderMix (a, timeMap (), a.value ("format", "wav"));
+		              return json {{"file", r.file}, {"format", r.format}, {"length_s", std::round ((r.to - r.from) * 1000.0) / 1000.0}};
+	              }});
+
+	t.push_back ({"analyze_audio",
+	              "Measure how it sounds",
+	              "Measure a rendered section so changes can be judged by numbers: loudness (integrated LUFS, short-term and "
+	              "momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation and "
+	              "width, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness "
+	              "timeline per bar, plus plain-language notes (silence, clipping, phase problems). Without 'file' it first "
+	              "renders [from, to) of the mix (default: between the locators), like export_mix. With 'compare_to' (an "
+	              "earlier render of the same range) it adds the changes: loudness, peaks, bands, stereo, per-bar change_lu, "
+	              "and difference_db, the level of what changed relative to the earlier render (identical: true if nothing "
+	              "did). Typical loop: analyze_audio -> edit -> analyze_audio with compare_to = the previous file.",
+	              obj ({{"file", str ("Audio file to measure (WAV or AIFF). Default: render the mix of [from, to) now")},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"compare_to", str ("Earlier render (file path) to compare with, e.g. the 'file' of a previous analyze_audio")},
+	                    {"timeline", oneOf ({"bars", "even", "none"}, "Loudness timeline per bar (default when the project range is known), in even pieces, or none")}}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              json out;
+		              std::vector<Audio::Segment> segs;
+		              std::string mode = a.value ("timeline", "");
+		              Audio::Buffer buf;
+		              if (a.contains ("file"))
 		              {
-			              if (!a.contains ("from") || !a.contains ("to"))
-				              throw std::runtime_error ("give both 'from' and 'to', or neither (locators)");
-			              double from = tm.parsePosition (a["from"]), to = tm.parsePosition (a["to"]);
-			              if (to <= from)
-				              throw std::runtime_error ("'to' must be after 'from'");
-			              range = {{"mode", "Seconds"}, {"start_time", from}, {"duration", to - from}};
+			              std::string path = a["file"].get<std::string> ();
+			              buf = Audio::read (path);
+			              out["file"] = path;
+			              if (a.contains ("from") && mode != "even" && mode != "none")
+			              { // 'from' = project position of the file start, for bar labels
+				              auto tm = timeMap ();
+				              double f = tm.parsePosition (a["from"]);
+				              segs = barSegments (tm, f, f + buf.seconds ());
+			              }
 		              }
-		              std::string fmt = a.value ("format", "wav") == "aiff" ? "AIFF" : "WAV";
-		              auto r = cubase ({{"command", "ExportMix"}, {"file_type", fmt}, {"range", range}}, 600.0);
-		              return json {{"file", r.value ("file_path", "")},
-		                           {"format", r.value ("file_type", fmt)},
-		                           {"length_s", r.value ("file_length", 0.0)}};
+		              else
+		              {
+			              auto tm = timeMap ();
+			              auto r = renderMix (a, tm, "wav");
+			              buf = Audio::read (r.file);
+			              out["file"] = r.file;
+			              out["from"] = tm.format (r.from);
+			              out["to"] = tm.format (r.to);
+			              if (mode != "even" && mode != "none")
+				              segs = barSegments (tm, r.from, r.from + buf.seconds ());
+		              }
+		              if (segs.empty () && mode != "none")
+			              segs = Audio::evenSegments (buf.seconds ());
+		              json res = Audio::analyze (buf, segs);
+		              if (a.contains ("compare_to"))
+		              {
+			              std::string base = a["compare_to"].get<std::string> ();
+			              auto before = Audio::read (base);
+			              json baseRes = Audio::analyze (before);
+			              json cmp = Audio::compare (before, baseRes, buf, res, segs);
+			              cmp["compared_to"] = base;
+			              res["compare"] = cmp;
+		              }
+		              out.update (res);
+		              return out;
 	              }});
 
 	t.push_back ({"locators",
