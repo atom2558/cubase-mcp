@@ -431,12 +431,19 @@ pre-emphasized mono signal, the jump against the loudest block of the 30 ms befo
 start, end and clip offset set before it is inserted; the event itself is removed in the same `ProjectEdit`,
 so the whole operation is one undo step. Rules of the plan: two attacks that land on the same grid point
 stay one slice; a slice that the next one moves onto ends there, and one left shorter than 5 ms (the silence
-before an attack that moved earlier) goes away; gaps stay silent, since playing on would bring in the next
-attack. Moving the original event with `setStart` and trimming it with `setEnd` in the same edit as the
+before an attack that moved earlier) goes away. Gaps cannot be closed by letting a slice play on (that brings
+in the next attack: measured as a doubled, early hit). `gaps: "stretch"` (default) therefore time-stretches
+each slice but the last of an event with the same recipe as `update_events` (stretch command, then clip offset
+and end scaled by the ratio r, after the insert, in the same edit), so that it ends where the next slice
+starts; ratio 0.5..2. The attack sits `att` (5 ms) into the slice and moves to `att·r`, so the slice starts at
+`target − att·r`, r = (next start − target) / (length − att); the slices are planned from the last one of an
+event backwards. `gaps: "silent"` leaves the gaps. Moving the original event with `setStart` and trimming it with `setEnd` in the same edit as the
 inserts did not work: Cubase dropped the whole edit when one of the planned slices had a negative length.
 
 Verified with 16 synthetic hits on eighths, each 5–80 ms off: all 16 found to the millisecond, all within
-0.1 ms of the grid afterwards, strength 0.5 halves every distance, undo restores the event.
+0.1 ms of the grid afterwards, strength 0.5 halves every distance, undo restores the event. With legato notes
+(each sounding until the next): silent gaps up to 44 ms; with stretching (15 slices, 0.84–1.23×) the longest
+silence is 2 ms (the joint fades) and every attack within 0.8 ms of the grid.
 
 ### Presets (MediaBay) — verified
 **Index.** The MediaBay index is an SQLite file. Current versions keep it in the Steinberg MediaBay Server

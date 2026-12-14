@@ -587,8 +587,9 @@ static std::vector<Tool> makeTools ()
 	              "plays, cuts its audio events just before each attack and moves the slices towards a grid, like "
 	              "Cubase's slicing at hitpoints plus quantize. grid, strength and swing as in quantize_notes. "
 	              "sensitivity 0-1 (default 0.5; higher finds quieter attacks). Slices never overlap (a slice that a later one "
-	              "moves onto ends there); the gap a slice leaves behind stays silent, as the audio is not stretched; "
-	              "moved slices get 3 ms fades. The audio events are replaced by the slices (new ids). Only "
+	              "moves onto ends there). gaps: \"stretch\" (default) time-stretches each slice (0.5..2x, pitch unchanged) "
+	              "so it ends where the next one starts, as Cubase closes gaps, its attack staying on the grid; \"silent\" "
+	              "leaves the gaps. Slice joints get 3 ms fades. The audio events are replaced by the slices (new ids). Only "
 	              "[from, to) when given. dry_run: only report the attacks and where they would go (timing analysis). "
 	              "Audio events only (not audio parts). One undo step.",
 	              obj ({{"track", kTrack},
@@ -598,6 +599,7 @@ static std::vector<Tool> makeTools ()
 	                    {"strength", number ("0-1, default 1")},
 	                    {"swing", number ("0-1, default 0")},
 	                    {"sensitivity", number ("0-1, default 0.5")},
+	                    {"gaps", oneOf ({"stretch", "silent"}, "Close gaps by stretching the slices (default) or leave them")},
 	                    {"dry_run", boolean ("Only find the attacks and show the moves (default false)")}},
 	                   {"track"}),
 	              {false, false, false},

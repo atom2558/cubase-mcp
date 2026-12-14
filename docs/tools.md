@@ -226,12 +226,13 @@ Move note starts of a track (optionally only in [from, to) and only some pitches
 
 **Quantize audio (slice at attacks)**
 
-Tighten the timing of an audio track: finds the attacks (drum hits, picked notes) in what the track plays, cuts its audio events just before each attack and moves the slices towards a grid, like Cubase's slicing at hitpoints plus quantize. grid, strength and swing as in quantize_notes. sensitivity 0-1 (default 0.5; higher finds quieter attacks). Slices never overlap (a slice that a later one moves onto ends there); the gap a slice leaves behind stays silent, as the audio is not stretched; moved slices get 3 ms fades. The audio events are replaced by the slices (new ids). Only [from, to) when given. dry_run: only report the attacks and where they would go (timing analysis). Audio events only (not audio parts). One undo step.
+Tighten the timing of an audio track: finds the attacks (drum hits, picked notes) in what the track plays, cuts its audio events just before each attack and moves the slices towards a grid, like Cubase's slicing at hitpoints plus quantize. grid, strength and swing as in quantize_notes. sensitivity 0-1 (default 0.5; higher finds quieter attacks). Slices never overlap (a slice that a later one moves onto ends there). gaps: "stretch" (default) time-stretches each slice (0.5..2x, pitch unchanged) so it ends where the next one starts, as Cubase closes gaps, its attack staying on the grid; "silent" leaves the gaps. Slice joints get 3 ms fades. The audio events are replaced by the slices (new ids). Only [from, to) when given. dry_run: only report the attacks and where they would go (timing analysis). Audio events only (not audio parts). One undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `dry_run` | boolean |  | Only find the attacks and show the moves (default false) |
 | `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `gaps` | `stretch` \| `silent` |  | Close gaps by stretching the slices (default) or leave them |
 | `grid` | string or number |  | default "1/16" |
 | `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 | `sensitivity` | number |  | 0-1, default 0.5 |

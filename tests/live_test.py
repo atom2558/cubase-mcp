@@ -680,12 +680,20 @@ def main():
         report(before["onsets"] == 16 and before.get("changed") is False and min(abs(v) for v in shifts) >= 5,
                "quantize_audio dry_run finds the 16 attacks off the grid", str(shifts[:6]))
         r = tool("quantize_audio", {"track": Q, "grid": "1/8"})
-        report(r.get("changed") is True and r.get("slices") == 16 and len(r.get("ids", [])) == 16,
-               "quantize_audio slices the event", f"{r.get('slices')} slices")
+        report(r.get("changed") is True and r.get("slices") == 16 and len(r.get("ids", [])) == 16
+               and r.get("stretched", {}).get("slices", 0) > 0,
+               "quantize_audio slices the event and stretches the slices into the gaps",
+               f"{r.get('slices')} slices, stretched {r.get('stretched')}")
         after = tool("quantize_audio", {"track": Q, "grid": "1/8", "dry_run": True})
         worst = max(abs(h["shift_ms"]) for h in after["hits"]) if after["hits"] else None
-        report(after["onsets"] == 16 and worst is not None and worst <= 1.0,
+        report(after["onsets"] == 16 and worst is not None and worst <= 1.5,
                "the attacks are on the grid afterwards", f"{after['onsets']} attacks, worst {worst} ms")
+        tool("undo")
+        r = tool("quantize_audio", {"track": Q, "grid": "1/8", "gaps": "silent"})
+        after = tool("quantize_audio", {"track": Q, "grid": "1/8", "dry_run": True})
+        worst = max(abs(h["shift_ms"]) for h in after["hits"]) if after["hits"] else None
+        report("stretched" not in r and after["onsets"] == 16 and worst is not None and worst <= 1.0,
+               "quantize_audio gaps silent: no stretching, on the grid", f"worst {worst} ms")
         tool("undo")
         again = tool("quantize_audio", {"track": Q, "grid": "1/8", "dry_run": True})
         report([h["shift_ms"] for h in again["hits"]] == shifts, "undo of quantize_audio")

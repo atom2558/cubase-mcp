@@ -2393,6 +2393,9 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 		double strength = std::clamp (num (args.value ("strength", json (1)), 1), 0.0, 1.0);
 		double swing = std::clamp (num (args.value ("swing", json (0)), 0), 0.0, 1.0);
 		bool dry = args.value ("dry_run", false);
+		std::string gaps = args.value ("gaps", "stretch");
+		if (gaps != "stretch" && gaps != "silent")
+			throw std::runtime_error ("gaps: \"stretch\" or \"silent\"");
 		double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e300;
 		double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e300;
 		const double preroll = 0.005, minSlice = 0.02, fadeLen = 0.003;
@@ -2409,7 +2412,8 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 		auto events = audioEventsOf (t, &containers);
 
 		struct Hit { double at, rise, to; };
-		struct Slice { Node* ev; double srcA, srcB, newA, newB; bool first, last; double fadeIn, fadeOut; FUnknown* made = nullptr; };
+		// att: where the slice's attack is, from its start (0: no attack of its own); r: its stretch ratio
+		struct Slice { Node* ev; double srcA, srcB, newA, newB, att; double fadeIn = 0, fadeOut = 0, r = 1, f0 = 1; FUnknown* made = nullptr; };
 		std::vector<Slice> slices;
 		json hits = json::array ();
 		int merged = 0;
@@ -2436,12 +2440,12 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 				continue;
 			// slice borders just before each attack; an attack at the event start moves the first slice
 			std::vector<std::pair<double, double>> cuts; // (border, shift)
-			double shift0 = 0;
+			double shift0 = 0, att0 = 0;
 			for (auto& h : hs)
 			{
 				double c = h.at - preroll;
 				if (c < a + minSlice)
-					shift0 = h.to - h.at;
+					shift0 = h.to - h.at, att0 = std::max (0.0, h.at - a);
 				else if (cuts.empty () || c > cuts.back ().first + minSlice)
 					cuts.push_back ({c, h.to - h.at});
 				else
@@ -2453,7 +2457,7 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 			for (size_t i = 0; i <= cuts.size (); ++i)
 			{
 				double segB = i < cuts.size () ? cuts[i].first : b;
-				slices.push_back ({ev, segA, segB, segA + sh, segB + sh, i == 0, i == cuts.size (), 0, 0});
+				slices.push_back ({ev, segA, segB, segA + sh, segB + sh, i == 0 ? att0 : preroll});
 				if (i < cuts.size ())
 					segA = cuts[i].first, sh = cuts[i].second;
 			}
@@ -2475,17 +2479,42 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 					break;
 				}
 		}
-		// a gap a slice leaves behind stays silent: playing on would bring in the next attack (no stretching)
+		// gaps: "silent" leaves them (playing on would bring in the next attack); "stretch" time-stretches each
+		// slice to end where the next one starts, like Cubase's closing of gaps, and compresses one that a
+		// moved slice would cut short. Its attack stays on its target: the slice starts att * r before it.
+		// From the last slice of an event backwards, so each one knows where its successor finally starts.
+		int stretched = 0;
+		double maxR = 1, minR = 1;
+		if (gaps == "stretch")
+			for (size_t i = slices.size (); i-- > 0;)
+			{
+				Slice& x = slices[i];
+				if (!sameEventNext (i))
+					continue; // the last slice of an event keeps its length
+				double next = slices[i + 1].newA, len = x.srcB - x.srcA;
+				double anchor = x.newA + x.att; // the attack's target
+				if (len - x.att < 0.005)
+					continue;
+				double r = std::clamp ((next - anchor) / (len - x.att), 0.5, 2.0);
+				if (std::fabs (r - 1.0) < 1e-4)
+					continue;
+				x.r = r;
+				x.newA = anchor - x.att * r;
+				x.newB = std::min (x.newA + len * r, next);
+				++stretched, maxR = std::max (maxR, r), minR = std::min (minR, r);
+			}
 		for (size_t i = 0; i + 1 < slices.size (); ++i)
 		{
 			Slice& x = slices[i];
 			Slice& y = slices[i + 1];
 			if (x.ev != y.ev)
 				continue;
-			if (std::fabs ((y.newA - y.srcA) - (x.newA - x.srcA)) > 1e-9)
+			if (std::fabs ((y.newA - y.srcA) - (x.newA - x.srcA)) > 1e-9 || x.r != 1 || y.r != 1)
 				x.fadeOut = fadeLen, y.fadeIn = fadeLen;
 		}
-		json res = {{"onsets", hits.size ()}, {"slices", slices.size ()}, {"grid_beats", grid}};
+		json res = {{"onsets", hits.size ()}, {"slices", slices.size ()}, {"grid_beats", grid}, {"gaps", gaps}};
+		if (stretched)
+			res["stretched"] = {{"slices", stretched}, {"min", std::round (minR * 1000) / 1000}, {"max", std::round (maxR * 1000) / 1000}};
 		if (merged)
 			res["onsets_merged"] = merged;
 		if (containers)
@@ -2515,15 +2544,24 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 				double off = std::max (0.0, vcall<double> (po, Slot::Offset, ctx));
 				x.made = cloneAudioEvent (po);
 				auto rae = qiNoRef (x.made, kAudioEvent2IID);
+				double len = x.srcB - x.srcA, srcOff = off + (x.srcA - evA);
 				vcall<int32> (x.made, Slot::SetStart, ctx, x.newA, (FUnknown*)nullptr);
-				vcall<int32> (x.made, Slot::SetEnd, ctx, x.newB, (FUnknown*)nullptr);
-				vcall<int32> (x.made, Slot::SetOffset, ctx, off + (x.srcA - evA), (FUnknown*)nullptr);
+				vcall<int32> (x.made, Slot::SetEnd, ctx, x.r != 1 ? x.newA + len : x.newB, (FUnknown*)nullptr);
+				vcall<int32> (x.made, Slot::SetOffset, ctx, srcOff, (FUnknown*)nullptr);
 				// the event's own fades stay at its outer ends
 				double fin = x.srcA <= evA + 1e-9 ? vcall<double> (ae, AudioSlot::FadeIn, ctx) : x.fadeIn;
 				double fout = x.srcB >= evB - 1e-9 && x.newB - x.newA >= x.srcB - x.srcA - 1e-9 ? vcall<double> (ae, AudioSlot::FadeOut, ctx) : x.fadeOut;
 				vcall<int32> (rae, AudioSlot::SetFadeIn, ctx, fin, (FUnknown*)nullptr);
 				vcall<int32> (rae, AudioSlot::SetFadeOut, ctx, fout, (FUnknown*)nullptr);
 				e.insert (ctx, x.made);
+				if (x.r != 1)
+				{ // as update_events stretches: the stretch command, then offset and end scaled by the same ratio
+					x.f0 = stretchOf (ae);
+					e.setStretch (rae, ctx, x.f0 * x.r);
+					if (srcOff > 1e-9) // the offset first: setting it moves the end along
+						e.setOffset (x.made, ctx, srcOff * x.r);
+					e.setEnd (x.made, ctx, x.newB);
+				}
 			}
 			for (auto po : originals)
 				e.remove (ctx, po);
@@ -2536,6 +2574,8 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 			double a = Session::start (po, ctx), b = Session::end (po, ctx);
 			if (std::fabs (a - x.newA) > 1e-6 || std::fabs (b - x.newB) > 1e-6)
 				throw std::runtime_error ("Cubase did not place the slice at " + tm.format (x.newA) + " as asked (undo to restore)");
+			if (x.r != 1 && std::fabs (stretchOf (qiNoRef (po, kAudioEvent2IID)) - x.f0 * x.r) > 1e-4)
+				throw std::runtime_error ("Cubase did not stretch the slice at " + tm.format (x.newA) + " (undo to restore)");
 			ids.push_back (idOf ("prt_", po));
 		}
 		res["ids"] = ids;
