@@ -315,7 +315,12 @@ TASKS = [t() for t in (t_quantize_midi, t_transpose, t_drum_beat, t_mixer, t_ins
 
 # --- running one task through Claude Code ------------------------------------------------------------
 def find_claude(arg):
-    for c in (arg, os.environ.get("CLAUDE_BIN"), shutil.which("claude")):
+    import glob
+    # the Claude desktop app ships its own Claude Code CLI; the newest one counts
+    bundled = sorted(glob.glob(os.path.expanduser(
+        "~/Library/Application Support/Claude/claude-code/*/*/claude.app/Contents/MacOS/claude")), key=os.path.getmtime)
+    for c in (arg, os.environ.get("CLAUDE_BIN"), shutil.which("claude"), os.path.expanduser("~/.local/bin/claude"),
+              os.path.expanduser("~/.claude/local/claude"), bundled[-1] if bundled else None):
         if c and os.path.exists(c):
             return c
     sys.exit("Claude Code CLI not found: pass --claude PATH or set CLAUDE_BIN")
