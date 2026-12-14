@@ -26,7 +26,7 @@ the same ones Cubase's editors make, so every change is undoable and shows up in
 | File | Role |
 |---|---|
 | `source/plugin.cpp` | VST3 factory and plug-in class (category `"Project Plugin Audio Class"`). In `initialize` it receives the host context, registers it, takes `IProjectPluginHost` from it and starts the MCP server. It is an audio effect with stereo pass-through, which is how Cubase hosts project plug-ins. |
-| `source/mcp_server.cpp` | MCP Streamable HTTP transport on `127.0.0.1:7720/mcp`: one POST carries one JSON-RPC message (or, before 2025-06-18, a batch) and gets a JSON response. No SSE stream, no sessions. Serves both protocol eras on one endpoint: 2026-07-28 requests (version in `_meta`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` checked against the body, `server/discover`, `resultType` and cache hints, -32020/-32022 errors) and the `initialize` handshake of 2024-11-05 to 2025-11-25. Validates `Host` and `Origin`, handles chunked bodies. |
+| `source/mcp_server.cpp` | MCP Streamable HTTP transport on `127.0.0.1:7720/mcp`: one POST carries one JSON-RPC message (or, before 2025-06-18, a batch) and gets a JSON response; a `tools/call` with a progress token switches to an SSE response on its first progress report (`notifications/progress`, then the result). Cancellation: a closed response stream (2026-07-28) or `notifications/cancelled` (earlier revisions) sets the call's cancel flag (`Tools::CallContext`). No GET stream, no sessions. Serves both protocol eras on one endpoint: 2026-07-28 requests (version in `_meta`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` checked against the body, `server/discover`, `resultType` and cache hints, -32020/-32022 errors) and the `initialize` handshake of 2024-11-05 to 2025-11-25. Validates `Host` and `Origin`, handles chunked bodies. |
 | `source/tools.cpp` | The tool table: name, title, description, JSON Schema, annotations and handler for each tool. It converts between musical positions and seconds and turns handler exceptions into `isError` results. |
 | `source/project_api.cpp` | Musical API on Cubase's internal project model: reads the track/part/note tree and writes through edit transactions. Holds the tempo/time-signature map (`TimeMap`) and pitch names. |
 | `source/host_bridge.cpp` | Requests to Cubase's `projectplugin.bundle` service (`IProjectPluginHost::request`, JSON in and out). Used for `ExportMix`, `Locators`, `Transport`, `CreateTracks` (audio import) and `GetMusicalTrack` (tempo, signatures, chords, keys). |
@@ -44,6 +44,14 @@ each request on a short-lived worker thread. Everything that touches Cubase runs
 
 A tool call therefore blocks its HTTP request until Cubase has done the work. Typical calls take about 15 ms;
 `export_mix` takes as long as the render.
+
+During a render Cubase's main thread runs the export loop, which pumps its progress dialog but not the main
+dispatch queue. Run loop timers in the common modes do fire there, so `macui.cpp` reaches the main thread through
+such a timer (`runOnMainAnyMode`). A `RenderWatch` thread beside each render reports progress from the growing WAV
+file (Cubase writes the header first, then the samples in order: fraction = data bytes / (seconds × byte rate)) and,
+once the call is cancelled, presses the cancel button of the export dialog: the one window that became visible
+after the render started, with exactly one button in its accessibility tree (`accessibilityPerformPress`, in
+process, so no accessibility permission and no dependence on the button's language).
 
 ## Edits and undo
 

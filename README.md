@@ -114,7 +114,11 @@ Versions before 0.6.0 were installed as `FlowMCPBridge.vst3`. Delete that bundle
 
 The endpoint speaks MCP's Streamable HTTP transport in both protocol eras: the stateless revision 2026-07-28
 (`server/discover`, version and standard headers per request) and the `initialize` handshake of 2024-11-05 to
-2025-11-25. With Claude Code:
+2025-11-25. Renders (`export_mix`, `analyze_audio`, `compare_tracks`, `quantize_audio`) report progress when the
+request carries a progress token (the answer then becomes an SSE stream of `notifications/progress`, ending with the
+result), and they can be cancelled: in 2026-07-28 by closing the response stream, before that by
+`notifications/cancelled`. A cancelled render stops in Cubase within about a second and leaves no file behind. With
+Claude Code:
 
 ```bash
 claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp

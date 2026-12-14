@@ -38,6 +38,7 @@ smtg_add_vst3plugin(CubaseMCP
     source/introspect.cpp
     source/mcp_server.cpp
     source/tools.cpp
+    source/macui.cpp
     source/audio_analysis.cpp
     source/project_api.cpp
     source/compat.cpp
@@ -46,7 +47,7 @@ smtg_add_vst3plugin(CubaseMCP
     ${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp
 )
 target_include_directories(CubaseMCP PRIVATE third_party)
-target_link_libraries(CubaseMCP PRIVATE sdk sqlite3)
+target_link_libraries(CubaseMCP PRIVATE sdk sqlite3 objc "-framework CoreFoundation")
 smtg_target_set_bundle(CubaseMCP
     BUNDLE_IDENTIFIER io.github.johannhartmann.cubase-mcp
     COMPANY_NAME "cubase-mcp"
@@ -58,13 +59,14 @@ if(CUBASE_MCP_BUILD_TESTHOST)
         tests/testhost.cpp
         source/mcp_server.cpp
         source/tools.cpp
+        source/macui.cpp
         source/audio_analysis.cpp
         source/project_api.cpp
         source/compat.cpp
         source/abi_resolver.cpp
     )
     target_include_directories(cubase-mcp-testhost PRIVATE source third_party)
-    target_link_libraries(cubase-mcp-testhost PRIVATE pluginterfaces sqlite3 "-framework CoreFoundation")
+    target_link_libraries(cubase-mcp-testhost PRIVATE pluginterfaces sqlite3 objc "-framework CoreFoundation")
 
     # Code-fingerprint resolver against simulated Cubase updates (shifted vtables, changed code)
     add_executable(cubase-mcp-abi-test tests/abi_test.cpp)

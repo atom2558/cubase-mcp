@@ -728,6 +728,83 @@ def main():
         report(bars() == base, "undo of edit_time")
     step("edit_time", edit_time)
 
+    # --- long renders: progress over SSE, cancellation -----------------------------------------------
+    def stream_call(name, args, modern=True, token=None, close_after=None, req_id=1):
+        """tools/call that accepts SSE; returns (progress events, final message or 'closed')"""
+        import http.client
+        import socket
+        import urllib.parse
+        u = urllib.parse.urlparse(URL)
+        params = {"name": name, "arguments": args, "_meta": {}}
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if modern:
+            params["_meta"].update({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                    "io.modelcontextprotocol/clientInfo": {"name": "live_test", "version": "1"},
+                                    "io.modelcontextprotocol/clientCapabilities": {}})
+            headers.update({"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": name})
+        if token is not None:
+            params["_meta"]["progressToken"] = token
+        c = http.client.HTTPConnection(u.hostname, u.port, timeout=700)
+        c.request("POST", u.path, json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params}), headers)
+        sock = c.sock
+        r = c.getresponse()
+        events, final, t0 = [], None, time.time()
+        if not r.getheader("Content-Type", "").startswith("text/event-stream"):
+            return events, json.loads(r.read() or b"null")
+        while True:
+            if close_after and time.time() - t0 > close_after:
+                sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+                r.close()
+                return events, "closed"
+            line = r.fp.readline()
+            if not line:
+                return events, final
+            if line.startswith(b"data: "):
+                m = json.loads(line[6:])
+                if m.get("method") == "notifications/progress":
+                    events.append(m["params"])
+                else:
+                    final = m
+
+    def long_renders():
+        events, final = stream_call("export_mix", {"from": "0s", "to": "1500s"}, token="lt-progress")
+        prog = [e["progress"] for e in events]
+        report(len(prog) >= 3 and all(b > a for a, b in zip(prog, prog[1:])) and prog[-1] > 90
+               and all(e.get("progressToken") == "lt-progress" and e.get("total") == 100 for e in events),
+               "export_mix with a progress token: increasing progress on an SSE stream", f"{len(prog)} events, last {prog[-1:]}")
+        report(isinstance(final, dict) and not final.get("result", {}).get("isError")
+               and final.get("result", {}).get("structuredContent", {}).get("length_s") == 1500.0,
+               "the result ends the stream", json.dumps(final)[:160])
+        _, plain = stream_call("export_mix", {"from": "0s", "to": "1s"})
+        report(isinstance(plain, dict) and "result" in plain, "without a progress token the answer stays plain JSON")
+
+        t0 = time.time()
+        events, final = stream_call("export_mix", {"from": "0s", "to": "6000s"}, token="lt-cancel", close_after=3)
+        t1 = time.time()
+        tool("get_markers")
+        report(final == "closed" and time.time() - t1 < 5, "closing the stream (2026-07-28) cancels the render",
+               f"Cubase answered again {time.time() - t1:.1f} s after the close")
+
+        tool("add_track", {"type": "instrument", "name": PREFIX + "Cancel"})
+        created.append(PREFIX + "Cancel")
+        import threading
+        out = {}
+        th = threading.Thread(target=lambda: out.update(r=stream_call(
+            "analyze_audio", {"from": "0s", "to": "6000s", "tracks": [PREFIX + "Cancel"]}, modern=False, token=3, req_id="lt-42")))
+        th.start()
+        time.sleep(3)
+        body = json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "lt-42", "reason": "test"}})
+        with urllib.request.urlopen(urllib.request.Request(URL, body.encode(), {"Content-Type": "application/json"})) as r:
+            status = r.status
+        th.join(30)
+        solo = tool("get_mixer", {"track": PREFIX + "Cancel"})["channels"][0]["solo"]
+        final = out.get("r", (None, None))[1]
+        report(status == 202 and not th.is_alive() and not (isinstance(final, dict) and "result" in final) and solo is False,
+               "notifications/cancelled (2025-11-25) cancels a render, no result, solo restored",
+               f"status {status}, final {str(final)[:80]}, solo {solo}")
+    step("long renders", long_renders)
+
     # --- commands ---------------------------------------------------------------------------------
     def commands():
         r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})

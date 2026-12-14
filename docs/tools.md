@@ -66,6 +66,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`run_command`](#run_command) | Run a Cubase command | destructive |
 | [`list_commands`](#list_commands) | Search Cubase commands | read-only, idempotent |
 | [`cubase_status`](#cubase_status) | Connection status | read-only, idempotent |
+| [`debug_runloop`](#debug_runloop) | Main run loop mode (debug) | read-only |
 | [`debug_inspect`](#debug_inspect) | Inspect host objects (debug) | destructive |
 | [`raw_request`](#raw_request) | Raw project plug-in request (debug) | destructive |
 
@@ -762,6 +763,16 @@ Search the Key Commands catalogue (category + name) for run_command.
 Version of the extension, whether it is connected to Cubase, which Cubase build runs, and how the Cubase internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing).
 
 No parameters.
+
+## debug_runloop
+
+**Main run loop mode (debug)**
+
+Reverse-engineering aid, runs off the main thread: the main run loop's current mode and, with probe, whether a timer in that mode (and in the common modes) runs within 2 s.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `probe` | boolean |  |  |
 
 ## debug_inspect
 

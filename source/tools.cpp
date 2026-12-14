@@ -5,10 +5,12 @@
 #include "audio_analysis.h"
 #include "host_bridge.h"
 #include "introspect.h"
+#include "macui.h"
 #include "project_api.h"
 #include "version.h"
 
 #include <sys/stat.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -20,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -297,6 +300,143 @@ static void hintIfLoading (json& out)
 //------------------------------------------------------------------------
 // Rendering and analysis
 //------------------------------------------------------------------------
+// Progress and cancellation of the running tool call (one per server thread)
+//------------------------------------------------------------------------
+static thread_local CallContext* tCall = nullptr;
+static thread_local int tStage = 0, tStages = 1; // renders of a call with several (compare_tracks)
+
+struct Cancelled : std::runtime_error
+{
+	Cancelled () : std::runtime_error ("cancelled") {}
+};
+
+static void throwIfCancelled ()
+{
+	if (tCall && tCall->cancelled)
+		throw Cancelled ();
+}
+
+/** The project's MixDown folder, learned from the last render (Cubase reports the path only at the end). */
+static std::mutex gMixdownMutex;
+static std::string gMixdownDir;
+
+/** How far a render is: Cubase writes the WAV header first, then the samples in order. -1 if unknown. */
+static double renderFraction (const std::string& dir, std::filesystem::file_time_type since, double seconds)
+{
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	fs::path best;
+	fs::file_time_type bestTime {};
+	for (auto& e : fs::directory_iterator (dir, ec))
+	{
+		auto n = e.path ().filename ().string ();
+		if (n.rfind ("audiopreview", 0) != 0 || !e.is_regular_file (ec))
+			continue;
+		auto t = e.last_write_time (ec);
+		if (!ec && t >= since && (best.empty () || t > bestTime))
+			best = e.path (), bestTime = t;
+	}
+	if (best.empty ())
+		return -1;
+	FILE* f = fopen (best.c_str (), "rb");
+	if (!f)
+		return -1;
+	unsigned char h[512];
+	size_t n = fread (h, 1, sizeof (h), f);
+	fclose (f);
+	if (n < 12 || memcmp (h, "RIFF", 4) != 0 || memcmp (h + 8, "WAVE", 4) != 0)
+		return -1;
+	auto u32 = [&] (size_t o) { return (uint32_t)h[o] | (uint32_t)h[o + 1] << 8 | (uint32_t)h[o + 2] << 16 | (uint32_t)h[o + 3] << 24; };
+	uint32_t byteRate = 0;
+	size_t dataAt = 0;
+	for (size_t o = 12; o + 8 <= n;)
+	{
+		uint32_t len = u32 (o + 4);
+		if (memcmp (h + o, "fmt ", 4) == 0 && o + 16 <= n)
+			byteRate = u32 (o + 16);
+		if (memcmp (h + o, "data", 4) == 0)
+		{
+			dataAt = o + 8;
+			break;
+		}
+		o += 8 + len + (len & 1);
+	}
+	if (!byteRate || !dataAt)
+		return -1;
+	auto size = fs::file_size (best, ec);
+	if (ec || size < dataAt)
+		return -1;
+	return std::clamp ((double)(size - dataAt) / (seconds * byteRate), 0.0, 1.0);
+}
+
+/** While Cubase renders (its main thread busy in the export loop): report progress and, once the call is
+ *  cancelled, press the cancel button of Cubase's export dialog. */
+class RenderWatch
+{
+public:
+	RenderWatch (double seconds) : ctx (tCall), stage (tStage), stages (tStages), seconds (seconds)
+	{
+		if (!ctx)
+			return;
+		{
+			std::lock_guard<std::mutex> l (gMixdownMutex);
+			dir = gMixdownDir;
+		}
+		since = std::filesystem::file_time_type::clock::now () - std::chrono::seconds (1);
+		// the windows before the render, so its progress dialog can be told apart
+		MacUI::runOnMainAnyMode ([this] { before = MacUI::visibleWindows (); }, 2000);
+		thread = std::thread ([this] { run (); });
+	}
+	~RenderWatch ()
+	{
+		stop = true;
+		if (thread.joinable ())
+			thread.join ();
+	}
+	bool pressedCancel () const { return pressed; }
+
+private:
+	void run ()
+	{
+		auto start = std::chrono::steady_clock::now ();
+		while (!stop)
+		{
+			std::this_thread::sleep_for (std::chrono::milliseconds (250));
+			if (stop)
+				break;
+			if (ctx->cancelled && !pressed && ++attempts <= 40)
+				MacUI::runOnMainAnyMode ([this] { pressed = MacUI::pressSoleButtonOfNewWindow (before); }, 1000);
+			if (!ctx->progress || ctx->cancelled)
+				continue;
+			double f = dir.empty () ? -1 : renderFraction (dir, since, seconds);
+			double elapsed = std::chrono::duration<double> (std::chrono::steady_clock::now () - start).count ();
+			char msg[160];
+			if (f >= 0)
+			{
+				snprintf (msg, sizeof (msg), "rendering%s: %.0f%% of %.0f s", stages > 1 ? (" " + std::to_string (stage + 1) + "/" + std::to_string (stages)).c_str () : "",
+				          f * 100, seconds);
+				ctx->progress ((stage + f) / stages * 100, 100, msg);
+			}
+			else
+			{
+				snprintf (msg, sizeof (msg), "rendering %.0f s of audio (%.0f s so far)", seconds, elapsed);
+				ctx->progress (stage * 100.0 / stages, 100, msg);
+			}
+		}
+	}
+
+	CallContext* ctx;
+	int stage, stages;
+	double seconds;
+	std::string dir;
+	std::filesystem::file_time_type since;
+	std::vector<long> before;
+	std::thread thread;
+	std::atomic<bool> stop {false}, pressed {false};
+	int attempts = 0;
+};
+
+//------------------------------------------------------------------------
 struct Render
 {
 	std::string file, format;
@@ -371,16 +511,20 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	// a render that starts right after an edit can play the old state. One pass takes well under 50 ms.
 	std::this_thread::sleep_for (std::chrono::milliseconds (150));
 	std::string fmt = format == "aiff" ? "AIFF" : "WAV";
+	throwIfCancelled ();
 	json solo; // with 'tracks': only those are audible during the render, the solo state is restored after
 	if (a.contains ("tracks"))
 		solo = P::soloOnly (a["tracks"]);
 	json resp;
+	bool cancelled = false;
 	try
 	{
+		RenderWatch watch (r.to - r.from);
 		resp = cubase ({{"command", "ExportMix"},
 		                {"file_type", fmt},
 		                {"range", {{"mode", "Seconds"}, {"start_time", r.from}, {"duration", r.to - r.from}}}},
 		               600.0);
+		cancelled = tCall && tCall->cancelled;
 	}
 	catch (...)
 	{
@@ -395,8 +539,22 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	}
 	r.file = resp.value ("file_path", "");
 	r.format = resp.value ("file_type", fmt);
+	if (!r.file.empty ())
+	{
+		std::lock_guard<std::mutex> l (gMixdownMutex);
+		gMixdownDir = std::filesystem::path (r.file).parent_path ().string ();
+	}
+	std::error_code ec;
+	if (cancelled)
+	{ // a cancelled export answers "Success" too; Cubase removes the partial file, a finished one goes as well
+		if (!r.file.empty ())
+			std::filesystem::remove (r.file, ec);
+		throw Cancelled ();
+	}
 	if (r.file.empty ())
 		throw std::runtime_error ("Cubase did not report the rendered file");
+	if (!std::filesystem::exists (r.file, ec))
+		throw std::runtime_error ("the render was cancelled in Cubase (no file)");
 	r.file = moveToRenderCache (r.file);
 	try
 	{
@@ -1221,6 +1379,8 @@ t.push_back ({"list_presets",
 		              json hz = json::object ();
 		              std::vector<std::string> bandOrder;
 		              std::string from, to;
+		              tStages = (int)a["tracks"].size ();
+		              tStage = 0;
 		              for (auto& id : a["tracks"])
 		              {
 			              json one = a;
@@ -1246,6 +1406,7 @@ t.push_back ({"list_presets",
 			                                   {"peak_dbfs", res["level"]["peak_dbfs"]},
 			                                   {"silent", res.value ("silent", false)},
 			                                   {"bands", bands}});
+			              ++tStage;
 		              }
 		              // a band is one of a track's main bands when it is within 10 dB of the track's strongest band
 		              constexpr double kMain = 10.0, kClose = 6.0;
@@ -1441,6 +1602,49 @@ t.push_back ({"list_presets",
 	              }});
 
 	// --- debug (reverse engineering) -----------------------------------
+	t.push_back ({"debug_runloop",
+	              "Main run loop mode (debug)",
+	              "Reverse-engineering aid, runs off the main thread: the main run loop's current mode and, with probe, "
+	              "whether a timer in that mode (and in the common modes) runs within 2 s.",
+	              obj ({{"probe", {{"type", "boolean"}}}}),
+	              {true, false, false},
+	              [] (const json& a) {
+		              CFRunLoopRef rl = CFRunLoopGetMain ();
+		              CFStringRef m = CFRunLoopCopyCurrentMode (rl);
+		              json r = {{"mode", nullptr}};
+		              if (m)
+		              {
+			              char buf[256] = {};
+			              CFStringGetCString (m, buf, sizeof (buf), kCFStringEncodingUTF8);
+			              r["mode"] = buf;
+		              }
+		              if (a.value ("probe", false))
+		              {
+			              auto fire = [] (CFRunLoopTimerRef, void* info) { static_cast<std::atomic<bool>*> (info)->store (true); };
+			              for (int common = 0; common < 2; ++common)
+			              {
+				              if (!common && !m)
+					              continue;
+				              auto* flag = new std::atomic<bool> (false); // leaked on purpose if the timer never runs
+				              CFRunLoopTimerContext ctx = {0, flag, nullptr, nullptr, nullptr};
+				              CFRunLoopTimerRef tm = CFRunLoopTimerCreate (nullptr, CFAbsoluteTimeGetCurrent (), 0, 0, 0, fire, &ctx);
+				              CFRunLoopAddTimer (rl, tm, common ? kCFRunLoopCommonModes : m);
+				              CFRunLoopWakeUp (rl);
+				              bool ran = false;
+				              for (int i = 0; i < 40 && !(ran = flag->load ()); ++i)
+					              std::this_thread::sleep_for (std::chrono::milliseconds (50));
+				              CFRunLoopTimerInvalidate (tm);
+				              CFRelease (tm);
+				              r[common ? "ran_common" : "ran_in_mode"] = ran;
+				              if (ran)
+					              delete flag;
+			              }
+		              }
+		              if (m)
+			              CFRelease (m);
+		              return r;
+	              },
+	              true});
 	t.push_back ({"debug_inspect",
 	              "Inspect host objects (debug)",
 	              "Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | "
@@ -1643,9 +1847,14 @@ json list ()
 	return out;
 }
 
-Result call (const std::string& name, const json& args)
+Result call (const std::string& name, const json& args, CallContext* ctx)
 {
 	Result r;
+	struct Scope
+	{
+		Scope (CallContext* c) { tCall = c; tStage = 0; tStages = 1; }
+		~Scope () { tCall = nullptr; }
+	} scope (ctx);
 	auto it = std::find_if (tools ().begin (), tools ().end (), [&] (const Tool& t) { return t.name == name; });
 	if (it == tools ().end () || (it->debug && !debugEnabled ()))
 	{

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
-// MCP server: Streamable HTTP transport (JSON responses, no SSE) on 127.0.0.1, JSON-RPC 2.0 dispatch.
+// MCP server: Streamable HTTP transport on 127.0.0.1, JSON-RPC 2.0 dispatch. Answers are JSON; a tools/call
+// with a progress token answers as an SSE stream once it has progress to report (long renders).
 // Serves both protocol eras on one endpoint, as the 2026-07-28 revision allows: stateless requests that carry
 // their version in _meta (2026-07-28: server/discover, Mcp-Method / Mcp-Name headers, resultType, cache hints),
 // and the initialize handshake of 2025-11-25 and earlier.
@@ -12,6 +13,7 @@
 #include "nlohmann/json.hpp"
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -39,6 +41,14 @@ static constexpr long long kListTtlMs = 300000; // the tool list changes only wi
 static constexpr size_t kMaxBody = 16u << 20;
 
 static int gPort = kDefaultPort;
+
+//------------------------------------------------------------------------
+// The tool call running on this connection thread: progress goes to its response stream, cancellation comes from
+// the client closing that stream (2026-07-28) or from notifications/cancelled (earlier revisions).
+//------------------------------------------------------------------------
+static thread_local Tools::CallContext* tCallCtx = nullptr;
+static std::mutex gCallsMutex;
+static std::map<std::string, Tools::CallContext*> gLegacyCalls; // JSON-RPC id -> running call (handshake revisions)
 
 static bool supportedVersion (const std::string& v)
 {
@@ -96,7 +106,7 @@ static json handleModern (const json& msg, int& status)
 		if (!params.contains ("name") || !params["name"].is_string ())
 			return rpcError (id, -32602, "missing tool name");
 		std::string name = params["name"];
-		auto r = Tools::call (name, params.value ("arguments", json::object ()));
+		auto r = Tools::call (name, params.value ("arguments", json::object ()), tCallCtx);
 		if (!r.known)
 			return rpcError (id, -32602, "unknown tool: " + name);
 		json result = {{"content", json::array ({{{"type", "text"}, {"text", r.text}}})}, {"isError", r.isError}};
@@ -121,7 +131,19 @@ static json handleMessage (const json& msg)
 	const std::string method = msg["method"];
 	const json params = msg.contains ("params") && msg["params"].is_object () ? msg["params"] : json::object ();
 	if (!msg.contains ("id"))
-		return nullptr; // notification (notifications/initialized, notifications/cancelled, ...)
+	{ // notification (notifications/initialized, notifications/cancelled, ...)
+		if (method == "notifications/cancelled" && params.contains ("requestId"))
+		{
+			std::lock_guard<std::mutex> l (gCallsMutex);
+			auto it = gLegacyCalls.find (params["requestId"].dump ());
+			if (it != gLegacyCalls.end ())
+			{
+				it->second->cancelled = true;
+				log ("request %s cancelled by the client", params["requestId"].dump ().c_str ());
+			}
+		}
+		return nullptr;
+	}
 
 	if (method == "initialize")
 	{
@@ -142,7 +164,7 @@ static json handleMessage (const json& msg)
 		if (!params.contains ("name") || !params["name"].is_string ())
 			return rpcError (id, -32602, "missing tool name");
 		std::string name = params["name"];
-		auto r = Tools::call (name, params.value ("arguments", json::object ()));
+		auto r = Tools::call (name, params.value ("arguments", json::object ()), tCallCtx);
 		if (!r.known)
 			return rpcError (id, -32602, "unknown tool: " + name);
 		json result = {{"content", json::array ({{{"type", "text"}, {"text", r.text}}})}, {"isError", r.isError}};
@@ -290,6 +312,123 @@ static void sendJsonError (int fd, int status, int code, const std::string& msg)
 	sendResponse (fd, status, "application/json", rpcError (nullptr, code, msg).dump ());
 }
 
+static bool sendAll (int fd, const std::string& s)
+{
+	for (size_t off = 0; off < s.size ();)
+	{
+		ssize_t n = send (fd, s.data () + off, s.size () - off, 0);
+		if (n <= 0)
+			return false;
+		off += (size_t)n;
+	}
+	return true;
+}
+
+/** A tools/call in flight: switches the HTTP answer to an SSE stream on the first progress report (when the client
+ *  asked for progress and accepts SSE), and watches the socket for the client going away. */
+class CallStream
+{
+public:
+	CallStream (int fd, const json& msg, bool sseOk, bool modern) : fd (fd), modern (modern)
+	{
+		const json params = msg.value ("params", json::object ());
+		if (params.is_object () && params.contains ("_meta") && params["_meta"].is_object () &&
+		    params["_meta"].contains ("progressToken") && sseOk)
+		{
+			token = params["_meta"]["progressToken"];
+			ctx.progress = [this] (double p, double total, const std::string& m) { progress (p, total, m); };
+		}
+		if (!modern && msg.contains ("id"))
+		{
+			legacyId = msg["id"].dump ();
+			std::lock_guard<std::mutex> l (gCallsMutex);
+			gLegacyCalls[legacyId] = &ctx;
+		}
+		watcher = std::thread ([this] { watch (); });
+		tCallCtx = &ctx;
+	}
+	~CallStream ()
+	{
+		tCallCtx = nullptr;
+		done = true;
+		watcher.join ();
+		if (!legacyId.empty ())
+		{
+			std::lock_guard<std::mutex> l (gCallsMutex);
+			gLegacyCalls.erase (legacyId);
+		}
+	}
+	/** the final answer: as the last SSE event, or as a plain JSON response */
+	void finish (int status, const json& r)
+	{
+		std::lock_guard<std::mutex> l (m);
+		if (gone || ctx.cancelled)
+			return; // a cancelled request gets no response
+		if (sse)
+			sendAll (fd, "event: message\ndata: " + r.dump () + "\n\n");
+		else
+			sendResponse (fd, status, "application/json", r.dump ());
+	}
+
+private:
+	void progress (double p, double total, const std::string& message)
+	{
+		std::lock_guard<std::mutex> l (m);
+		if (gone || ctx.cancelled || p <= last)
+			return; // progress must increase
+		last = p;
+		if (!sse)
+		{
+			sse = true;
+			sendAll (fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+			             "X-Accel-Buffering: no\r\nConnection: close\r\n\r\n");
+		}
+		json params = {{"progressToken", token}, {"progress", p}};
+		if (total > 0)
+			params["total"] = total;
+		if (!message.empty ())
+			params["message"] = message;
+		if (!sendAll (fd, "event: message\ndata: " + json ({{"jsonrpc", "2.0"}, {"method", "notifications/progress"}, {"params", params}}).dump () + "\n\n"))
+			gone = true;
+	}
+	void watch ()
+	{
+		while (!done)
+		{
+			pollfd p {fd, POLLIN, 0};
+			if (poll (&p, 1, 200) > 0)
+			{
+				char c;
+				ssize_t n = recv (fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+				if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || (p.revents & (POLLHUP | POLLERR)))
+				{
+					gone = true;
+					// 2026-07-28: closing the response stream is the cancellation; earlier revisions say a disconnect
+					// is not one (they send notifications/cancelled)
+					if (modern && !ctx.cancelled)
+					{
+						ctx.cancelled = true;
+						log ("client closed the stream: request cancelled");
+					}
+					return;
+				}
+				std::this_thread::sleep_for (std::chrono::milliseconds (200)); // unexpected extra bytes: keep watching
+			}
+		}
+	}
+
+	int fd;
+	bool modern;
+	json token;
+	std::string legacyId;
+	Tools::CallContext ctx;
+	std::mutex m;
+	bool sse = false;
+	std::atomic<bool> gone {false}, done {false};
+	double last = -1;
+	std::thread watcher;
+};
+
 /** host part of "host:port", "[::1]:port" or an origin URL */
 static std::string hostOf (std::string s)
 {
@@ -326,6 +465,8 @@ static std::string decodeHeaderValue (const std::string& v)
 
 static bool isLocalHost (const std::string& h) { return h == "127.0.0.1" || h == "localhost" || h == "[::1]"; }
 
+static bool accepts (const HttpRequest& req, const char* type) { return req.header ("accept").find (type) != std::string::npos; }
+
 static void handleConnection (int fd)
 {
 	timeval tv {30, 0};
@@ -351,7 +492,7 @@ static void handleConnection (int fd)
 	else if (path != "/mcp")
 		sendResponse (fd, 404, "text/plain", "not found; the MCP endpoint is /mcp");
 	else if (req.method != "POST")
-		sendResponse (fd, 405, "text/plain", "this server answers POST requests with JSON (no SSE stream, no sessions)", "Allow: POST\r\n");
+		sendResponse (fd, 405, "text/plain", "this server answers POST requests (no GET stream, no sessions)", "Allow: POST\r\n");
 	else if (req.header ("content-type").find ("application/json") == std::string::npos)
 		sendJsonError (fd, 415, -32700, "Content-Type must be application/json");
 	else
@@ -392,6 +533,13 @@ static void handleConnection (int fd)
 			if (!why.empty ())
 				sendResponse (fd, 400, "application/json",
 				              rpcError (msg.is_object () && msg.contains ("id") ? msg["id"] : json (), kHeaderMismatch, why).dump ());
+			else if (msg["method"] == "tools/call" && msg.contains ("id"))
+			{
+				CallStream call (fd, msg, accepts (req, "text/event-stream"), true);
+				int status = 200;
+				auto r = handleModern (msg, status);
+				call.finish (status, r);
+			}
 			else
 			{
 				int status = 200;
@@ -412,6 +560,11 @@ static void handleConnection (int fd)
 				sendResponse (fd, 202);
 			else
 				sendResponse (fd, 200, "application/json", out.dump ());
+		}
+		else if (msg.is_object () && msg.value ("method", json ()) == "tools/call" && msg.contains ("id"))
+		{
+			CallStream call (fd, msg, accepts (req, "text/event-stream"), false);
+			call.finish (200, handleMessage (msg));
 		}
 		else if (auto r = handleMessage (msg); r.is_null ())
 			sendResponse (fd, 202);

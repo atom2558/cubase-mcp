@@ -4,6 +4,8 @@
 #pragma once
 
 #include "nlohmann/json.hpp"
+#include <atomic>
+#include <functional>
 #include <string>
 
 namespace CubaseMcp::Tools {
@@ -19,7 +21,16 @@ struct Result
 	std::string text;           // text content
 };
 
-Result call (const std::string& name, const nlohmann::json& args);
+/** What the transport offers a running tool call: progress reports and a cancel flag. */
+struct CallContext
+{
+	/** progress (increasing), total (0 = unknown), message; may be called from another thread. Empty: not wanted. */
+	std::function<void (double, double, const std::string&)> progress;
+	std::atomic<bool> cancelled {false};
+};
+
+/** ctx may be null. A cancelled call returns isError with "cancelled" (renders stop as soon as Cubase allows). */
+Result call (const std::string& name, const nlohmann::json& args, CallContext* ctx = nullptr);
 
 /** Server instructions returned by initialize. */
 const char* instructions ();
