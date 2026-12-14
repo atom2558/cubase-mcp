@@ -306,6 +306,41 @@ int main ()
 		       host == 0x5c0 && ctl == 0x30, std::to_string (host) + " " + std::to_string (ctl) + " " + err);
 	}
 
+	{
+		// sizeof (MMacroCommand) by consensus of every "new + constructor" site; a site before another
+		// constructor does not count, a site that disagrees makes it refused
+		auto run = [&] (uint32_t odd, bool oddCallsCtor) {
+			FakeCode code;
+			const CodePattern* ctorP = pattern ("MMacroCommand::MMacroCommand");
+			const void* ctor = placePattern (code, *ctorP);
+			const void* other = code.filler (11);
+			const CodePattern* sizeP = pattern ("MMacroCommand::size");
+			std::vector<uint32_t> site (kFpData + sizeP->first + 1, kFpData + sizeP->first + 1 + kFpData[sizeP->first]);
+			auto place = [&] (uint32_t bytes, const void* target) {
+				auto w = site;
+				w[0] |= (bytes & 0xffff) << 5; // mov w0, #bytes
+				const uint32_t* at = (const uint32_t*)(code.text.data () + code.used);
+				w[3] = 0x94000000u | ((uint32_t)((const uint32_t*)target - (at + 3)) & 0x3ffffff);
+				code.add (w);
+			};
+			place (0x48, ctor);
+			place (0x48, ctor);
+			place (odd, oddCallsCtor ? ctor : other);
+			reset (code);
+			try
+			{
+				return (int64_t)Abi::field ("MMacroCommand::size");
+			}
+			catch (const std::exception&)
+			{
+				return (int64_t)-1;
+			}
+		};
+		int64_t a = run (0x60, false), b = run (0x60, true);
+		check ("size by consensus of all sites; a look-alike before another constructor is ignored", a == 0x48, std::to_string (a));
+		check ("sites that disagree on the size: refused", b == -1, std::to_string (b));
+	}
+
 	printf ("\n%d failure(s)\n", failures);
 	return failures ? 1 : 0;
 }

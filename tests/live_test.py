@@ -103,8 +103,15 @@ def main():
     if not report(bool(cb.get("running_in_cubase")), "running inside Cubase"):
         return
 
-    # --- scratch project precondition -------------------------------------------------------------
-    got, _ = lufs()
+    # --- scratch project precondition (right after Cubase starts, its export may not be ready yet) ---
+    for attempt in range(10):
+        try:
+            got, _ = lufs()
+            break
+        except ToolError as e:
+            if "ExportMix" not in str(e) or attempt == 9:
+                raise
+            time.sleep(3)
     if not report(got is None, "bars 1-3 silent before the test (scratch project)", f"{got} LUFS"):
         print("\nUse an empty scratch project (or mute everything in bars 1-3) and run again.")
         return

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <map>
+#include <set>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
@@ -49,6 +50,16 @@ struct PatternVia
 	int word; // word index of the bl in the parent pattern
 };
 
+/** The bl at `word` of a pattern must call code that matches the function pattern `callee`.
+ *  consensus: the pattern may occur many times; every occurrence must decode the same field offset. */
+struct PatternCall
+{
+	const char* pattern;
+	int word;
+	const char* callee;
+	bool consensus;
+};
+
 struct PatternRef
 {
 	const char* pattern;
@@ -66,6 +77,7 @@ constexpr double kSimilar = 0.85;  // accepted similarity at a position the anch
 std::mutex gMutex;
 std::map<std::pair<const void*, std::string>, int> gSlotCache; // (vtable, method id) -> slot
 std::map<std::string, void*> gAddrCache;
+std::map<std::string, size_t> gFieldCache;
 json gLog = json::object ();
 const uint8_t* gTestBase = nullptr;
 size_t gTestSize = 0;
@@ -484,6 +496,12 @@ bool immField (uint32_t w, uint32_t& mask, int64_t& value)
 		value = (w >> 10) & 0xfff;
 		return true;
 	}
+	if ((w & 0x7f800000) == 0x52800000) // movz: imm16 << (16 * hw)
+	{
+		mask = 0x7fffe0;
+		value = (int64_t)((w >> 5) & 0xffff) << (16 * ((w >> 21) & 3));
+		return true;
+	}
 	if ((w & 0x3e000000) == 0x28000000 && !(w & 0x04000000)) // ldp/stp (integer) signed offset
 	{
 		int64_t imm = (w >> 15) & 0x7f;
@@ -530,7 +548,34 @@ bool refsHold (const CodePattern& p, const uint32_t* at)
 		if (got != r.value)
 			return false;
 	}
+	for (auto& c : kPatternCalls)
+	{
+		if (strcmp (c.pattern, p.id))
+			continue;
+		uint32_t bl = at[c.word];
+		if ((bl & 0xfc000000) != 0x94000000)
+			return false;
+		int64_t imm = bl & 0x3ffffff;
+		if (imm & (1 << 25))
+			imm -= 1 << 26;
+		auto* t = at + c.word + imm;
+		const CodePattern* cp = pattern (c.callee);
+		if (!cp || !isCode (t))
+			return false;
+		FpRef want {kFpData + cp->first + 1, kFpData[cp->first]};
+		auto f = normalize (t, kFunctionFpLen);
+		if (!equal (f, want))
+			return false;
+	}
 	return true;
+}
+
+const PatternCall* callOf (const char* id)
+{
+	for (auto& c : kPatternCalls)
+		if (!strcmp (c.pattern, id))
+			return &c;
+	return nullptr;
 }
 
 /** All places in the main executable's code where the pattern's normalized words occur. */
@@ -675,12 +720,37 @@ size_t field (const char* id)
 	const CodePattern* p = pattern (id);
 	if (!p || p->kind != 2)
 		throw std::runtime_error (std::string ("internal: no field pattern ") + id);
-	auto* at = (const uint32_t*)locatePattern (id);
+	if (auto it = gFieldCache.find (id); it != gFieldCache.end ())
+		return it->second;
 	uint32_t w = 0, mask = 0;
 	int64_t v = 0;
-	if (!readMem (at + p->before, &w, 4) || !immField (w, mask, v) || v < 0)
-		throw std::runtime_error (std::string ("internal: no offset in field pattern ") + id);
+	const PatternCall* call = callOf (id);
+	if (call && call->consensus)
+	{
+		// every place that does it must agree, e.g. all allocations before the same constructor
+		auto sites = findPattern (*p);
+		std::set<int64_t> values;
+		for (auto* at : sites)
+			if (readMem ((const uint32_t*)at + p->before, &w, 4) && immField (w, mask, v))
+				values.insert (v);
+		if (values.size () != 1 || *values.begin () < 0)
+		{
+			gLog[id] = {{"state", "missing"}, {"sites", sites.size ()}, {"distinct_values", values.size ()}};
+			throw std::runtime_error (std::string ("Cubase internal '") + id + "' " +
+			                          (values.empty () ? "was not found" : "is not used consistently") +
+			                          " in this Cubase build; the feature that needs it is unavailable");
+		}
+		v = *values.begin ();
+		gLog[id] = {{"state", "exact"}, {"sites", sites.size ()}};
+	}
+	else
+	{
+		auto* at = (const uint32_t*)locatePattern (id);
+		if (!readMem (at + p->before, &w, 4) || !immField (w, mask, v) || v < 0)
+			throw std::runtime_error (std::string ("internal: no offset in field pattern ") + id);
+	}
 	gLog[id]["offset"] = v;
+	gFieldCache[id] = (size_t)v;
 	return (size_t)v;
 }
 
@@ -713,6 +783,7 @@ void setCodeRangeForTests (const void* base, size_t size)
 	gTestSize = size;
 	gSlotCache.clear ();
 	gAddrCache.clear ();
+	gFieldCache.clear ();
 	gLog = json::object ();
 }
 

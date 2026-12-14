@@ -5301,7 +5301,8 @@ static const uint32_t kFpData[] = {
     0x94000000, 0x90000018, 0x91000318, 0xf9004678, 0x91028260, 0x94000000, 0xf9005278, 0xb9431288,
     0x29002277, 0xb900c67f, 0x00000008, 0x9100c3e0, 0x52806301, 0x94000000, 0xb90343f6, 0xf9400280,
     0x9100c3e2, 0xaa1703e1, 0x94000000, 0x0000000b, 0xf9400000, 0xb4000000, 0xa9bf7bfd, 0x910003fd,
-    0xf9400008, 0xf9402508, 0xd63f0100, 0x7100001f, 0x1a9f17e0, 0xa8c17bfd, 0xd65f03c0,
+    0xf9400008, 0xf9402508, 0xd63f0100, 0x7100001f, 0x1a9f17e0, 0xa8c17bfd, 0xd65f03c0, 0x00000004,
+    0x52800000, 0x94000000, 0xaa0003f4, 0x94000000,
 };
 static const SlotFingerprints kSlotFps[] = {
     {"N9Steinberg7Binding5ValueE", 5, true, 0, 145},
@@ -5715,9 +5716,13 @@ static const CodePattern kPatterns[] = {
     {"VstParamValue::index", 0x101f1b4c4, 2, 36, 42323},
     {"PlugIn::parameterHost", 0x101ec6384, 2, 4, 42362},
     {"ParameterHost::editController", 0x101f0746c, 2, 0, 42371},
+    {"MMacroCommand::size", 0x10006a134, 2, 0, 42383},
 };
 static const PatternVia kPatternVias[] = {
     {"ParameterHost::editController", "PlugIn::parameterHost", 7},
+};
+static const PatternCall kPatternCalls[] = {
+    {"MMacroCommand::size", 3, "MMacroCommand::MMacroCommand", true},
 };
 static const PatternRef kPatternRefs[] = {
     {"MMacroCommand::MMacroCommand", 7, 0, "N9Steinberg13MMacroCommandE"},
@@ -5727,4 +5732,4 @@ static const PatternRef kPatternRefs[] = {
     {"VstParamValue::index", 14, 0, "N9Steinberg13VstParamValueE"},
     {"VstParamValue::index", 29, 0, "N9Steinberg7FStringE"},
 };
-/* 340 slot entries (323 anchors), 10 patterns, 42383 words */
+/* 340 slot entries (323 anchors), 11 patterns, 42388 words */

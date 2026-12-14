@@ -114,7 +114,17 @@ FIELDS = [
     # the function that loop calls (bl at word 7): ldr x0, [x0, #0x28]; ... ldr x8, [x8, #0x48]
     # (IEditController::getParameterInfo). Its shape is not unique on its own: it is found through the call.
     ("ParameterHost::editController", ("PlugIn::parameterHost", 7), 0, 11, 0x28),
+    # sizeof (MMacroCommand): mov w0, #0x48; bl operator new; mov x19, x0; bl MMacroCommand::MMacroCommand.
+    # Hundreds of places allocate it this way; all of them must agree on the size (consensus).
+    ("MMacroCommand::size", 0x10006a134, 0, 4, 0x48),
 ]
+
+# Field patterns whose bl at a word must call code matching a function pattern (id, word, callee id),
+# and that may occur many times as long as every occurrence decodes the same offset.
+FIELD_CALLS = [
+    ("MMacroCommand::size", 3, "MMacroCommand::MMacroCommand"),
+]
+CONSENSUS = {"MMacroCommand::size"}
 
 
 def bl_target(img, a):
@@ -132,6 +142,8 @@ def imm_field(w):
         return 0x3ffc00, ((w >> 10) & 0xfff) << (w >> 30)
     if (w & 0x7f800000) == 0x11000000:  # add (immediate), no shift
         return 0x3ffc00, (w >> 10) & 0xfff
+    if (w & 0x7f800000) == 0x52800000:  # movz (32/64-bit): imm16 << (16 * hw)
+        return 0x7fffe0, ((w >> 5) & 0xffff) << (16 * ((w >> 21) & 3))
     if (w & 0x3e000000) == 0x28000000 and not (w & 0x04000000):  # ldp/stp (integer) signed offset
         imm = (w >> 15) & 0x7f
         imm -= 0x80 if imm & 0x40 else 0
@@ -148,7 +160,21 @@ def field_fp(img, start, at, length):
     return f
 
 
-def field_matches(img, fp, refs, at, want):
+def calls_hold(img, a, calls, callee_fps):
+    for word, callee in calls:
+        w = img.words(a + 4 * word, 1)[0]
+        if (w & 0xfc000000) != 0x94000000:
+            return False
+        imm = w & 0x3ffffff
+        imm -= (1 << 26) if imm & (1 << 25) else 0
+        t = a + 4 * word + 4 * imm
+        fp = callee_fps[callee]
+        if list(img.fingerprint(t, 64)[0])[:len(fp)] != list(fp):
+            return False
+    return True
+
+
+def field_matches(img, fp, refs, at, want, calls=(), callee_fps=None):
     """Distinct places where the field pattern (constraints included) occurs, and the offsets decoded there."""
     addr, size, fo = img.text
     # anchor the byte search on a word that has no masked bits
@@ -172,7 +198,7 @@ def field_matches(img, fp, refs, at, want):
                         t = targets.get(k)
                         got = (img.name_of_ti().get(img.ptr(t - 8)) if rk == 0 else img.cstr(t)) if t else None
                         ok = ok and got == val
-                    if ok:
+                    if ok and calls_hold(img, a, calls, callee_fps):
                         found[repr(absolute_form(img, a, len(fp)))] = m[1]
         i = img.d.find(needle, i + 1, fo + size)
     return list(found.values())
@@ -379,11 +405,15 @@ def main(path):
             prefs.append((pid, i, kind, val))
         f = field_fp(img, start, at, length)
         refs = [(i, k, v) for p, i, k, v in prefs if p == pid]
+        calls = [(w, c) for p, w, c in FIELD_CALLS if p == pid]
+        callee_fps = {c: img.fingerprint(dict((x[0], x[1]) for x in FUNCTIONS)[c], 64)[0] for _, c in calls}
         if vias and vias[-1][0] == pid:
             vals = [imm_field(img.words(start + 4 * at, 1)[0])[1]]  # identity comes from the caller
         else:
-            vals = field_matches(img, f, refs, at, want)
-        print(f"field {pid}: {len(vals)} distinct match(es), offset {[hex(v) for v in vals]}", file=sys.stderr)
+            vals = field_matches(img, f, refs, at, want, calls, callee_fps)
+        print(f"field {pid}: {len(vals)} distinct match(es), offsets {sorted({hex(v) for v in vals})}", file=sys.stderr)
+        if pid in CONSENSUS:
+            vals = sorted(set(vals))
         if vals != [want]:
             sys.exit(f"field pattern '{pid}' must occur once with offset 0x{want:x}: add a constraint or widen it")
         first = len(data)
@@ -428,6 +458,10 @@ def main(path):
         out.append(f'    {{"{pid}", "{parent}", {word}}},')
     if not vias:
         out.append('    {"", "", 0},')
+    out.append("};")
+    out.append("static const PatternCall kPatternCalls[] = {")
+    for pid, word, callee in FIELD_CALLS:
+        out.append(f'    {{"{pid}", {word}, "{callee}", {"true" if pid in CONSENSUS else "false"}}},')
     out.append("};")
     out.append("static const PatternRef kPatternRefs[] = {")
     for pid, i, kind, val in prefs:

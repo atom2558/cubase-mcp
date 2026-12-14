@@ -1004,7 +1004,7 @@ void* createGroupIn (void* folderTop, const std::function<void (void* track)>& b
 	auto resString = (ResString)Abi::function ("ResourceString::get");
 	auto reg = (Register)Abi::function ("CommandManager::registerExecuted");
 
-	void* macro = ::operator new (Offset::MacroCommandSize);
+	void* macro = ::operator new (Abi::field ("MMacroCommand::size"));
 	ctor (macro);
 	void* track = create (1, folderTop, nullptr, macro); // performs the macro's commands
 	if (track)

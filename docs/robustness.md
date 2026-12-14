@@ -20,7 +20,8 @@ It **recognizes the code it needs** in whatever Cubase build is running:
 | Non-virtual functions, data addresses | FolderGroup createTrack, MMacroCommand ctor, command registration, AddTrack undo-name resource | 5 + 1 | found by code pattern anywhere in `__text`, must match exactly once (§3) |
 | Primary vtable slots of internal classes | Binding::Value 29/30/36/37/50–52, VSTVolumeValue 116/118/120/121, UMenuValue 106/111, UCommandMenuItem 34 | 14 | found per object by fingerprint, shifts followed via anchors (§2) |
 | Field offsets | VstParamValue → plug-in (+0x80) and VST3 index (+0xbc), plug-in → parameter host (+0x5b0) → IEditController (+0x28) | 4 | read from the instruction that uses them: code pattern with the offset immediate masked, decoded at run time (§3) |
-| Raw field offsets | Cubase's copy of title/units (+0x90/+0xa8, only the fallback), MMacroCommand size | 3 | plausibility-checked |
+| Sizes | sizeof (MMacroCommand) | 1 | read from every `mov w0,#size; bl operator new; …; bl MMacroCommand-ctor` site (the bl must call code matching the constructor's fingerprint); all sites must agree, otherwise refused |
+| Raw field offsets | Cubase's copy of title/units (+0x90/+0xa8, only the fallback) | 2 | plausibility-checked; the live suite fails if the fallback is ever used |
 | Slots of IID'd Steinberg interfaces | IProjectEdit, IProjectObject2, IMidiEvent, ITrack, IAutomation, IController, IValue2, IActionManager2 | 41 | located by code like class methods: fingerprints over the secondary vtables of every implementing class, adjustor thunks followed to the implementation |
 | RTTI class names, controller value names, IIDs/CIDs | MFolderTrack, `volume`, `readEnable`, PProjectEdit … | ~55 | fixed; very stable |
 | Behaviour | performEdit needed for audio, readEnable = R button, folder-group creation path | — | only a render check shows it (§6) |
@@ -114,5 +115,4 @@ constructors) count as one function.
 | Next | Content |
 |---|---|
 | Alternatives | the remaining routes of §5, starting with groups via `CreateTracks` |
-| MMacroCommand size | read from the `operator new` before its constructor, like the other field offsets |
 | — | Ask Steinberg for official access to the Project Plugin / project APIs |

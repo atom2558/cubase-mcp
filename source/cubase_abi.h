@@ -122,7 +122,6 @@ constexpr Abi::Method IsDisabled {"IActionManager2::isDisabled", 8}; // (categor
 namespace Offset {
 constexpr size_t ParamTitle = 0x90; // VstParamValue: Steinberg::String title
 constexpr size_t ParamUnits = 0xa8; // VstParamValue: Steinberg::String units
-constexpr size_t MacroCommandSize = 0x48; // sizeof (MMacroCommand), for operator new before its ctor
 } // namespace Offset
 
 //------------------------------------------------------------------------
