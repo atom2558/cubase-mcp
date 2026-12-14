@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Generate source/abi_fingerprints.inc from a Cubase executable (thin arm64 slice).
+
+    lipo "/Applications/Cubase 16.app/Contents/MacOS/Cubase 16" -thin arm64 -output cubase_arm64
+    python3 scripts/gen_abi_fingerprints.py cubase_arm64 > source/abi_fingerprints.inc
+
+The table lets the plug-in find the Cubase internals it needs by their code at run time (source/abi_resolver.cpp,
+docs/robustness.md section 4) instead of trusting fixed slot numbers or addresses:
+
+- methods: fingerprint sets of the vtable slots cubase-mcp calls, over all classes derived from the base class
+- anchors: slots near them whose fingerprints are unique within +-WINDOW slots in every derived class; they show
+  whether and by how much a vtable has shifted (a base class gained or lost a virtual method)
+- patterns: non-virtual functions (first instructions) and data references (code around an adrp/add pair)
+- pattern refs: what a function's adrp/add pairs load (a class's vtable by RTTI name, a C string by content);
+  they tell apart functions whose code is identical except for those addresses (e.g. sibling constructors)
+"""
+import os
+import struct
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(__file__))
+from abi_scan import Image, fingerprint_words  # noqa: E402
+
+WINDOW = 16
+ANCHOR_RANGE = 24
+MIN_ANCHOR_LEN = 3
+
+METHODS = [
+    # id, base class (mangled RTTI name), slot in the analysed build
+    ("Binding::Value::setValue", "N9Steinberg7Binding5ValueE", 29),
+    ("Binding::Value::getValue", "N9Steinberg7Binding5ValueE", 30),
+    ("Binding::Value::getNormalized", "N9Steinberg7Binding5ValueE", 36),
+    ("Binding::Value::setNormalized", "N9Steinberg7Binding5ValueE", 37),
+    ("Binding::Value::performEdit", "N9Steinberg7Binding5ValueE", 50),
+    ("Binding::Value::beginEdit", "N9Steinberg7Binding5ValueE", 51),
+    ("Binding::Value::endEdit", "N9Steinberg7Binding5ValueE", 52),
+    ("VSTVolumeValue::getGain", "N9Steinberg14VSTVolumeValueE", 116),
+    ("VSTVolumeValue::setGain", "N9Steinberg14VSTVolumeValueE", 118),
+    ("VSTVolumeValue::dbToPosition", "N9Steinberg14VSTVolumeValueE", 120),
+    ("VSTVolumeValue::positionToDb", "N9Steinberg14VSTVolumeValueE", 121),
+    ("UMenuValue::populateMenu", "N9Steinberg10UMenuValueE", 106),
+    ("UMenuValue::updateRange", "N9Steinberg10UMenuValueE", 111),
+    ("UCommandMenuItem::tag", "N9Steinberg16UCommandMenuItemE", 34),
+]
+
+FUNCTIONS = [
+    # id, static address in the analysed build
+    ("MMacroCommand::MMacroCommand", 0x1008686b0),
+    ("FolderGroup::Services::createTrack", 0x100a5fa40),
+    ("CommandManager::registerExecuted", 0x100866d70),
+    ("projectOf(MTrackEvent)", 0x1008a7f14),
+    ("ResourceString::get", 0x103212ebc),
+]
+
+DATA_REFS = [
+    # id, address of the adrp that loads it, number of words before it in the pattern
+    ("AddTrack undo name", 0x10171d7e0, 12),
+]
+
+
+def adrp_refs(img, fn, n):
+    """[(word index of adrp, target)] for adrp+add pairs in the first n words (up to ret)."""
+    ws = img.words(fn, n)
+    out = []
+    for i, w in enumerate(ws):
+        if (w & 0x9f000000) == 0x90000000 and i + 1 < n:
+            imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            page = ((fn + 4 * i) & ~0xfff) + (imm << 12)
+            a = ws[i + 1]
+            if (a & 0x7f800000) == 0x11000000 and ((a >> 5) & 0x1f) == (w & 0x1f):
+                out.append((i, page + ((a >> 10) & 0xfff)))
+        if w == 0xd65f03c0:
+            break
+    return out
+
+
+def pattern_refs(img, fn, n, address_points):
+    """Constraints that tell identical code apart: what its adrp/add pairs load (a class's vtable, a string)."""
+    cs = img.secs[("__TEXT", "__cstring")]
+    refs = []
+    for i, t in adrp_refs(img, fn, n):
+        if t in address_points:
+            refs.append((i, 0, address_points[t]))
+        elif cs[0] <= t < cs[0] + cs[1]:
+            refs.append((i, 1, img.cstr(t)))
+    return refs
+
+
+def cxx_str(v):
+    out = ""
+    for ch in v:
+        c = ord(ch)
+        if ch in '\\"':
+            out += "\\" + ch
+        elif 0x20 <= c < 0x7f:
+            out += ch
+        else:
+            out += '\\x%02x""' % c  # "" ends the hex escape
+    return '"' + out + '"'
+
+
+def absolute_form(img, a, n):
+    """Instructions with PC-relative operands as absolute targets (same as absoluteForm in abi_resolver.cpp)."""
+    out = []
+    for k, w in enumerate(img.words(a, n)):
+        pc = a + 4 * k
+        if (w & 0x7c000000) == 0x14000000:
+            imm = w & 0x3ffffff
+            imm -= (1 << 26) if imm & (1 << 25) else 0
+            out.append(("b", pc + 4 * imm))
+        elif (w & 0x9f000000) == 0x90000000:
+            imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)
+            imm -= (1 << 21) if imm & (1 << 20) else 0
+            out.append(("adrp", (pc & ~0xfff) + (imm << 12), w & 0x1f))
+        else:
+            out.append(("w", w))
+        if w == 0xd65f03c0:
+            break
+    return out
+
+
+def matches_in_build(img, fp, refs, kind, before):
+    """How often the pattern (with its constraints) occurs in this build: must be exactly once."""
+    addr, size, fo = img.text
+    first = fp[0]
+    length = 64 if kind == 0 else before + 2
+    forms = []
+    if fingerprint_words([first])[1][0] == 0xffffffff:
+        needle = struct.pack("<I", first)  # fast: the first instruction has no masked field
+        offsets = []
+        i = img.d.find(needle, fo, fo + size)
+        while i >= 0:
+            offsets.append(i)
+            i = img.d.find(needle, i + 1, fo + size)
+    else:  # slow: normalize every word
+        offsets = [fo + 4 * k for k, (w,) in enumerate(struct.iter_unpack("<I", img.d[fo:fo + size]))
+                   if fingerprint_words([w])[0][0] == first]
+    for i in offsets:
+        if (i - fo) % 4 == 0:
+            a = addr + (i - fo)
+            f = fingerprint_words(img.words(a, length))[0]
+            if kind == 1:
+                f = f[:len(fp)]
+            if list(f) == list(fp):
+                ok = True
+                targets = dict(adrp_refs(img, a, 64))
+                for at, rk, val in refs:
+                    t = targets.get(at)
+                    if rk == 0:
+                        got = img.name_of_ti().get(img.ptr(t - 8)) if t else None
+                    else:
+                        got = img.cstr(t) if t else None
+                    ok = ok and got == val
+                if ok:
+                    forms.append(absolute_form(img, a, length))
+    # identical copies (e.g. complete/base-object constructors) count as one
+    return len({repr(f) for f in forms})
+
+
+def emit_fp(data, fp):
+    data.append(len(fp))
+    data.extend(fp)
+    return 1
+
+
+def main(path):
+    img = Image(path)
+    out = []
+    data = []  # [len, w...] fingerprints, concatenated
+    slots = []  # (base, slot, anchor, first, count)
+    methods = []
+
+    by_base = {}
+    for mid, base, slot in METHODS:
+        by_base.setdefault(base, []).append(slot)
+        methods.append((mid, base, slot))
+
+    for base, wanted in by_base.items():
+        bti = img.typeinfo(base)
+        if not bti:
+            sys.exit(f"no typeinfo for {base}")
+        subs = [ti for ti in img.vtables() if img.vtable(ti) and img.derives(ti, bti)]
+        vts = [img.vtable(ti) for ti in subs]
+        counts = {vt: img.slot_count(vt) for vt in vts}
+        fps_cache = {}
+
+        def fp_at(vt, k):
+            key = (vt, k)
+            if key not in fps_cache:
+                f = img.slot(vt, k) if k < counts[vt] else None
+                fps_cache[key] = img.fingerprint(f)[0] if f else None
+            return fps_cache[key]
+
+        nbase = img.slot_count(img.vtable(bti))
+        lo = max(0, min(wanted) - ANCHOR_RANGE)
+        hi = min(nbase, max(wanted) + ANCHOR_RANGE + 1)
+        for k in range(lo, hi):
+            fset = {fp_at(vt, k) for vt in vts if k < counts[vt]} - {None}
+            if not fset:
+                continue
+            unique = min(len(f) for f in fset) >= MIN_ANCHOR_LEN
+            if unique:
+                for vt in vts:
+                    for j in range(max(0, k - WINDOW), min(counts[vt], k + WINDOW + 1)):
+                        if j != k and fp_at(vt, j) in fset:
+                            unique = False
+                            break
+                    if not unique:
+                        break
+            if not unique and k not in wanted:
+                continue
+            first = len(data)
+            for f in sorted(fset):
+                emit_fp(data, f)
+            slots.append((base, k, unique, first, len(fset)))
+
+    address_points = {}
+    for ti, d in img.vtables().items():
+        if 0 in d:
+            address_points[d[0]] = img.name_of_ti()[ti]
+    prefs = []
+    patterns = []
+    for pid, addr in FUNCTIONS:
+        for i, kind, val in pattern_refs(img, addr, 64, address_points):
+            prefs.append((pid, i, kind, val))
+        f = img.fingerprint(addr, 64)[0]
+        first = len(data)
+        emit_fp(data, f)
+        patterns.append((pid, addr, 0, 0, first))
+    for pid, addr, before in DATA_REFS:
+        start = addr - 4 * before
+        f = fingerprint_words(img.words(start, before + 2))[0]
+        first = len(data)
+        emit_fp(data, f)
+        patterns.append((pid, start, 1, before, first))
+
+    for pid, addr, kind, before, first in patterns:
+        fp = data[first + 1:first + 1 + data[first]]
+        refs = [(i, k, v) for p, i, k, v in prefs if p == pid]
+        n = matches_in_build(img, fp, refs, kind, before)
+        print(f"pattern {pid}: {n} distinct match(es)", file=sys.stderr)
+        if n != 1:
+            sys.exit(f"pattern '{pid}' occurs {n} times in this build: add a constraint")
+
+    uuid = subprocess.run(["dwarfdump", "--uuid", path], capture_output=True, text=True).stdout.split()
+    uuid = uuid[1] if len(uuid) > 1 else "?"
+    out.append("// Generated by scripts/gen_abi_fingerprints.py from the Cubase executable with LC_UUID " + uuid + ".")
+    out.append("// Do not edit. Used by abi_resolver.cpp to find Cubase internals by their code.")
+    out.append("#pragma once")
+    out.append(f"constexpr int kFpWindow = {WINDOW};")
+    out.append(f'constexpr const char* kFpSourceBuild = "{uuid}";')
+    out.append("static const uint32_t kFpData[] = {")
+    for i in range(0, len(data), 8):
+        out.append("    " + ", ".join(f"0x{w:08x}" for w in data[i:i + 8]) + ",")
+    out.append("};")
+    out.append("static const SlotFingerprints kSlotFps[] = {")
+    for base, k, anchor, first, count in slots:
+        out.append(f'    {{"{base}", {k}, {"true" if anchor else "false"}, {first}, {count}}},')
+    out.append("};")
+    out.append("static const MethodDef kMethodDefs[] = {")
+    for mid, base, slot in methods:
+        out.append(f'    {{"{mid}", "{base}", {slot}}},')
+    out.append("};")
+    out.append("static const CodePattern kPatterns[] = {")
+    for pid, addr, kind, before, first in patterns:
+        out.append(f'    {{"{pid}", 0x{addr:x}, {kind}, {before}, {first}}},')
+    out.append("};")
+    out.append("static const PatternRef kPatternRefs[] = {")
+    for pid, i, kind, val in prefs:
+        out.append(f'    {{"{pid}", {i}, {kind}, {cxx_str(val)}}},')
+    out.append("};")
+    print("\n".join(out))
+    a = sum(1 for s in slots if s[2])
+    print(f"/* {len(slots)} slot entries ({a} anchors), {len(patterns)} patterns, {len(data)} words */")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "cubase_arm64")

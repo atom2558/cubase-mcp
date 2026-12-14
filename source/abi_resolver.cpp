@@ -1,0 +1,571 @@
+// Locating Cubase internals by normalized code fingerprints (see abi_resolver.h, scripts/gen_abi_fingerprints.py).
+#include "abi_resolver.h"
+
+#include <algorithm>
+#include <cstring>
+#include <dlfcn.h>
+#include <map>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach/mach.h>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
+
+using json = nlohmann::json;
+
+namespace Abi {
+namespace {
+
+struct SlotFingerprints
+{
+	const char* base; // mangled RTTI name of the class that declares the slot
+	int slot;         // in the analysed build
+	bool anchor;      // fingerprints unique within +-kFpWindow slots in every derived class
+	uint32_t first;   // index into kFpData
+	uint32_t count;   // number of fingerprints ([len, words...] each)
+};
+struct MethodDef
+{
+	const char* id;
+	const char* base;
+	int slot;
+};
+struct CodePattern
+{
+	const char* id;
+	uint64_t addr; // static address in the analysed build: only to report whether it moved
+	int kind;      // 0 function start, 1 data reference (adrp/add after `before` words)
+	int before;
+	uint32_t first;
+};
+
+struct PatternRef
+{
+	const char* pattern;
+	int at;            // word index of the adrp in the pattern
+	int kind;          // 0: loads the vtable (address point) of this class, 1: loads this C string
+	const char* value; // mangled RTTI class name / string content
+};
+
+#include "abi_fingerprints.inc"
+
+constexpr int kSlotFpLen = 48;    // words the generator fingerprints of a vtable slot
+constexpr int kFunctionFpLen = 64; // ... of a function pattern
+constexpr double kSimilar = 0.85;  // accepted similarity at a position the anchors agree on
+
+std::mutex gMutex;
+std::map<std::pair<const void*, std::string>, int> gSlotCache; // (vtable, method id) -> slot
+std::map<std::string, void*> gAddrCache;
+json gLog = json::object ();
+const uint8_t* gTestBase = nullptr;
+size_t gTestSize = 0;
+
+//------------------------------------------------------------------------
+// memory and code ranges
+//------------------------------------------------------------------------
+bool readMem (const void* p, void* out, size_t n)
+{
+	vm_size_t got = 0;
+	return vm_read_overwrite (mach_task_self (), (vm_address_t)p, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+}
+
+/** __text of the main executable (Cubase) */
+std::pair<const uint8_t*, size_t> mainText ()
+{
+	if (gTestBase)
+		return {gTestBase, gTestSize};
+	unsigned long size = 0;
+	auto* h = (const struct mach_header_64*)_dyld_get_image_header (0);
+	const uint8_t* p = h ? getsectiondata (h, "__TEXT", "__text", &size) : nullptr;
+	return {p, (size_t)size};
+}
+
+bool isCode (const void* p)
+{
+	if (!p)
+		return false;
+	if (gTestBase)
+		return p >= gTestBase && p < gTestBase + gTestSize;
+	Dl_info info {};
+	if (!dladdr (p, &info) || !info.dli_fbase)
+		return false;
+	unsigned long size = 0;
+	const uint8_t* seg = getsegmentdata ((const struct mach_header_64*)info.dli_fbase, "__TEXT", &size);
+	return seg && p >= seg && p < seg + size;
+}
+
+//------------------------------------------------------------------------
+// fingerprints: same normalization as scripts/abi_scan.py (fingerprint_words)
+//------------------------------------------------------------------------
+uint32_t normWord (uint32_t w, bool* page)
+{
+	uint32_t m = 0xffffffff;
+	uint32_t rn = (w >> 5) & 0x1f;
+	if ((w & 0x9f000000) == 0x90000000) // adrp
+	{
+		m = 0x9f00001f;
+		page[w & 0x1f] = true;
+	}
+	else if ((w & 0x9f000000) == 0x10000000) m = 0x9f00001f; // adr
+	else if ((w & 0x7c000000) == 0x14000000) m = 0xfc000000; // b / bl
+	else if ((w & 0xff000010) == 0x54000000) m = 0xff00001f; // b.cond
+	else if ((w & 0x7e000000) == 0x34000000) m = 0xff00001f; // cbz / cbnz
+	else if ((w & 0x7e000000) == 0x36000000) m = 0xfff8001f; // tbz / tbnz
+	else if ((w & 0x3b000000) == 0x18000000) m = 0xff00001f; // ldr literal
+	else if ((w & 0x7f800000) == 0x11000000 && page[rn]) m = 0xffc003ff; // add xd, xpage, #lo12
+	else if ((w & 0x3b000000) == 0x39000000 && page[rn]) m = 0xffc003ff; // ldr/str [xpage, #lo12]
+	return w & m;
+}
+
+std::vector<uint32_t> normalize (const uint32_t* ws, int n)
+{
+	std::vector<uint32_t> out;
+	bool page[32] = {false};
+	for (int i = 0; i < n; ++i)
+	{
+		out.push_back (normWord (ws[i], page));
+		if (ws[i] == 0xd65f03c0) // ret
+			break;
+	}
+	return out;
+}
+
+std::vector<uint32_t> fingerprintAt (const void* fn, int maxLen)
+{
+	std::vector<uint32_t> ws (maxLen);
+	int n = maxLen;
+	while (n > 0 && !readMem (fn, ws.data (), n * 4))
+		n /= 2; // near the end of a mapping
+	return n > 0 ? normalize (ws.data (), n) : std::vector<uint32_t> ();
+}
+
+struct FpRef
+{
+	const uint32_t* words;
+	uint32_t len;
+};
+
+std::vector<FpRef> fpsOf (const SlotFingerprints& s)
+{
+	std::vector<FpRef> v;
+	uint32_t i = s.first;
+	for (uint32_t c = 0; c < s.count; ++c)
+	{
+		v.push_back ({kFpData + i + 1, kFpData[i]});
+		i += 1 + kFpData[i];
+	}
+	return v;
+}
+
+bool equal (const std::vector<uint32_t>& a, const FpRef& b)
+{
+	return a.size () == b.len && std::equal (a.begin (), a.end (), b.words);
+}
+
+double similarity (const std::vector<uint32_t>& a, const FpRef& b)
+{
+	size_t n = std::max<size_t> (a.size (), b.len), same = 0;
+	for (size_t i = 0; i < std::min<size_t> (a.size (), b.len); ++i)
+		same += a[i] == b.words[i];
+	return n ? (double)same / n : 0;
+}
+
+//------------------------------------------------------------------------
+// vtable slots
+//------------------------------------------------------------------------
+struct VtableView
+{
+	const void* const* vt;
+	int count;
+	std::map<int, std::vector<uint32_t>> fps;
+
+	explicit VtableView (const void* obj)
+	{
+		vt = nullptr;
+		count = 0;
+		if (!readMem (obj, &vt, sizeof (vt)) || !vt)
+			throw std::runtime_error ("object has no readable vtable");
+		for (; count < 1024; ++count)
+		{
+			const void* p = nullptr;
+			if (!readMem (vt + count, &p, sizeof (p)) || !isCode (p))
+				break;
+		}
+	}
+	const std::vector<uint32_t>* at (int k)
+	{
+		if (k < 0 || k >= count)
+			return nullptr;
+		auto it = fps.find (k);
+		if (it == fps.end ())
+		{
+			const void* p = nullptr;
+			readMem (vt + k, &p, sizeof (p));
+			it = fps.emplace (k, fingerprintAt (p, kSlotFpLen)).first;
+		}
+		return &it->second;
+	}
+	bool matches (int k, const std::vector<FpRef>& set)
+	{
+		auto* f = at (k);
+		if (!f || f->empty ())
+			return false;
+		for (auto& r : set)
+			if (equal (*f, r))
+				return true;
+		return false;
+	}
+};
+
+/** Mangled RTTI name of the class a vtable belongs to (Itanium ABI: typeinfo pointer before slot 0). */
+std::string rttiName (const void* vt)
+{
+	const void* ti = nullptr;
+	const char* name = nullptr;
+	if (!readMem ((const void* const*)vt - 1, &ti, sizeof (ti)) || !ti ||
+	    !readMem ((const char*)ti + 8, &name, sizeof (name)) || !name)
+		return "?";
+	char buf[160] = {0};
+	for (size_t i = 0; i + 1 < sizeof (buf); ++i)
+		if (!readMem (name + i, buf + i, 1) || !buf[i])
+			break;
+	return buf;
+}
+
+const MethodDef* methodDef (const char* id)
+{
+	for (auto& m : kMethodDefs)
+		if (!strcmp (m.id, id))
+			return &m;
+	return nullptr;
+}
+
+struct Located
+{
+	int slot = -1;
+	std::string how; // exact, moved, similar
+	int anchors = 0;
+};
+
+Located locate (const void* obj, const MethodDef& m)
+{
+	VtableView v (obj);
+	std::vector<const SlotFingerprints*> entries;
+	const SlotFingerprints* target = nullptr;
+	for (auto& s : kSlotFps)
+		if (!strcmp (s.base, m.base))
+		{
+			entries.push_back (&s);
+			if (s.slot == m.slot)
+				target = &s;
+		}
+	if (!target)
+		throw std::runtime_error (std::string ("internal: no fingerprints for ") + m.id);
+	auto targetFps = fpsOf (*target);
+
+	// shift of the vtable around the slot, from the nearest anchors that are found
+	auto deltaOf = [&] (const SlotFingerprints& a) -> std::pair<bool, int> {
+		auto set = fpsOf (a);
+		for (int d = 0; d <= kFpWindow; ++d)
+		{
+			if (v.matches (a.slot + d, set))
+				return {true, d};
+			if (d && v.matches (a.slot - d, set))
+				return {true, -d};
+		}
+		return {false, 0};
+	};
+	std::vector<int> below, above; // deltas, nearest first
+	for (auto it = entries.rbegin (); it != entries.rend () && below.size () < 2; ++it)
+		if ((*it)->anchor && (*it)->slot < m.slot)
+			if (auto d = deltaOf (**it); d.first)
+				below.push_back (d.second);
+	for (auto* e : entries)
+		if (above.size () < 2 && e->anchor && e->slot > m.slot)
+			if (auto d = deltaOf (*e); d.first)
+				above.push_back (d.second);
+
+	Located r;
+	r.anchors = (int)(below.size () + above.size ());
+	int lo = 0, hi = 0;
+	bool agreed = false;
+	if (!below.empty () && !above.empty ())
+	{
+		lo = std::min (below[0], above[0]);
+		hi = std::max (below[0], above[0]);
+		agreed = lo == hi;
+	}
+	else if (!below.empty () || !above.empty ())
+	{
+		auto& side = below.empty () ? above : below;
+		lo = hi = side[0];
+		agreed = side.size () >= 2 && side[0] == side[1];
+	}
+
+	// 1. confirm the method's own fingerprint where the anchors put it
+	std::vector<int> hits;
+	for (int d = lo; d <= hi; ++d)
+		if (v.matches (m.slot + d, targetFps))
+			hits.push_back (m.slot + d);
+	// 2. a unique method may also be found by itself
+	if (hits.empty () && target->anchor)
+		for (int d = -kFpWindow; d <= kFpWindow; ++d)
+			if (v.matches (m.slot + d, targetFps))
+				hits.push_back (m.slot + d);
+	if (hits.size () == 1)
+	{
+		r.slot = hits[0];
+		r.how = r.slot == m.slot ? "exact" : "moved";
+		return r;
+	}
+	// 3. slightly changed code, at the position consistent anchors agree on
+	if (hits.empty () && agreed && r.anchors >= 2)
+	{
+		if (auto* f = v.at (m.slot + lo); f && !f->empty ())
+		{
+			double best = 0;
+			for (auto& t : targetFps)
+				best = std::max (best, similarity (*f, t));
+			if (best >= kSimilar)
+			{
+				r.slot = m.slot + lo;
+				r.how = "similar";
+				return r;
+			}
+		}
+	}
+	return r; // slot -1
+}
+
+//------------------------------------------------------------------------
+// code patterns
+//------------------------------------------------------------------------
+const CodePattern* pattern (const char* id)
+{
+	for (auto& p : kPatterns)
+		if (!strcmp (p.id, id))
+			return &p;
+	return nullptr;
+}
+
+/** Address loaded by an adrp at ins and the add after it (same register), or 0. */
+uint64_t adrpAddTarget (const uint32_t* ins)
+{
+	uint32_t adrp = ins[0], add = ins[1];
+	if ((adrp & 0x9f000000) != 0x90000000 || (add & 0x7f800000) != 0x11000000 || ((add >> 5) & 0x1f) != (adrp & 0x1f))
+		return 0;
+	int64_t imm = ((int64_t)((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+	if (imm & (1 << 20))
+		imm -= 1 << 21;
+	uint64_t page = ((uint64_t)ins & ~0xfffULL) + (uint64_t)(imm << 12);
+	uint64_t lo12 = (add >> 10) & 0xfff;
+	if (add & (1 << 22))
+		lo12 <<= 12;
+	return page + lo12;
+}
+
+bool readCString (uint64_t at, std::string& out, size_t max = 256)
+{
+	out.clear ();
+	for (size_t i = 0; i < max; ++i)
+	{
+		char c = 0;
+		if (!readMem ((const char*)at + i, &c, 1))
+			return false;
+		if (!c)
+			return true;
+		out += c;
+	}
+	return false;
+}
+
+/** Instructions with PC-relative operands replaced by their absolute targets: two places with equal forms
+ *  are the same code doing the same thing (e.g. the complete- and base-object constructor of one class). */
+std::vector<uint64_t> absoluteForm (const uint32_t* at, int len)
+{
+	std::vector<uint64_t> out;
+	for (int k = 0; k < len; ++k)
+	{
+		uint32_t w = at[k];
+		uint64_t pc = (uint64_t)(at + k);
+		if ((w & 0x7c000000) == 0x14000000) // b / bl
+		{
+			int64_t imm = w & 0x3ffffff;
+			if (imm & (1 << 25))
+				imm -= 1 << 26;
+			out.push_back (pc + 4 * imm);
+		}
+		else if ((w & 0x9f000000) == 0x90000000) // adrp
+		{
+			int64_t imm = ((int64_t)((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
+			if (imm & (1 << 20))
+				imm -= 1 << 21;
+			out.push_back (((pc & ~0xfffULL) + (uint64_t)(imm << 12)) | (w & 0x1f));
+		}
+		else
+			out.push_back (w | (1ULL << 63)); // anything else compares as is
+		if (w == 0xd65f03c0)
+			break;
+	}
+	return out;
+}
+
+/** The pattern's constraints: what its adrp/add pairs load must be the same class's vtable / string. */
+bool refsHold (const CodePattern& p, const uint32_t* at)
+{
+	for (auto& r : kPatternRefs)
+	{
+		if (strcmp (r.pattern, p.id))
+			continue;
+		uint64_t t = adrpAddTarget (at + r.at);
+		std::string got;
+		if (!t)
+			return false;
+		if (r.kind == 0)
+			got = rttiName ((const void*)t);
+		else if (!readCString (t, got))
+			return false;
+		if (got != r.value)
+			return false;
+	}
+	return true;
+}
+
+/** All places in the main executable's code where the pattern's normalized words occur. */
+std::vector<const uint8_t*> findPattern (const CodePattern& p)
+{
+	FpRef want {kFpData + p.first + 1, kFpData[p.first]};
+	int len = p.kind == 0 ? kFunctionFpLen : (int)want.len;
+	auto [text, size] = mainText ();
+	std::vector<const uint8_t*> found;
+	if (!text || want.len == 0)
+		return found;
+	auto* w = (const uint32_t*)text;
+	size_t n = size / 4;
+	uint32_t first = want.words[0];
+	for (size_t i = 0; i + want.len <= n; ++i)
+	{
+		bool page[32] = {false};
+		if (normWord (w[i], page) != first)
+			continue;
+		auto f = normalize (w + i, (int)std::min<size_t> (len, n - i));
+		if (p.kind == 1)
+			f.resize (std::min<size_t> (f.size (), want.len));
+		if (equal (f, want) && refsHold (p, w + i))
+			found.push_back ((const uint8_t*)(w + i));
+	}
+	return found;
+}
+
+void* resolvePattern (const char* id)
+{
+	const CodePattern* p = pattern (id);
+	if (!p)
+		throw std::runtime_error (std::string ("internal: unknown code pattern ") + id);
+	auto found = findPattern (*p);
+	if (found.size () > 1)
+	{
+		// identical copies (same instructions, same absolute targets) are one function in effect
+		int len = p->kind == 0 ? kFunctionFpLen : p->before + 2;
+		auto form = absoluteForm ((const uint32_t*)found[0], len);
+		bool same = true;
+		for (size_t i = 1; i < found.size () && same; ++i)
+			same = absoluteForm ((const uint32_t*)found[i], len) == form;
+		if (same)
+		{
+			// prefer the copy at the analysed address, so an unchanged build reports "exact"
+			uint64_t slide = gTestBase ? 0 : (uint64_t)_dyld_get_image_vmaddr_slide (0);
+			auto it = std::find (found.begin (), found.end (), (const uint8_t*)(p->addr + slide));
+			found = {it != found.end () ? *it : found[0]};
+		}
+	}
+	if (found.size () != 1)
+	{
+		gLog[id] = {{"state", "missing"}, {"matches", found.size ()}};
+		throw std::runtime_error (std::string ("Cubase internal '") + id + "' " +
+		                          (found.empty () ? "was not found" : "was found more than once") +
+		                          " in this Cubase build; the feature that needs it is unavailable");
+	}
+	const uint8_t* at = found[0];
+	uint64_t slide = gTestBase ? 0 : (uint64_t)_dyld_get_image_vmaddr_slide (0);
+	bool moved = (uint64_t)at != p->addr + slide;
+	if (p->kind == 0)
+	{
+		gLog[id] = {{"state", moved ? "moved" : "exact"}};
+		return (void*)at;
+	}
+	// data reference: decode adrp + add
+	uint64_t target = adrpAddTarget ((const uint32_t*)at + p->before);
+	if (!target)
+		throw std::runtime_error (std::string ("internal: no adrp/add in pattern ") + id);
+	gLog[id] = {{"state", moved ? "moved" : "exact"}};
+	return (void*)target;
+}
+
+} // namespace
+
+int slotOf (const void* obj, const Method& m)
+{
+	std::lock_guard<std::mutex> lock (gMutex);
+	const void* vt = nullptr;
+	if (!readMem (obj, &vt, sizeof (vt)))
+		throw std::runtime_error (std::string ("internal: unreadable object for ") + m.id);
+	auto key = std::make_pair (vt, std::string (m.id));
+	if (auto it = gSlotCache.find (key); it != gSlotCache.end ())
+		return it->second;
+	const MethodDef* def = methodDef (m.id);
+	if (!def)
+		throw std::runtime_error (std::string ("internal: no fingerprint definition for ") + m.id);
+	Located r = locate (obj, *def);
+	// log per class; the method's state is the worst over the classes seen
+	json& e = gLog[m.id];
+	if (!e.is_object ())
+		e = {{"analysed_slot", m.slot}, {"classes", json::object ()}};
+	std::string cls = rttiName (vt);
+	e["classes"][cls] = r.slot < 0 ? json {{"state", "missing"}, {"anchors_found", r.anchors}}
+	                               : json {{"state", r.how}, {"slot", r.slot}, {"anchors_found", r.anchors}};
+	static const char* order[] = {"exact", "moved", "similar", "missing"};
+	int worst = 0;
+	for (auto& [k, v] : e["classes"].items ())
+		for (int i = 0; i < 4; ++i)
+			if (v.value ("state", "") == order[i])
+				worst = std::max (worst, i);
+	e["state"] = order[worst];
+	if (r.slot < 0)
+		throw std::runtime_error (std::string ("Cubase internal '") + m.id + "' could not be located unambiguously in " + cls +
+		                          " in this Cubase build; the feature that needs it is unavailable (it is never called at a "
+		                          "guessed position)");
+	gSlotCache[key] = r.slot;
+	return r.slot;
+}
+
+void* function (const char* id)
+{
+	std::lock_guard<std::mutex> lock (gMutex);
+	if (auto it = gAddrCache.find (id); it != gAddrCache.end ())
+		return it->second;
+	void* p = resolvePattern (id);
+	gAddrCache[id] = p;
+	return p;
+}
+
+void* dataRef (const char* id) { return function (id); }
+
+json report ()
+{
+	std::lock_guard<std::mutex> lock (gMutex);
+	return json {{"fingerprints_from_build", kFpSourceBuild}, {"resolved", gLog}};
+}
+
+void setCodeRangeForTests (const void* base, size_t size)
+{
+	std::lock_guard<std::mutex> lock (gMutex);
+	gTestBase = (const uint8_t*)base;
+	gTestSize = size;
+	gSlotCache.clear ();
+	gAddrCache.clear ();
+	gLog = json::object ();
+}
+
+} // namespace Abi

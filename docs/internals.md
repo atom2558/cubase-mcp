@@ -250,8 +250,8 @@ AddTrack with a configuration. The dialog-free path is `FolderGroup::Services::c
 3. register the macro as one undo step: 0x100866d70(macro, resourceString(0x104b46f60), projectOf(folder) 0x1008a7f14)
    — the same sequence as the folder context menu (0x100a61de4)
 
-These functions are not virtual: cubase-mcp calls them only if the first 32 bytes match this build and refuses
-otherwise. The folder is an existing folder that already holds group channels, otherwise a new folder "Gruppen". The name is set
+These functions are not virtual: cubase-mcp finds them by their code (docs/robustness.md, §3) in whatever build
+runs, and refuses when a pattern is not found exactly once. The folder is an existing folder that already holds group channels, otherwise a new folder "Gruppen". The name is set
 directly (no undo step of its own) before the macro is registered, so a group is one undo step (two with a new folder).
 Cubase names a folder group after its folder by default.
 Group/FX channel tracks (MDeviceTrackEvent) appear in the track list with type `group` / `fx` (from the channel

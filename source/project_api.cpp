@@ -2,6 +2,8 @@
 // Copyright 2026 Johann-Peter Hartmann
 #include "project_api.h"
 #include "introspect.h"
+#include "cubase_abi.h"
+#include "abi_resolver.h"
 
 #include "pluginterfaces/base/funknown.h"
 
@@ -224,6 +226,8 @@ int parsePitch (const json& v)
 //========================================================================
 // Cubase internal model access (all calls run on the main thread)
 //========================================================================
+using namespace CubaseAbi;
+
 namespace {
 
 const TUID kHostClassesIID = INLINE_UID (0xEEC89683, 0x80DB4336, 0x9177273E, 0x138A763B);
@@ -248,6 +252,15 @@ R vcall (const void* obj, int slot, A... a)
 	return ((Fn)(*(void* const* const*)obj)[slot]) (obj, a...);
 }
 
+/** Virtual method of an internal Cubase class: called at the slot where its code is found in obj's vtable. */
+template <typename R, typename... A>
+R vcall (const void* obj, const Abi::Method& m, A... a)
+{
+	if (!obj)
+		throw std::runtime_error ("internal: null object");
+	return vcall<R> (obj, Abi::slotOf (obj, m), a...);
+}
+
 struct IHostClassesRaw : FUnknown
 {
 	virtual tresult PLUGIN_API createInstance (const TUID cid, FUnknown** obj) = 0;
@@ -264,23 +277,6 @@ FUnknown* qiNoRef (FUnknown* o, const TUID iid)
 }
 
 // slot numbers (see docs/cubase16-schnittstellen.md)
-namespace Slot {
-// IProjectInformation
-constexpr int ProjectCount = 3, ProjectAt = 4 /* (int index) */, ActiveProject = 5;
-// IProject4
-constexpr int EditContext = 16, CreateTrack = 17;
-// IProjectObject(2)
-constexpr int Name = 10, SetName = 11, Children = 28;
-constexpr int Start = 20, SetStart = 21, Length = 22, End = 24, SetEnd = 25;
-// IProjectIterator
-constexpr int Next = 3, First = 5;
-// IProjectEdit
-constexpr int Commit = 4, Insert = 5, Remove = 6, InsertTime = 11, DeleteTime = 12;
-// IMidiEvent
-constexpr int Channel = 4, Pitch = 6, SetPitch = 7, Velocity = 8, SetVelocity = 9;
-// IMidiPart
-constexpr int InitContent = 7;
-} // namespace Slot
 
 enum class Kind { Track, Folder, MidiPart, AudioPart, Note, Other };
 
@@ -427,7 +423,7 @@ struct Session
 	static std::string deviceType (FUnknown* po)
 	{
 		void* itrack = Introspect::subobject (po, "Steinberg::ITrack");
-		void* ch = itrack ? vcall<void*> (itrack, 7) : nullptr;
+		void* ch = itrack ? vcall<void*> (itrack, MixSlot::Channel) : nullptr;
 		std::string cls = ch ? Introspect::className (ch) : "";
 		if (cls.find ("GroupChannel") != std::string::npos)
 			return "group";
@@ -610,7 +606,7 @@ FUnknown* makeNote (Session& s, FUnknown* partCtx, const NoteData& d)
 	vcall<int32> (me, Slot::SetPitch, partCtx, (int32)d.pitch, (FUnknown*)nullptr);
 	vcall<int32> (me, Slot::SetVelocity, partCtx, (int32)std::clamp (d.velocity, 1, 127), (FUnknown*)nullptr);
 	if (d.channel)
-		vcall<int32> (me, 5, partCtx, (int32)d.channel, (FUnknown*)nullptr);
+		vcall<int32> (me, Slot::SetChannel, partCtx, (int32)d.channel, (FUnknown*)nullptr);
 	auto po = qiNoRef (me, kProjectObject2IID);
 	vcall<int32> (po, Slot::SetStart, partCtx, d.start, (FUnknown*)nullptr);
 	vcall<int32> (po, Slot::SetEnd, partCtx, d.end, (FUnknown*)nullptr);
@@ -972,40 +968,6 @@ json editNotes (const json& args, const TimeMap& tm)
 //------------------------------------------------------------------------
 namespace {
 
-/** A non-virtual Cubase 16 function, called only if its first 32 bytes match the build it
- *  was analysed in (docs/internals.md, "Group channels"). Another build is refused, never guessed. */
-struct InternalFn
-{
-	uint64_t addr; // static address in the Cubase executable
-	const char* sig;
-};
-constexpr InternalFn kMacroCtor {0x1008686b0, "f44fbea9fd7b01a9fd430091f30300aa628b9094340080521438007908b801b0"};
-constexpr InternalFn kFolderCreateTrack {0x100a5fa40, "fc6fbba9f85f01a9f65702a9f44f03a9fd7b04a9fd030191ffc308d1f40303aa"};
-constexpr InternalFn kRegisterCommand {0x100866d70, "f657bda9f44f01a9fd7b02a9fd830091f40302aaf50301aaf60300aa00188052"};
-constexpr InternalFn kProjectOfTrack {0x1008a7f14, "f44fbea9fd7b01a9fd430091f30300aa080040f9082d41f900013fd6680240f9"};
-constexpr InternalFn kResourceString {0x103212ebc, "f44fbea9fd7b01a9fd430091f30300aa000440f9800000b4fd7b41a9f44fc2a8"};
-constexpr uint64_t kAddTrackUndoName = 0x104b46f60; // string resource the Add Track dialog names its undo step with
-
-uint64_t cubaseSlide ()
-{
-	const char* name = _dyld_get_image_name (0);
-	if (!name || !strstr (name, "Cubase"))
-		throw std::runtime_error ("internal: main image is not Cubase");
-	return (uint64_t)_dyld_get_image_vmaddr_slide (0);
-}
-
-void* internalFn (const InternalFn& f)
-{
-	void* p = (void*)(f.addr + cubaseSlide ());
-	unsigned char got[32];
-	if (!Introspect::readSafe (p, got, sizeof (got)))
-		throw std::runtime_error ("internal: Cubase code not readable");
-	for (int i = 0; i < 32; ++i)
-		if (got[i] != (unsigned char)strtoul (std::string (f.sig + 2 * i, 2).c_str (), nullptr, 16))
-			throw std::runtime_error ("this Cubase build differs from the one cubase-mcp was built against; "
-			                          "group channels cannot be created safely here");
-	return p;
-}
 
 /** Most derived object of a Steinberg interface pointer (RTTI offset-to-top). */
 void* objectTop (FUnknown* iface)
@@ -1034,19 +996,19 @@ void* createGroupIn (void* folderTop, const std::function<void (void* track)>& b
 	using ProjectOf = void* (*) (void*);
 	using ResString = void* (*) (void*);
 	using Register = uint64_t (*) (void*, void*, void*);
-	auto ctor = (MacroCtor)internalFn (kMacroCtor);
-	auto create = (CreateTrack)internalFn (kFolderCreateTrack);
-	auto projectOf = (ProjectOf)internalFn (kProjectOfTrack);
-	auto resString = (ResString)internalFn (kResourceString);
-	auto reg = (Register)internalFn (kRegisterCommand);
+	auto ctor = (MacroCtor)Abi::function ("MMacroCommand::MMacroCommand");
+	auto create = (CreateTrack)Abi::function ("FolderGroup::Services::createTrack");
+	auto projectOf = (ProjectOf)Abi::function ("projectOf(MTrackEvent)");
+	auto resString = (ResString)Abi::function ("ResourceString::get");
+	auto reg = (Register)Abi::function ("CommandManager::registerExecuted");
 
-	void* macro = ::operator new (0x48);
+	void* macro = ::operator new (Offset::MacroCommandSize);
 	ctor (macro);
 	void* track = create (1, folderTop, nullptr, macro); // performs the macro's commands
 	if (track)
 		beforeRegister (track);
 	void* project = projectOf (folderTop);
-	void* undoName = resString ((void*)(kAddTrackUndoName + cubaseSlide ()));
+	void* undoName = resString (Abi::dataRef ("AddTrack undo name"));
 	reg (macro, undoName, project); // registers the executed macro as one undo step
 	((FUnknown*)macro)->release ();
 	return track;
@@ -1252,7 +1214,7 @@ FUnknown* makeCtl (Session& s, FUnknown* partCtx, const CtlData& d)
 	vcall<int32> (me, Slot::SetPitch, partCtx, (int32)d1, (FUnknown*)nullptr);
 	vcall<int32> (me, Slot::SetVelocity, partCtx, (int32)d2, (FUnknown*)nullptr);
 	if (d.channel)
-		vcall<int32> (me, 5, partCtx, (int32)d.channel, (FUnknown*)nullptr);
+		vcall<int32> (me, Slot::SetChannel, partCtx, (int32)d.channel, (FUnknown*)nullptr);
 	auto po = qiNoRef (me, kProjectObject2IID);
 	vcall<int32> (po, Slot::SetStart, partCtx, d.start, (FUnknown*)nullptr);
 	vcall<int32> (po, Slot::SetEnd, partCtx, d.start, (FUnknown*)nullptr);
@@ -1645,25 +1607,13 @@ json humanizeNotes (const json& args, const TimeMap& tm)
 //------------------------------------------------------------------------
 namespace {
 
-namespace MixSlot {
-// ITrack
-constexpr int Channel = 7;
-// IController
-constexpr int Lookup = 4; // (const char* name) -> Binding::Value* (owned by the channel)
-// Binding::Value (primary vtable)
-constexpr int SetValue = 29, GetValue = 30, GetNormalized = 36, SetNormalized = 37;
-// Binding::Value edit protocol, as a UI control drives it
-constexpr int PerformEdit = 50, BeginEdit = 51, EndEdit = 52;
-// VSTVolumeValue
-constexpr int GetGain = 116, SetGain = 118;
-} // namespace MixSlot
 
 /** Set a Binding value the way a UI control does: beginEdit, set, performEdit, endEdit.
  *  The setters alone only change the model; performEdit is what hands the value to its
  *  owner (audio engine, plug-in, automation state). Without it a mute lights the button
  *  but stays inaudible. */
 template <typename T>
-void editValue (void* v, int setSlot, T value)
+void editValue (void* v, const Abi::Method& setSlot, T value)
 {
 	vcall<void> (v, MixSlot::BeginEdit);
 	vcall<void> (v, setSlot, value);
@@ -1807,19 +1757,6 @@ json setMixer (const json& args)
 //------------------------------------------------------------------------
 namespace {
 
-namespace FxSlot {
-// IValue2 (subobject of Binding values)
-constexpr int GetString = 3, SetInt = 6, FromString = 18;
-// VstEffectTypeValue (primary vtable)
-constexpr int PopulateMenu = 106, UpdateRange = 111;
-// IOptionMenu
-constexpr int Menu = 5;
-// IMenu / IMenuItem
-constexpr int ItemAt = 9, Title = 4;
-// UCommandMenuItem (primary): the item's value tag
-constexpr int Tag = 34;
-constexpr int MaxInsertSlots = 16;
-} // namespace FxSlot
 
 void* iface (void* obj, const char* base)
 {
@@ -1941,7 +1878,16 @@ std::string paramString (void* v, size_t off)
 	if (!Introspect::readSafe ((char*)v + off, &p, sizeof (p)) || !Introspect::readSafe ((char*)v + off + 8, &len, sizeof (len)))
 		return {};
 	len &= 0x3fffffff;
-	return (p && len < 256) ? readU16 (p, len) : std::string ();
+	if (!p || len >= 256)
+		return {};
+	// raw field (CubaseAbi::Offset): accept only plausible text, so a changed layout yields no name, not garbage
+	std::u16string u (len, 0);
+	if (len && !Introspect::readSafe (p, u.data (), len * 2))
+		return {};
+	for (char16_t c : u)
+		if (c < 0x20 || (c >= 0xd800 && c < 0xe000) || c == 0xfffe || c == 0xffff)
+			return {};
+	return readU16 (p, len);
 }
 
 struct Param { int index; void* value; std::string title, units; };
@@ -1956,7 +1902,7 @@ std::vector<Param> paramsOf (void* ctl, int slot)
 			break;
 		if (Introspect::className (v) != "Steinberg::VstParamValue")
 			continue;
-		out.push_back ({i, v, paramString (v, 0x90), paramString (v, 0xa8)});
+		out.push_back ({i, v, paramString (v, Offset::ParamTitle), paramString (v, Offset::ParamUnits)});
 	}
 	return out;
 }
@@ -2287,13 +2233,6 @@ namespace {
 
 const TUID kParamEventCID = INLINE_UID (0x501B33DD, 0xB7174533, 0xB793E140, 0x8425375F); // MParamEvent
 
-namespace AutoSlot {
-constexpr int Automation = 6;                 // ITrack -> IAutomation
-constexpr int TrackFor = 4;                   // IAutomation: (int kind, int create) -> IAutomationTrack
-constexpr int SetRead = 9, IsRead = 10;       // IAutomation
-constexpr int GetValue = 7, SetValue = 8;     // ICurvePoint: normalized double
-constexpr int DbToPosition = 120, PositionToDb = 121; // VSTVolumeValue (float)
-} // namespace AutoSlot
 
 struct AutoTarget
 {

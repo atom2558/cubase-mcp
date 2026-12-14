@@ -1,139 +1,114 @@
-# Robustness against Cubase updates — strategy
+# Robustness against Cubase updates
 
-cubase-mcp drives undocumented Cubase internals. Any Cubase update can move or change them. The goal is not
-"never break" (impossible without an official API) but:
+cubase-mcp drives undocumented Cubase internals, and any Cubase update can move or change them. Pinning
+the plug-in to tested builds would not help: it would switch features off on every update, including the
+many where nothing relevant changed. So the plug-in does not trust version numbers, slot numbers or addresses.
+It **recognizes the code it needs** in whatever Cubase build is running:
 
-1. **Never guess.** On an unknown build, no call goes to an address or slot that has not been re-confirmed.
-2. **Fail per feature, not per plug-in.** A changed internal disables only the tools that need it, with a clear
-   reason in `cubase_status` and in the tool error.
-3. **Repair in hours, not days.** A new Cubase build gets a new profile from tooling, not from a manual RE session.
+1. **Find, don't assume.** Every internal method and function is located at run time by its code. A method
+   that moved to another vtable slot is followed there.
+2. **Never guess.** Something that cannot be found unambiguously is not called. Only the tools that need it
+   fail, with a clear reason; everything else keeps working.
+3. **Alternatives before failure.** Fragile paths get a second, more stable route (§5).
+4. **Repair with tooling.** When code really changed, regenerating the fingerprint table from the new build
+   takes minutes, not an RE session.
 
-## 1. What we depend on today (Cubase 16.0.5, macOS arm64)
+## 1. What we depend on (analysed: Cubase 16.0.5.174, macOS arm64)
 
-Ordered from most to least fragile:
-
-| Layer | Examples | Count | Breaks when |
+| Layer | Examples | Count | How it is handled |
 |---|---|---|---|
-| Static function / data addresses | FolderGroup createTrack 0x100a5fa40, MMacroCommand ctor, command registration, resource string 0x104b46f60 | 5 functions + 1 datum | every build (any relink); already signature-checked |
-| Raw field offsets | plug-in parameter title/units at Binding value +0x90/+0xa8, `operator new(0x48)` for the macro | 3 | class layout changes |
-| Primary vtable slots of internal classes | Binding::Value 29/30/36/37/49–52, VSTVolumeValue 116/118/120/121, VstEffectTypeValue 106/111, UCommandMenuItem 34 | ~20 | a base class gains or loses a virtual method (minor updates possible) |
-| Slots of Steinberg COM-style interfaces (with IID) | IProjectEdit 4/5/6/11/12, IProjectObject2 10/11/20–28, IMidiEvent, ITrack 6/7, IAutomation, IController 4, IValue2 | ~45 | rarely: Steinberg versions interfaces by IID (`IProject4`), old IIDs keep their layout |
-| RTTI class names | MFolderTrack, MDeviceTrackEvent, GroupChannel, VSTVolumeValue, `Steinberg::ITrack` base lookup … | ~20 | class renames (rare) |
-| Controller value names | `volume`, `mute`, `readEnable`, `inserts:slot<n>:effectType`, `sends:…` | ~15 | rare; the names are also used by remote control / project files |
-| IIDs / CIDs | IHostClasses, PProjectEdit, MMidiNote, MParamEvent … | ~20 | practically never |
-| Behaviour | setter + performEdit needed for audio, readEnable = R button, folder-group creation path | — | silently: everything "works" but is inaudible |
+| Non-virtual functions, data addresses | FolderGroup createTrack, MMacroCommand ctor, command registration, AddTrack undo-name resource | 5 + 1 | found by code pattern anywhere in `__text`, must match exactly once (§3) |
+| Primary vtable slots of internal classes | Binding::Value 29/30/36/37/50–52, VSTVolumeValue 116/118/120/121, UMenuValue 106/111, UCommandMenuItem 34 | 14 | found per object by fingerprint, shifts followed via anchors (§2) |
+| Raw field offsets | plug-in parameter title/units (+0x90/+0xa8), MMacroCommand size | 3 | plausibility-checked; to be replaced (§5) |
+| Slots of IID'd Steinberg interfaces | IProjectEdit, IProjectObject2, IMidiEvent, ITrack, IAutomation, IController, IValue2 | ~45 | fixed; Steinberg versions interfaces by IID, old IIDs keep their layout |
+| RTTI class names, controller value names, IIDs/CIDs | MFolderTrack, `volume`, `readEnable`, PProjectEdit … | ~55 | fixed; very stable |
+| Behaviour | performEdit needed for audio, readEnable = R button, folder-group creation path | — | only a render check shows it (§6) |
 
-The last row is the dangerous one: a value can read back correctly and still do nothing. Only a render check
-catches it (see §6).
+All numbers live in `source/cubase_abi.h`; nothing else hard-codes them.
 
-## 2. Build identity
+## 2. Virtual methods: fingerprints and anchors
 
-At load time, read the Cubase main image's `LC_UUID` and `CFBundleShortVersionString` and use the UUID as the
-key for everything below. `cubase_status` reports version, UUID and whether the build is *verified*,
-*located* or *unknown*. Log it, so every bug report names the build.
+`scripts/gen_abi_fingerprints.py` reads a Cubase executable (RTTI, vtables; `scripts/abi_scan.py`) and writes
+`source/abi_fingerprints.inc`:
 
-## 3. A dependency manifest instead of scattered constants
+- for every method cubase-mcp calls, the **normalized fingerprints** of its implementations in *all* classes
+  derived from the declaring class (Binding::Value: 241 classes). Normalized means: the instructions up to the
+  first `ret`, with PC-relative and call immediates masked (`adrp`, `add`/`ldr` on an adrp page, `b`, `bl`,
+  `cbz`, `tbz`, `b.cond`, literal loads), so the same code at another address, or calling functions that
+  moved, still matches;
+- **anchors**: the slots around them whose fingerprints are unique within ±16 slots in every derived class
+  (127 of 132 entries).
 
-Replace the constants in `project_api.cpp` (Slot, MixSlot, FxSlot, AutoSlot, InternalFn, offsets) with one
-manifest: each entry has an id (`binding.performEdit`), its kind (static fn, vtable slot, offset, class name …),
-how to locate it, how to verify it, and the features that need it (`set_mixer`, `set_send`, …).
-Code asks the manifest (`dep("binding.performEdit")`) and gets either a confirmed value or an exception that
-disables the feature. This gives us one place to see what a Cubase update broke, and the feature gating of §5
-for free.
+At run time (`source/abi_resolver.cpp`), the first call of a method on an object's vtable:
 
-## 4. Locate instead of hard-coding
+1. finds the nearest anchors below and above the method's analysed slot, and how far each has shifted;
+2. confirms the method's own fingerprint at the slot the anchors predict. This also places methods whose code
+   is trivial and shared (`setValue` and `endEdit` are a bare `ret` in many classes), which could not be told
+   apart alone;
+3. a method with a unique fingerprint is also found on its own within ±16 slots;
+4. if the code at the predicted slot differs slightly (similarity ≥ 85 %, e.g. other register allocation) and
+   at least two anchors agree on the position, it is accepted as *similar*;
+5. otherwise it is *missing*: the call is refused with a clear error.
 
-A **profile** maps the manifest ids to concrete values for one build (UUID). Profiles come from three sources,
-tried in order:
+The result is cached per vtable. `cubase_status` lists every internal used so far: `exact`, `moved` (with
+the new slot), `similar` or `missing`.
 
-1. **Shipped profile** for known builds (tested, §6). Fast path, no scanning.
-2. **Runtime locator** for unknown builds, run once and cached on disk:
-   - *Static functions*: find them by anchors that survive relinking, not by address. The anchors we already
-     used manually: unique strings (`"FolderGroupTrack"`, `"AddTrack"`), typeinfo names (the createTrack
-     lambda's `…FolderGroup8Services11createTrack…`), the `__func` vtable that references them, and its unique
-     caller. Then compare a *normalized* fingerprint of the function (instruction stream with `adrp/add/bl`
-     immediates masked) with the known one.
-   - *Vtable slots*: find the class's vtable through its RTTI name, then look for the slot whose target
-     function has the known normalized fingerprint. If the base class gained a method, the function moved to
-     another slot but keeps its body: the locator finds it at the new index.
-   - *Offsets*: no locator; replace them (§7).
-3. **Not found** → the dependency is *missing*, its features are disabled. No fallback guessing.
+## 3. Non-virtual functions and data
 
-If a fingerprint matches only approximately (function body changed), the dependency is *changed*: disabled
-until someone re-analyses it. This is the "never guess" rule from the RE work, made mechanical.
+The same table holds code patterns: the first instructions of each function, and for data the instructions
+around the `adrp`/`add` pair that loads it. The resolver scans the main executable's `__text` for the
+normalized pattern. It must occur exactly once, otherwise the feature is refused. For data, the address is
+decoded from the `adrp`/`add` found. The analysed address is not used, so relinking (every build) does not
+matter.
 
-The same locators run **offline** as a script (Python + r2, on top of `docs/re/xref.py`, `fstart2.py`,
-`dec.py`) against a new Cubase binary and write a profile file. That is how a profile for a new build gets made
-before users even install it.
+## 4. Build identity (informational)
 
-## 5. Feature gating and alternatives
+`cubase_status` reports version, `LC_UUID` and architecture, and whether the fingerprints were generated from
+this very build. Nothing is switched on or off by it. Bug reports name the build.
 
-Each tool lists its dependencies. On start-up the plug-in resolves them and:
+## 5. Alternatives for fragile paths
 
-- hides or marks tools whose dependencies are missing (`tools/list` description: "unavailable in Cubase
-  16.0.7: <reason>"), and returns that reason if called anyway;
-- keeps every other tool working.
-
-For fragile features, keep an **alternative path** ready, ordered by stability (and per the project rule
-"first an alternative, then disable"):
-
-| Feature | Primary path | Alternative |
+| Feature | Primary path | Alternative (to build) |
 |---|---|---|
-| Group channel | FolderGroup createTrack (static fns) | projectplugin JSON service `CreateTracks`, if it accepts group tracks (to check) |
-| Plug-in parameter names | Binding value +0x90/+0xa8 | VST3 `IEditController::getParameterInfo` of the plug-in itself (public, stable API) |
+| Group channel | FolderGroup createTrack (non-virtual functions) | projectplugin JSON service `CreateTracks`, if it accepts group tracks |
+| Plug-in parameter names | VstParamValue fields +0x90/+0xa8 (plausibility-checked; VstParamValue has no title accessor) | VST3 `IEditController::getParameterInfo` of the plug-in itself |
 | Volume dB ↔ position | VSTVolumeValue 120/121 | own conversion from the measured fader curve (25856 = 0 dB …) |
-| Undo label | resource string 0x104b46f60 | own `String` built through a located constructor, or no label |
+| Undo label | AddTrack resource string | any located `String`, or no label |
+| Binding setters | primary slots 29/37 + performEdit | IValue2 slot 6 setInt (does set + performEdit; interface vtable) |
 
-## 6. Verification: a live regression suite
+## 6. Verification
 
-The test host cannot reach Cubase internals, so the real test is in Cubase. Turn what we did by hand into a
-script (`tests/live_test.py`):
+- `tests/abi_test.cpp` (unit test, no Cubase): builds vtables from the real fingerprints and simulates
+  updates. A method is inserted or removed (methods are found at their new slots, trivial ones via anchors).
+  Code is replaced (refused). One instruction changes (accepted as similar). A function moves (found) or
+  appears twice (refused). A data address is decoded.
+- Live regression suite on a scratch project (to build, `tests/live_test.py`): every mutating tool, checked by
+  its **audible** result with `analyze_audio` (mute → silence, −6 dB → −26 LUFS, pan, plug-in cut, bypass,
+  send to a new group, automation, undo/redo), plus the `cubase_status` resolution table. Run it on each
+  Cubase update, ideally on beta builds.
 
-- opens/creates a scratch project (never the user's), imports the −20 LUFS sine,
-- runs every mutating tool and checks the **audible** result with `analyze_audio`: mute → silence, −6 dB →
-  −26 LUFS, pan, plug-in cut, bypass, send to a new group, automation curve, undo/redo,
-- prints a table per manifest id: ok / changed / missing.
+## 7. Crash containment
 
-A build becomes *verified* (its profile is shipped) only after this suite passes. Run it on each Cubase update,
-ideally on beta builds (Steinberg beta programme).
+`runGuarded` turns SIGSEGV into an error. Calls only go to code that was positively recognized (§2, §3), so a
+changed layout leads to "missing", not to a call into the wrong method.
 
-## 7. Reduce the fragile surface
+## 8. Platforms
 
-Move dependencies up the table in §1 wherever possible:
+Fingerprints are per architecture: the Intel slice of Cubase needs its own table (same generator, x86-64
+normalization). Windows needs an x64 back end for the scanner and resolver; table format and resolver logic stay.
 
-- **Offsets → public API**: parameter title/units through the plug-in's own VST3 controller.
-- **Static functions → interfaces**: search the IHostClasses list (253 classes) for a command or service that
-  creates group channels via an IID'ed interface; the folder-group path stays as fallback.
-- **Primary Binding slots → IValue2** (subobject with its own, more stable vtable) where an equivalent exists:
-  IValue2 6 setInt already does set + performEdit.
-- **JSON service first**: whatever the official projectplugin service (`CreateTracks`, `ExportMix`,
-  `Locators`, `Transport`) covers is the most stable path; it is what Tonalic/Illugen rely on.
+## 9. Status and next steps
 
-## 8. Crash containment
+Done and verified live in Cubase 16.0.5.174: `cubase_abi.h`, fingerprint generator (checks offline that every
+pattern occurs exactly once), run-time resolver for all class-tier methods and all non-virtual functions/data,
+`cubase_status` report per method and class, resolver unit test. Patterns carry constraints (the vtable or
+string they load), and identical copies (same instructions, same absolute targets, e.g. complete/base-object
+constructors) count as one function.
 
-`runGuarded` turns SIGSEGV into an error, but a bad call can still corrupt state before it faults. So:
-
-- on an *unknown* or *located* (not verified) build, start in **safe mode**: read-only tools plus edits that
-  use only IID interfaces; fragile features need an explicit `cubase_status {"enable_unverified": true}` or a
-  passing self-test;
-- before the first fragile call per session, trigger Cubase's own project backup/auto-save (`File/Save` is not
-  acceptable without asking; an auto-save command or "Save New Version" only with the user's consent).
-
-## 9. Platforms
-
-The manifest and the locators are platform-neutral; profiles are per platform and build. A Windows port then
-means: new fingerprints (x64 instead of arm64) and a Windows locator back end, the manifest and gating stay.
-
-## 10. Order of work
-
-| Phase | Content | Effort |
-|---|---|---|
-| 1 | Build identity + `cubase_status` report; manifest with the current constants; per-feature gating; parameter names via VST3 API | 1–2 days |
-| 2 | Live regression suite (`tests/live_test.py`) on a scratch project | 1 day |
-| 3 | Offline profile generator (strings, RTTI, normalized fingerprints) from the existing RE scripts | 2–3 days |
-| 4 | Runtime locator using the same fingerprints, cached per UUID; safe mode for unverified builds | 2–3 days |
-| 5 | Replace fragile paths (§7) where an interface exists; check JSON `CreateTracks` for groups | open |
-| — | Ask Steinberg for official access to the Project Plugin / project APIs | parallel |
-
-Phases 1–2 already give the most important property: an update can no longer break things silently, and we
-know within minutes what broke.
+| Next | Content |
+|---|---|
+| Live suite | `tests/live_test.py` as described in §6 |
+| Interface slots | fingerprint the IID'd interface vtables too, so even those are confirmed, not assumed |
+| Alternatives | the routes of §5, starting with parameter names via VST3 and groups via `CreateTracks` |
+| Intel slice | x86-64 normalization in generator and resolver |
+| — | Ask Steinberg for official access to the Project Plugin / project APIs |

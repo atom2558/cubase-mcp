@@ -546,7 +546,7 @@ Search the Key Commands catalogue (category + name) for run_command.
 
 **Connection status**
 
-Version of the extension and whether it is connected to Cubase.
+Version of the extension, whether it is connected to Cubase, which Cubase build runs, and how the Cubase internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing).
 
 No parameters.
 

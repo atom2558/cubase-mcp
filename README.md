@@ -14,6 +14,9 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 
 > **Status:** experimental. Tested with Cubase Pro 16.0.5 on macOS (Apple Silicon). The internal interfaces are
 > undocumented and may change with any Cubase update. Save your project before you let an agent loose on it.
+> The internals are not pinned to that build: cubase-mcp recognizes the code it needs at run time and follows
+> methods that moved; only what cannot be found unambiguously is refused. `cubase_status` shows how each was
+> found ([docs/robustness.md](docs/robustness.md)).
 
 ## What it can do
 

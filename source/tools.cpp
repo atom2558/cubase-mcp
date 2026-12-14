@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 #include "tools.h"
+#include "compat.h"
 #include "audio_analysis.h"
 #include "host_bridge.h"
 #include "introspect.h"
@@ -830,11 +831,14 @@ static std::vector<Tool> makeTools ()
 
 	t.push_back ({"cubase_status",
 	              "Connection status",
-	              "Version of the extension and whether it is connected to Cubase.",
+	              "Version of the extension, whether it is connected to Cubase, which Cubase build runs, and how the Cubase "
+	              "internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing).",
 	              obj (json::object ()),
 	              {true, false, true},
 	              [] (const json&) {
-		              return json {{"version", CUBASE_MCP_VERSION_STR}, {"connected", HostBridge::instance ().hasHost ()}, {"debug_tools", debugEnabled ()}};
+		              json r = {{"version", CUBASE_MCP_VERSION_STR}, {"connected", HostBridge::instance ().hasHost ()}, {"debug_tools", debugEnabled ()}};
+		              r.update (Compat::report ());
+		              return r;
 	              }});
 
 	// --- debug (reverse engineering) -----------------------------------

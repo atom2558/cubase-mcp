@@ -1,0 +1,77 @@
+// Build identity (docs/robustness.md, section 2). Informational only: nothing is enabled or disabled by it.
+#include "compat.h"
+#include "abi_resolver.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <cstring>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+
+using json = nlohmann::json;
+
+namespace Compat {
+namespace {
+
+std::string uuidOf (const mach_header_64* h)
+{
+	auto* lc = (const load_command*)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i)
+	{
+		if (lc->cmd == LC_UUID)
+		{
+			auto* u = ((const uuid_command*)lc)->uuid;
+			char buf[40];
+			snprintf (buf, sizeof (buf), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1],
+			          u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+			return buf;
+		}
+		lc = (const load_command*)((const char*)lc + lc->cmdsize);
+	}
+	return {};
+}
+
+std::string bundleVersion ()
+{
+	CFBundleRef b = CFBundleGetMainBundle ();
+	if (!b)
+		return {};
+	auto v = (CFStringRef)CFBundleGetValueForInfoDictionaryKey (b, kCFBundleVersionKey);
+	char buf[64] = {0};
+	if (!v || CFGetTypeID (v) != CFStringGetTypeID () || !CFStringGetCString (v, buf, sizeof (buf), kCFStringEncodingUTF8))
+		return {};
+	return buf;
+}
+
+} // namespace
+
+const Build& build ()
+{
+	static const Build b = [] {
+		Build r;
+		const char* name = _dyld_get_image_name (0);
+		r.inCubase = name && strstr (name, "/Cubase") && strstr (name, ".app/Contents/MacOS/");
+		auto* h = (const mach_header_64*)_dyld_get_image_header (0);
+		if (h && h->magic == MH_MAGIC_64)
+		{
+			r.uuid = uuidOf (h);
+			r.arch = h->cputype == CPU_TYPE_ARM64 ? "arm64" : h->cputype == CPU_TYPE_X86_64 ? "x86_64" : "other";
+		}
+		if (r.inCubase)
+			r.version = bundleVersion ();
+		return r;
+	}();
+	return b;
+}
+
+json report ()
+{
+	const Build& b = build ();
+	json c = {{"running_in_cubase", b.inCubase}, {"build_uuid", b.uuid}, {"arch", b.arch}};
+	if (b.inCubase)
+		c["version"] = b.version;
+	json abi = Abi::report ();
+	c["same_build_as_fingerprints"] = abi.value ("fingerprints_from_build", "") == b.uuid;
+	return json {{"cubase", c}, {"internals", abi["resolved"]}};
+}
+
+} // namespace Compat

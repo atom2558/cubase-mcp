@@ -1,0 +1,243 @@
+// Unit test of the code-fingerprint resolver (source/abi_resolver.cpp) against simulated Cubase updates:
+// fake vtables are built from the real fingerprints, then slots are inserted, removed or changed.
+// The resolver only reads the code, so the fake "functions" are never executed.
+#include "../source/abi_resolver.cpp"
+
+#include <cstdio>
+#include <deque>
+#include <functional>
+
+using namespace Abi;
+
+namespace {
+
+int failures = 0;
+void check (const char* name, bool ok, const std::string& detail = {})
+{
+	printf ("%s %s%s\n", ok ? "ok  " : "FAIL", name, ok ? "" : ("  -> " + detail).c_str ());
+	failures += ok ? 0 : 1;
+}
+
+constexpr uint32_t kRet = 0xd65f03c0;
+
+/** A code region with fake functions, and vtables pointing into it. */
+struct FakeCode
+{
+	std::vector<uint32_t> text = std::vector<uint32_t> (1 << 18, 0xd503201f); // nop
+	size_t used = 64;
+
+	const void* add (const std::vector<uint32_t>& words)
+	{
+		size_t at = used;
+		std::copy (words.begin (), words.end (), text.begin () + at);
+		used += words.size () + 8;
+		return text.data () + at;
+	}
+	const void* filler (int k) { return add ({0x52800009u | ((uint32_t)(0x1234 + k) << 5), kRet}); } // mov w9, #k; ret
+};
+
+/** Make the adrp/add pair at words[at] (placed at insAddr) load target. */
+void encodeAdrpAdd (std::vector<uint32_t>& words, int at, uint64_t insAddr, uint64_t target)
+{
+	int64_t pages = (int64_t)((target & ~0xfffULL) - (insAddr & ~0xfffULL)) >> 12;
+	uint32_t imm = (uint32_t)pages & 0x1fffff;
+	words[at] = (words[at] & 0x9f00001f) | ((imm & 3) << 29) | ((imm >> 2) << 5);
+	words[at + 1] = (words[at + 1] & 0xffc003ff) | ((uint32_t)(target & 0xfff) << 10);
+}
+
+/** Place a code pattern with its constraints satisfied (strings it loads); `wrong` breaks one of them. */
+const void* placePattern (FakeCode& code, const CodePattern& p, bool wrong = false)
+{
+	std::vector<uint32_t> fp (kFpData + p.first + 1, kFpData + p.first + 1 + kFpData[p.first]);
+	std::vector<std::pair<int, uint64_t>> refs;
+	for (auto& r : kPatternRefs)
+		if (!strcmp (r.pattern, p.id) && r.kind == 1)
+		{
+			// the string goes into the same buffer: adrp reaches only +-4 GB
+			std::string str = wrong ? std::string ("Other") : std::string (r.value);
+			std::vector<uint32_t> words ((str.size () + 4) / 4, 0);
+			memcpy (words.data (), str.c_str (), str.size () + 1);
+			refs.push_back ({r.at, (uint64_t)code.add (words)});
+		}
+	uint64_t addr = (uint64_t)(code.text.data () + code.used);
+	for (auto& [at, target] : refs)
+		encodeAdrpAdd (fp, at, addr + 4 * at, target);
+	return code.add (fp);
+}
+
+std::vector<uint32_t> firstFp (const SlotFingerprints& s) { return {kFpData + s.first + 1, kFpData + s.first + 1 + kFpData[s.first]}; }
+
+/** vtable of `base` as analysed, then edited: returns slots (function pointers). */
+std::vector<const void*> vtableOf (FakeCode& code, const char* base)
+{
+	int maxSlot = 0;
+	for (auto& s : kSlotFps)
+		if (!strcmp (s.base, base))
+			maxSlot = std::max (maxSlot, s.slot);
+	std::vector<const void*> vt;
+	for (int k = 0; k <= maxSlot + kFpWindow + 2; ++k)
+	{
+		const SlotFingerprints* e = nullptr;
+		for (auto& s : kSlotFps)
+			if (!strcmp (s.base, base) && s.slot == k)
+				e = &s;
+		vt.push_back (e ? code.add (firstFp (*e)) : code.filler (k));
+	}
+	vt.push_back (nullptr); // end of vtable
+	return vt;
+}
+
+struct Obj
+{
+	const void* const* vt;
+};
+
+int resolve (const std::vector<const void*>& vt, const Abi::Method& m, std::string& how)
+{
+	Obj o {vt.data ()};
+	int slot = Abi::slotOf (&o, m);
+	how = Abi::report ()["resolved"][m.id].value ("state", "");
+	return slot;
+}
+
+void reset (FakeCode& code) { Abi::setCodeRangeForTests (code.text.data (), code.text.size () * 4); }
+
+} // namespace
+
+int main ()
+{
+	const char* kBinding = "N9Steinberg7Binding5ValueE";
+	const char* kVolume = "N9Steinberg14VSTVolumeValueE";
+	const Abi::Method setValue {"Binding::Value::setValue", 29}, getNormalized {"Binding::Value::getNormalized", 36},
+	    performEdit {"Binding::Value::performEdit", 50}, endEdit {"Binding::Value::endEdit", 52},
+	    getGain {"VSTVolumeValue::getGain", 116};
+	std::string how;
+
+	{
+		FakeCode code;
+		reset (code);
+		auto vt = vtableOf (code, kBinding);
+		bool all = true;
+		for (auto& m : kMethodDefs)
+			if (!strcmp (m.base, kBinding))
+			{
+				int s = resolve (vt, {m.id, m.slot}, how);
+				all = all && s == m.slot && how == "exact";
+			}
+		check ("unchanged vtable: every Binding::Value method at its slot, exact", all);
+	}
+	{
+		FakeCode code;
+		reset (code);
+		auto vt = vtableOf (code, kBinding);
+		vt.insert (vt.begin () + 40, code.filler (1000)); // a base class gained a virtual method
+		int a = resolve (vt, setValue, how);
+		int b = resolve (vt, performEdit, how);
+		check ("method inserted at 40: setValue stays 29", a == 29, std::to_string (a));
+		check ("method inserted at 40: performEdit found at 51 (moved)", b == 51 && how == "moved", std::to_string (b) + " " + how);
+		int c = resolve (vt, endEdit, how);
+		check ("method inserted at 40: endEdit (trivial code) placed by anchors at 53", c == 53, std::to_string (c));
+	}
+	{
+		FakeCode code;
+		reset (code);
+		auto vt = vtableOf (code, kBinding);
+		vt.insert (vt.begin () + 10, code.filler (1001));
+		int a = resolve (vt, setValue, how);
+		check ("method inserted at 10: setValue (often a bare ret) found at 30", a == 30, std::to_string (a) + " " + how);
+	}
+	{
+		FakeCode code;
+		reset (code);
+		auto vt = vtableOf (code, kBinding);
+		vt.erase (vt.begin () + 33); // a virtual method was removed
+		int a = resolve (vt, getNormalized, how);
+		check ("method removed at 33: getNormalized found at 35", a == 35 && how == "moved", std::to_string (a));
+	}
+	{
+		FakeCode code;
+		reset (code);
+		auto vt = vtableOf (code, kBinding);
+		vt[50] = code.filler (2000); // performEdit's code replaced by something else
+		bool threw = false;
+		try
+		{
+			resolve (vt, performEdit, how);
+		}
+		catch (const std::exception&)
+		{
+			threw = true;
+		}
+		how = Abi::report ()["resolved"][performEdit.id].value ("state", "");
+		check ("performEdit's code gone: refused, not guessed", threw && how == "missing", how);
+	}
+	{
+		FakeCode code;
+		reset (code);
+		auto vt = vtableOf (code, kVolume);
+		// recompiled with one instruction different (e.g. another register)
+		const SlotFingerprints* e = nullptr;
+		for (auto& s : kSlotFps)
+			if (!strcmp (s.base, kVolume) && s.slot == 116)
+				e = &s;
+		auto words = firstFp (*e);
+		words[2] ^= 0x1; // change a register field
+		vt[116] = code.add (words);
+		int a = resolve (vt, getGain, how);
+		check ("getGain with one changed instruction: accepted as similar at the anchored slot",
+		       a == 116 && how == "similar", std::to_string (a) + " " + how);
+	}
+	{
+		FakeCode code;
+		reset (code);
+		const CodePattern* p = pattern ("FolderGroup::Services::createTrack");
+		placePattern (code, *p, true); // same code, but loads other strings: not it
+		const void* at = placePattern (code, *p);
+		void* got = nullptr;
+		try
+		{
+			got = Abi::function (p->id);
+		}
+		catch (...)
+		{
+		}
+		check ("non-virtual function found by code + the strings it loads, not its look-alike", got == at);
+
+		placePattern (code, *p); // a second identical copy: ambiguous
+		reset (code);
+		bool threw = false;
+		try
+		{
+			Abi::function (p->id);
+		}
+		catch (const std::exception&)
+		{
+			threw = true;
+		}
+		check ("function found twice: refused", threw);
+	}
+	{
+		FakeCode code;
+		reset (code);
+		const CodePattern* p = pattern ("AddTrack undo name");
+		std::vector<uint32_t> fp (kFpData + p->first + 1, kFpData + p->first + 1 + kFpData[p->first]);
+		// encode adrp x0, +1 page; add x0, x0, #0x123
+		fp[p->before] = (fp[p->before] & 0x9f00001f) | (1u << 29);
+		fp[p->before + 1] = (fp[p->before + 1] & 0xffc003ff) | (0x123u << 10);
+		auto* at = (const uint32_t*)code.add (fp);
+		uint64_t ins = (uint64_t)(at + p->before);
+		uint64_t want = (ins & ~0xfffULL) + 0x1000 + 0x123;
+		void* got = nullptr;
+		try
+		{
+			got = Abi::dataRef (p->id);
+		}
+		catch (...)
+		{
+		}
+		check ("data address decoded from the adrp/add found by pattern", (uint64_t)got == want);
+	}
+
+	printf ("\n%d failure(s)\n", failures);
+	return failures ? 1 : 0;
+}

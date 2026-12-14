@@ -1,0 +1,24 @@
+// Which Cubase build we run in and how its internals were found (docs/robustness.md).
+// There is no list of allowed builds: every internal is located by its code (abi_resolver.h) on whatever
+// build runs, and a feature fails only when something it needs cannot be found unambiguously.
+#pragma once
+
+#include "nlohmann/json.hpp"
+#include <string>
+
+namespace Compat {
+
+struct Build
+{
+	bool inCubase = false; // false in the test host
+	std::string version;   // CFBundleVersion, e.g. 16.0.5.174
+	std::string uuid;      // LC_UUID of the Cubase executable (per architecture)
+	std::string arch;      // arm64 / x86_64
+};
+
+const Build& build ();
+
+/** Build and the resolution state of every internal used so far (for cubase_status). */
+nlohmann::json report ();
+
+} // namespace Compat

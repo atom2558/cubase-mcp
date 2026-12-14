@@ -40,6 +40,8 @@ smtg_add_vst3plugin(CubaseMCP
     source/tools.cpp
     source/audio_analysis.cpp
     source/project_api.cpp
+    source/compat.cpp
+    source/abi_resolver.cpp
     source/iids.cpp
     ${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp
 )
@@ -58,7 +60,13 @@ if(CUBASE_MCP_BUILD_TESTHOST)
         source/tools.cpp
         source/audio_analysis.cpp
         source/project_api.cpp
+        source/compat.cpp
+        source/abi_resolver.cpp
     )
     target_include_directories(cubase-mcp-testhost PRIVATE source third_party)
-    target_link_libraries(cubase-mcp-testhost PRIVATE pluginterfaces)
+    target_link_libraries(cubase-mcp-testhost PRIVATE pluginterfaces "-framework CoreFoundation")
+
+    # Code-fingerprint resolver against simulated Cubase updates (shifted vtables, changed code)
+    add_executable(cubase-mcp-abi-test tests/abi_test.cpp)
+    target_include_directories(cubase-mcp-abi-test PRIVATE source third_party)
 endif()
