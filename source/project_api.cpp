@@ -2346,6 +2346,207 @@ json quantizeNotes (const json& args, const TimeMap& tm)
 	});
 }
 
+namespace {
+/** audio events of an audio track (audio parts, which hold events of their own, are left out and counted) */
+std::vector<Node*> audioEventsOf (Node& t, int* containers = nullptr)
+{
+	if (t.kind != Kind::Track || t.type != "audio")
+		throw std::runtime_error ("track '" + Session::name (t.po) + "' is not an audio track");
+	std::vector<Node*> v;
+	for (auto& p : t.kids)
+		if (qiNoRef (p.po, kAudioEvent2IID))
+			v.push_back (&p);
+		else if (p.kind == Kind::AudioPart && containers)
+			++*containers;
+	return v;
+}
+} // namespace
+
+json audioSpan (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		auto ctx = s.context (t.po);
+		double a = 1e300, b = -1e300;
+		for (auto p : audioEventsOf (t))
+			a = std::min (a, Session::start (p->po, ctx)), b = std::max (b, Session::end (p->po, ctx));
+		if (args.contains ("from"))
+			a = std::max (a, tm.parsePosition (args["from"]));
+		if (args.contains ("to"))
+			b = std::min (b, tm.parsePosition (args["to"]));
+		if (!(b > a))
+			throw std::runtime_error ("track '" + Session::name (t.po) + "' has no audio events in the range");
+		return json {{"from_s", a}, {"to_s", b}, {"track", idOf ("trk_", t.po)}};
+	});
+}
+
+json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::pair<double, double>>& onsets)
+{
+	std::vector<Probe> probes;
+	json r = run ([&] {
+		Session s;
+		probes = takeProbes (s);
+		Node& t = s.track (args.value ("track", json ()));
+		auto ctx = s.context (t.po);
+		double grid = parseGrid (args.value ("grid", json ("1/16")));
+		double strength = std::clamp (num (args.value ("strength", json (1)), 1), 0.0, 1.0);
+		double swing = std::clamp (num (args.value ("swing", json (0)), 0), 0.0, 1.0);
+		bool dry = args.value ("dry_run", false);
+		double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e300;
+		double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e300;
+		const double preroll = 0.005, minSlice = 0.02, fadeLen = 0.003;
+		auto target = [&] (double sec) {
+			double sb = tm.secondsToBeats (sec);
+			double bar = tm.barStartBeats (sb + 1e-9);
+			double k = std::round ((sb - bar) / grid);
+			double tb = bar + k * grid;
+			if (swing > 0 && ((long long)k & 1))
+				tb += swing * grid / 3.0;
+			return tm.beatsToSeconds (tm.secondsToBeats (sec) + strength * (tb - sb));
+		};
+		int containers = 0;
+		auto events = audioEventsOf (t, &containers);
+
+		struct Hit { double at, rise, to; };
+		struct Slice { Node* ev; double srcA, srcB, newA, newB; bool first, last; double fadeIn, fadeOut; FUnknown* made = nullptr; };
+		std::vector<Slice> slices;
+		json hits = json::array ();
+		int merged = 0;
+		for (auto ev : events)
+		{
+			double a = Session::start (ev->po, ctx), b = Session::end (ev->po, ctx);
+			if (b <= from || a >= to)
+				continue;
+			// the event's attacks in the range, in order; two that land on the same grid point stay one slice
+			std::vector<Hit> hs;
+			for (auto& o : onsets)
+			{
+				if (o.first < std::max (a, from) - 1e-9 || o.first >= std::min (b, to) || o.first > b - minSlice)
+					continue;
+				Hit h {o.first, o.second, target (o.first)};
+				if (!hs.empty () && h.to < hs.back ().to + minSlice)
+				{
+					++merged;
+					continue;
+				}
+				hs.push_back (h);
+			}
+			if (hs.empty ())
+				continue;
+			// slice borders just before each attack; an attack at the event start moves the first slice
+			std::vector<std::pair<double, double>> cuts; // (border, shift)
+			double shift0 = 0;
+			for (auto& h : hs)
+			{
+				double c = h.at - preroll;
+				if (c < a + minSlice)
+					shift0 = h.to - h.at;
+				else if (cuts.empty () || c > cuts.back ().first + minSlice)
+					cuts.push_back ({c, h.to - h.at});
+				else
+					++merged;
+				hits.push_back ({{"at", tm.format (h.at)}, {"to", tm.format (h.to)},
+				                 {"shift_ms", std::round ((h.to - h.at) * 10000) / 10}, {"rise_db", std::round (h.rise * 10) / 10}});
+			}
+			double segA = a, sh = shift0;
+			for (size_t i = 0; i <= cuts.size (); ++i)
+			{
+				double segB = i < cuts.size () ? cuts[i].first : b;
+				slices.push_back ({ev, segA, segB, segA + sh, segB + sh, i == 0, i == cuts.size (), 0, 0});
+				if (i < cuts.size ())
+					segA = cuts[i].first, sh = cuts[i].second;
+			}
+		}
+		// neighbouring slices of one event never overlap: a slice that a moved one covers shrinks, one left
+		// shorter than 5 ms (e.g. the silence before an attack that moved earlier) goes away
+		auto sameEventNext = [&] (size_t i) { return i + 1 < slices.size () && slices[i + 1].ev == slices[i].ev; };
+		for (bool again = true; again;)
+		{
+			again = false;
+			for (size_t i = 0; i < slices.size (); ++i)
+				if (sameEventNext (i) && slices[i].newB > slices[i + 1].newA)
+					slices[i].newB = slices[i + 1].newA;
+			for (size_t i = 0; i < slices.size (); ++i)
+				if (slices[i].newB - slices[i].newA < 0.005)
+				{
+					slices.erase (slices.begin () + i);
+					again = true;
+					break;
+				}
+		}
+		// a gap a slice leaves behind stays silent: playing on would bring in the next attack (no stretching)
+		for (size_t i = 0; i + 1 < slices.size (); ++i)
+		{
+			Slice& x = slices[i];
+			Slice& y = slices[i + 1];
+			if (x.ev != y.ev)
+				continue;
+			if (std::fabs ((y.newA - y.srcA) - (x.newA - x.srcA)) > 1e-9)
+				x.fadeOut = fadeLen, y.fadeIn = fadeLen;
+		}
+		json res = {{"onsets", hits.size ()}, {"slices", slices.size ()}, {"grid_beats", grid}};
+		if (merged)
+			res["onsets_merged"] = merged;
+		if (containers)
+			res["audio_parts_skipped"] = containers;
+		json shown = json::array ();
+		for (size_t i = 0; i < hits.size () && i < 64; ++i)
+			shown.push_back (hits[i]);
+		res["hits"] = shown;
+		if (hits.size () > 64)
+			res["hits_truncated"] = true;
+		if (dry || slices.empty ())
+		{
+			res["changed"] = false;
+			return res;
+		}
+		{
+			// every slice is a copy of its event (same clip, volume); the event itself goes away
+			Edit e (s);
+			std::vector<FUnknown*> originals;
+			for (auto& x : slices)
+			{
+				FUnknown* po = x.ev->po;
+				if (originals.empty () || originals.back () != po)
+					originals.push_back (po);
+				double evA = Session::start (po, ctx), evB = Session::end (po, ctx);
+				auto ae = qiNoRef (po, kAudioEvent2IID);
+				double off = std::max (0.0, vcall<double> (po, Slot::Offset, ctx));
+				x.made = cloneAudioEvent (po);
+				auto rae = qiNoRef (x.made, kAudioEvent2IID);
+				vcall<int32> (x.made, Slot::SetStart, ctx, x.newA, (FUnknown*)nullptr);
+				vcall<int32> (x.made, Slot::SetEnd, ctx, x.newB, (FUnknown*)nullptr);
+				vcall<int32> (x.made, Slot::SetOffset, ctx, off + (x.srcA - evA), (FUnknown*)nullptr);
+				// the event's own fades stay at its outer ends
+				double fin = x.srcA <= evA + 1e-9 ? vcall<double> (ae, AudioSlot::FadeIn, ctx) : x.fadeIn;
+				double fout = x.srcB >= evB - 1e-9 && x.newB - x.newA >= x.srcB - x.srcA - 1e-9 ? vcall<double> (ae, AudioSlot::FadeOut, ctx) : x.fadeOut;
+				vcall<int32> (rae, AudioSlot::SetFadeIn, ctx, fin, (FUnknown*)nullptr);
+				vcall<int32> (rae, AudioSlot::SetFadeOut, ctx, fout, (FUnknown*)nullptr);
+				e.insert (ctx, x.made);
+			}
+			for (auto po : originals)
+				e.remove (ctx, po);
+			e.commit ("MCP: Audio quantisieren");
+		}
+		json ids = json::array ();
+		for (auto& x : slices)
+		{
+			FUnknown* po = x.made;
+			double a = Session::start (po, ctx), b = Session::end (po, ctx);
+			if (std::fabs (a - x.newA) > 1e-6 || std::fabs (b - x.newB) > 1e-6)
+				throw std::runtime_error ("Cubase did not place the slice at " + tm.format (x.newA) + " as asked (undo to restore)");
+			ids.push_back (idOf ("prt_", po));
+		}
+		res["ids"] = ids;
+		res["changed"] = true;
+		res["undo_steps"] = 1;
+		return res;
+	});
+	settle (probes, r);
+	return r;
+}
+
 json humanizeNotes (const json& args, const TimeMap& tm)
 {
 	return run ([&] {

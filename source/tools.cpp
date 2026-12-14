@@ -581,6 +581,43 @@ static std::vector<Tool> makeTools ()
 	              {false, false, true},
 	              [] (const json& a) { return checked (P::quantizeNotes (a, timeMap ())); }});
 
+	t.push_back ({"quantize_audio",
+	              "Quantize audio (slice at attacks)",
+	              "Tighten the timing of an audio track: finds the attacks (drum hits, picked notes) in what the track "
+	              "plays, cuts its audio events just before each attack and moves the slices towards a grid, like "
+	              "Cubase's slicing at hitpoints plus quantize. grid, strength and swing as in quantize_notes. "
+	              "sensitivity 0-1 (default 0.5; higher finds quieter attacks). Slices never overlap (a slice that a later one "
+	              "moves onto ends there); the gap a slice leaves behind stays silent, as the audio is not stretched; "
+	              "moved slices get 3 ms fades. The audio events are replaced by the slices (new ids). Only "
+	              "[from, to) when given. dry_run: only report the attacks and where they would go (timing analysis). "
+	              "Audio events only (not audio parts). One undo step.",
+	              obj ({{"track", kTrack},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"grid", {{"type", {"string", "number"}}, {"description", "default \"1/16\""}}},
+	                    {"strength", number ("0-1, default 1")},
+	                    {"swing", number ("0-1, default 0")},
+	                    {"sensitivity", number ("0-1, default 0.5")},
+	                    {"dry_run", boolean ("Only find the attacks and show the moves (default false)")}},
+	                   {"track"}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              auto tm = timeMap ();
+		              json span = checked (P::audioSpan (a, tm));
+		              json ra = {{"from", std::to_string (span["from_s"].get<double> ()) + "s"},
+		                         {"to", std::to_string (span["to_s"].get<double> ()) + "s"},
+		                         {"tracks", json::array ({span["track"]})}};
+		              auto r = renderMix (ra, tm, "wav");
+		              auto buf = Audio::read (r.file);
+		              double sens = std::clamp (a.value ("sensitivity", 0.5), 0.0, 1.0);
+		              std::vector<std::pair<double, double>> hits;
+		              for (auto& o : Audio::onsets (buf, sens))
+			              hits.push_back ({r.from + o.at, o.riseDb});
+		              json out = checked (P::quantizeAudio (a, tm, hits));
+		              out["analyzed"] = {{"from", tm.format (r.from)}, {"to", tm.format (r.to)}, {"file", r.file}};
+		              return out;
+	              }});
+
 	t.push_back ({"humanize_notes",
 	              "Humanize notes",
 	              "Add small random variations to notes of a track (optionally only in [from, to) and some pitches): timing "

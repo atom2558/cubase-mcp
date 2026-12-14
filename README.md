@@ -28,6 +28,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `edit_notes` | Change pitch, velocity, position or length of notes; delete notes |
 | `get_controllers`, `write_controllers` | MIDI CC, pitchbend and aftertouch of a track |
 | `quantize_notes`, `humanize_notes` | Quantize (with strength and swing) or humanize notes in a range |
+| `quantize_audio` | Tighten an audio track: find the attacks in what it plays, slice its audio events there and move the slices to a grid (or only report the timing) |
 | `add_track`, `update_track` | Add (MIDI, instrument, audio, folder, group or FX channel), rename, move into folders or delete tracks |
 | `get_mixer`, `set_mixer` | Volume, pan, mute, solo and output routing (to groups or buses) of tracks and groups, audible right away |
 | `list_plugins`, `get_inserts`, `set_insert`, `set_instrument` | Insert effects and instruments: load, bypass, remove |

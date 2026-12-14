@@ -39,4 +39,14 @@ nlohmann::json compare (const Buffer& before, const nlohmann::json& beforeResult
 /** Equal segments for a file without musical positions: about 'count' pieces of at least 0.5 s. */
 std::vector<Segment> evenSegments (double seconds, int count = 16);
 
+/** A transient (attack) found in a buffer: seconds from the file start, and how much the level jumped (dB). */
+struct Onset
+{
+	double at, riseDb;
+};
+
+/** Attacks in a buffer: level jumps of short (2 ms) blocks against the level just before, peak-picked, at least
+    'minGap' seconds apart, then placed on the first sample of the attack. sensitivity 0..1 (0.5 = an 8 dB jump). */
+std::vector<Onset> onsets (const Buffer& b, double sensitivity = 0.5, double minGap = 0.05);
+
 } // namespace CubaseMcp::Audio

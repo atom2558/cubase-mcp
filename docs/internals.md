@@ -421,6 +421,23 @@ name via vtable slot 26 (0xd0). The list contains instruments too: setting an in
 effect menu (IOptionMenu slot 5 → UMenu, filled by VstEffectTypeValue slot 106, flat items via UMenu slot 59,
 title via item slot 4) may be set.
 
+### Audio quantize (slicing at attacks) — verified
+
+`quantize_audio` needs nothing new from Cubase: it renders the track on its own (`ExportMix` with the
+track soloed, as `analyze_audio` does), finds the attacks in the render (`Audio::onsets`: 2 ms blocks of the
+pre-emphasized mono signal, the jump against the loudest block of the 30 ms before, peak-picked, at least
+50 ms apart, then the first sample reaching a fifth of the next 10 ms' peak), and plans slices that start
+5 ms before each attack. Each slice is a copy of its audio event (`cloneAudioEvent`, as for splitting) with
+start, end and clip offset set before it is inserted; the event itself is removed in the same `ProjectEdit`,
+so the whole operation is one undo step. Rules of the plan: two attacks that land on the same grid point
+stay one slice; a slice that the next one moves onto ends there, and one left shorter than 5 ms (the silence
+before an attack that moved earlier) goes away; gaps stay silent, since playing on would bring in the next
+attack. Moving the original event with `setStart` and trimming it with `setEnd` in the same edit as the
+inserts did not work: Cubase dropped the whole edit when one of the planned slices had a negative length.
+
+Verified with 16 synthetic hits on eighths, each 5–80 ms off: all 16 found to the millisecond, all within
+0.1 ms of the grid afterwards, strength 0.5 halves every distance, undo restores the event.
+
 ### Presets (MediaBay) — verified
 **Index.** The MediaBay index is an SQLite file. Current versions keep it in the Steinberg MediaBay Server
 (`~/Library/Preferences/Steinberg MediaBay Server/mediabay3.db`). `~/Library/Preferences/Cubase <major>/mediabay3.db` can

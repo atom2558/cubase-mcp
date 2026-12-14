@@ -708,4 +708,85 @@ json compare (const Buffer& before, const json& a, const Buffer& after, json& b,
 	return c;
 }
 
+std::vector<Onset> onsets (const Buffer& b, double sensitivity, double minGap)
+{
+	std::vector<Onset> out;
+	size_t n = b.frames ();
+	if (n == 0 || b.sampleRate <= 0)
+		return out;
+	// mono, pre-emphasized so attacks stand out against sustained low end
+	std::vector<float> x (n, 0.f);
+	for (auto& ch : b.channels)
+		for (size_t i = 0; i < n; ++i)
+			x[i] += ch[i];
+	float prev = 0.f;
+	for (size_t i = 0; i < n; ++i)
+	{
+		float v = x[i];
+		x[i] = v - 0.95f * prev;
+		prev = v;
+	}
+	const size_t hop = std::max<size_t> (1, (size_t)std::lround (b.sampleRate * 0.002));
+	size_t blocks = n / hop;
+	std::vector<double> db (blocks);
+	double peakDb = -200;
+	for (size_t k = 0; k < blocks; ++k)
+	{
+		double e = 0;
+		for (size_t i = k * hop; i < (k + 1) * hop; ++i)
+			e += (double)x[i] * x[i];
+		db[k] = 10.0 * std::log10 (e / hop + 1e-20);
+		peakDb = std::max (peakDb, db[k]);
+	}
+	double floorDb = std::max (peakDb - 45.0, -70.0);
+	double threshold = 12.0 - 8.0 * std::clamp (sensitivity, 0.0, 1.0); // dB jump: 12 (0) .. 4 (1)
+	const int lookBack = 15, skip = 2;                                    // level before: 30 ms, ending 4 ms back
+	std::vector<double> rise (blocks, -200);
+	for (size_t k = 0; k < blocks; ++k)
+	{
+		double before = -120; // silence before the start
+		for (int j = (int)k - lookBack; j <= (int)k - skip; ++j)
+			if (j >= 0)
+				before = std::max (before, db[j]);
+		double now = db[k];
+		if (k + 1 < blocks)
+			now = std::max (now, db[k + 1]);
+		if (now > floorDb)
+			rise[k] = now - std::max (before, floorDb - 10.0);
+	}
+	const int localWin = 5; // a peak of the jump within +-10 ms
+	double lastAt = -1e9;
+	for (size_t k = 0; k < blocks; ++k)
+	{
+		if (rise[k] < threshold)
+			continue;
+		bool isPeak = true;
+		for (int j = std::max (0, (int)k - localWin); j <= std::min ((int)blocks - 1, (int)k + localWin) && isPeak; ++j)
+			if (rise[j] > rise[k] || (rise[j] == rise[k] && j < (int)k))
+				isPeak = false;
+		if (!isPeak)
+			continue;
+		// first sample of the attack: from 4 ms before the block, the first sample reaching a fifth of the peak
+		// of the next 10 ms
+		size_t s0 = k * hop >= 2 * hop ? k * hop - 2 * hop : 0;
+		size_t s1 = std::min (n, (k + 1) * hop + (size_t)(b.sampleRate * 0.01));
+		float pk = 0.f;
+		for (size_t i = s0; i < s1; ++i)
+			pk = std::max (pk, std::fabs (x[i]));
+		size_t first = k * hop;
+		for (size_t i = s0; i < s1; ++i)
+			if (std::fabs (x[i]) >= 0.2f * pk)
+			{
+				first = i;
+				break;
+			}
+		double at = first / b.sampleRate;
+		if (at - lastAt < minGap)
+			continue;
+		out.push_back ({at, rise[k]});
+		lastAt = at;
+	}
+	return out;
+}
+
 } // namespace CubaseMcp::Audio

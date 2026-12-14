@@ -656,6 +656,41 @@ def main():
         report(tool("get_inserts", {"track": K}).get("inserts") == [], "inserts removed again")
     step("presets", presets)
 
+    # --- audio quantize: slices at the attacks, moved to the grid ------------------------------------
+    Q = PREFIX + "Quantize"
+
+    def quantize_audio():
+        # 16 percussive hits on eighths at 120 bpm, each off the grid by -25..+30 ms
+        rate, offs = 48000, [18, -12, 25, -20, 8, -15, 30, -5, 12, -22, 20, -10, 15, -18, 6, -25]
+        x = [0.0] * int(rate * 4.4)
+        for i, o in enumerate(offs):
+            t0 = int((i * 0.25 + 0.05 + o / 1000) * rate)
+            for k in range(int(0.15 * rate)):
+                x[t0 + k] += 0.5 * math.exp(-k / (0.03 * rate)) * math.sin(2 * math.pi * 180 * k / rate + 0.3 * math.sin(k * 0.7))
+        path = os.path.join(tempfile.mkdtemp(prefix="cubase-mcp-live-"), "offgrid.wav")
+        with open(path, "wb") as f:
+            data = b"".join(struct.pack("<h", int(max(-1, min(1, v)) * 32000)) for v in x)
+            f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE")
+            f.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16))
+            f.write(b"data" + struct.pack("<I", len(data)) + data)
+        tool("import_audio", {"track_name": Q, "files": [{"path": path, "pos": 21}]})
+        created.append(Q)
+        before = tool("quantize_audio", {"track": Q, "grid": "1/8", "dry_run": True})
+        shifts = [h["shift_ms"] for h in before["hits"]]
+        report(before["onsets"] == 16 and before.get("changed") is False and min(abs(v) for v in shifts) >= 5,
+               "quantize_audio dry_run finds the 16 attacks off the grid", str(shifts[:6]))
+        r = tool("quantize_audio", {"track": Q, "grid": "1/8"})
+        report(r.get("changed") is True and r.get("slices") == 16 and len(r.get("ids", [])) == 16,
+               "quantize_audio slices the event", f"{r.get('slices')} slices")
+        after = tool("quantize_audio", {"track": Q, "grid": "1/8", "dry_run": True})
+        worst = max(abs(h["shift_ms"]) for h in after["hits"]) if after["hits"] else None
+        report(after["onsets"] == 16 and worst is not None and worst <= 1.0,
+               "the attacks are on the grid afterwards", f"{after['onsets']} attacks, worst {worst} ms")
+        tool("undo")
+        again = tool("quantize_audio", {"track": Q, "grid": "1/8", "dry_run": True})
+        report([h["shift_ms"] for h in again["hits"]] == shifts, "undo of quantize_audio")
+    step("quantize_audio", quantize_audio)
+
     # --- commands ---------------------------------------------------------------------------------
     def commands():
         r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})

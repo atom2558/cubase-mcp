@@ -27,6 +27,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`get_controllers`](#get_controllers) | Read MIDI controllers | read-only, idempotent |
 | [`write_controllers`](#write_controllers) | Write MIDI controllers | destructive |
 | [`quantize_notes`](#quantize_notes) | Quantize notes | idempotent |
+| [`quantize_audio`](#quantize_audio) | Quantize audio (slice at attacks) |  |
 | [`humanize_notes`](#humanize_notes) | Humanize notes |  |
 | [`add_track`](#add_track) | Add a track |  |
 | [`update_track`](#update_track) | Rename, move into a folder, or delete a track | destructive |
@@ -216,6 +217,24 @@ Move note starts of a track (optionally only in [from, to) and only some pitches
 | `grid` | string or number |  | default "1/16" |
 | `pitches` | array of ['integer', 'string'] |  | Only these pitches (e.g. the hi-hat) |
 | `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `strength` | number |  | 0-1, default 1 |
+| `swing` | number |  | 0-1, default 0 |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## quantize_audio
+
+**Quantize audio (slice at attacks)**
+
+Tighten the timing of an audio track: finds the attacks (drum hits, picked notes) in what the track plays, cuts its audio events just before each attack and moves the slices towards a grid, like Cubase's slicing at hitpoints plus quantize. grid, strength and swing as in quantize_notes. sensitivity 0-1 (default 0.5; higher finds quieter attacks). Slices never overlap (a slice that a later one moves onto ends there); the gap a slice leaves behind stays silent, as the audio is not stretched; moved slices get 3 ms fades. The audio events are replaced by the slices (new ids). Only [from, to) when given. dry_run: only report the attacks and where they would go (timing analysis). Audio events only (not audio parts). One undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `dry_run` | boolean |  | Only find the attacks and show the moves (default false) |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `grid` | string or number |  | default "1/16" |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `sensitivity` | number |  | 0-1, default 0.5 |
 | `strength` | number |  | 0-1, default 1 |
 | `swing` | number |  | 0-1, default 0 |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |

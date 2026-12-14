@@ -71,6 +71,11 @@ nlohmann::json getControllers (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json writeControllers (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json humanizeNotes (const nlohmann::json& args, const TimeMap& tm);
+/** span (seconds) of an audio track's audio events within [from, to): {from_s, to_s, track} */
+nlohmann::json audioSpan (const nlohmann::json& args, const TimeMap& tm);
+/** slice the audio events of a track just before the given attacks (project seconds, rise dB) and move the slices to
+ *  the grid; one undo step (dry_run: only the plan) */
+nlohmann::json quantizeAudio (const nlohmann::json& args, const TimeMap& tm, const std::vector<std::pair<double, double>>& onsets);
 nlohmann::json getMixer (const nlohmann::json& args);
 nlohmann::json setMixer (const nlohmann::json& args);
 /** Make exactly these tracks audible (solo them, release every other solo) for a render of their part of the mix.
