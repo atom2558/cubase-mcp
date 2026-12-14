@@ -192,6 +192,7 @@ times, because it resets the length.
 | Copy an audio event | `MAudioEvent` primary vtable slot 26 `clone(0)` (copy constructor: same clip, offset, volume, fades, name) → `setStart(ctx(track), t, null)` on the copy → `edit.insert(ctx(track), copy)` → commit |
 | Split an audio event | clone → `setStart`/`setEnd`/clip offset (old offset + distance to the split point)/fade-in 0 directly on the copy → insert; `setFadeOut(0)` and `setEnd(at)` on the original through the edit → commit (one undo step) |
 | Volume / fades / mute | `IAudioEvent2` setters and `setMuted` with the edit → commit |
+| Transpose an audio event | `PAudioPitchCommand(factor, event, context edit target)` appended to the edit like `setVolume` does (see Audio events) → commit |
 | Trim an audio event | new start: `setStart(ctx(track), t, edit)` (moves the event as a whole), then `setEnd` back to the wanted end and `setOffset(old offset + (new start - old start))`, all in one edit; new end only: `setEnd` → commit. Cubase keeps the offset ≥ 0, so a start before the clip's beginning is refused up front |
 | Move a track into a folder | `edit.remove(ctx(old folder or null), track)` + `edit.insert(ctx(new folder or null), track)` of the same object in one edit → commit: the track keeps its parts and its channel (settings, inserts, routing); one undo step |
 | Undo | command `Edit/Undo` |
@@ -249,6 +250,18 @@ so only jumps are written.
 | 9 / 10 | `getFadeIn(ctx)` → seconds / `setFadeIn(ctx, double, edit)` |
 | 11 / 12 | `getFadeOut(ctx)` / `setFadeOut(ctx, double, edit)` |
 | 13 / 14 | fade curve objects |
+
+**Pitch (Transpose / Fine-Tune of the info line) — verified.** One double, the pitch factor, in the event's attribute
+list under the key `PitF` (1.0 = original): factor = 2^((100 · semitones + cents) / 1200). The info line shows the
+nearest semitone and the rest in cents (within ±50). Cubase plays it with real-time pitch shifting, the length stays.
+Read: 0x10011e11c(MAudioEvent*) → double. `IAudioEvent2` has no setter; the info line (MAudioEventController,
+field 0x22879) builds `PAudioPitchCommand` (0x38 bytes, ctor 0x1001469d0(this, event, edit target, d0 factor);
++0x20 edit target, +0x28 event, +0x30 factor). cubase-mcp sets it with the recipe of `IAudioEvent2::setVolume`
+(0x1001202bc), which does the same for the volume: edit target = the MContext's virtual at vtable byte offset 0xd8,
+`new` + command constructor, then 0x1008801c0(edit's CmObject, command) appends it to the IProjectEdit. The change
+is part of the edit's undo step like volume and fades. All of it is found by code: the setVolume body and the
+constructor (its vtable reference) as patterns, the append function through setVolume's call, the 0xd8 from
+setVolume's `ldr`, the size from every `mov w0, #0x38; bl new; ...; bl PAudioPitchCommand`.
 
 **Renders follow some edits one idle pass late.** Cubase derives an audio event's fade data (and applies the undo
 of an event volume) on its next idle pass; an `ExportMix` started right after the edit plays the old state

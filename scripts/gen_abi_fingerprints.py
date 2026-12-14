@@ -126,6 +126,13 @@ FUNCTIONS = [
     # MixConsole: a plug-in dropped on empty space becomes an FX channel. Builds the GAction "AddTrack" /
     # "FX Channel", sets "CreatedByDropOperation" (no Add Track dialog) and interprets it.
     ("AddTrack FX Channel drop", 0x1003a1cf8),
+    # IAudioEvent2::setVolume (body after the -0x40 adjustor): new volume command (MAudioEvent, edit target of
+    # the MContext), appended to the IProjectEdit's CmObject. The same recipe sets the pitch.
+    ("MAudioEvent::setVolume", 0x1001202bc),
+    # PAudioPitchCommand(this, double factor, MAudioEvent*, edit target): the info line's Transpose / Fine-Tune
+    ("PAudioPitchCommand::PAudioPitchCommand", 0x1001469d0),
+    # MAudioEvent's pitch factor ("PitF" attribute, 1.0 = untransposed) -> double
+    ("MAudioEvent::pitchFactor", 0x10011e11c),
 ]
 
 FUNCTION_VIAS = [
@@ -134,6 +141,7 @@ FUNCTION_VIAS = [
     ("GAction::GAction", "AddTrack FX Channel drop", 50, 16),       # (this, category, name)
     ("GAction::setInt", "AddTrack FX Channel drop", 61, 3),         # (this, attribute, int64): add x0, #attrs; b set
     ("GAction::interpret", "AddTrack FX Channel drop", 107, 16),    # (action, 1): dispatch "Interpret"
+    ("ProjectEdit::addCommand", "MAudioEvent::setVolume", 84, 16),  # (edit CmObject, MCommand)
 ]
 
 DATA_REFS = [
@@ -155,6 +163,10 @@ FIELDS = [
     ("ParameterHost::editController", ("PlugIn::parameterHost", 7), 0, 11, 0x28),
     # sizeof (GAction): mov w0, #0xc0; bl operator new, before the constructor call in the drop handler
     ("GAction::size", 0x1003a1d70, 13, 21, 0xc0),
+    # MContext's edit target (virtual, byte offset in the vtable): ldr x8, [x8, #0xd8] in setVolume's command path
+    ("MContext::editTarget", 0x1001203bc, 10, 20, 0xd8),
+    # sizeof (PAudioPitchCommand): mov w0, #0x38; bl operator new; ...; bl PAudioPitchCommand (every caller agrees)
+    ("PAudioPitchCommand::size", 0x10004b860, 0, 7, 0x38),
     # sizeof (MMacroCommand): mov w0, #0x48; bl operator new; mov x19, x0; bl MMacroCommand::MMacroCommand.
     # Hundreds of places allocate it this way; all of them must agree on the size (consensus).
     ("MMacroCommand::size", 0x10006a134, 0, 4, 0x48),
@@ -164,8 +176,9 @@ FIELDS = [
 # and that may occur many times as long as every occurrence decodes the same offset.
 FIELD_CALLS = [
     ("MMacroCommand::size", 3, "MMacroCommand::MMacroCommand"),
+    ("PAudioPitchCommand::size", 6, "PAudioPitchCommand::PAudioPitchCommand"),
 ]
-CONSENSUS = {"MMacroCommand::size"}
+CONSENSUS = {"MMacroCommand::size", "PAudioPitchCommand::size"}
 
 
 def bl_target(img, a):
@@ -219,8 +232,10 @@ def field_matches(img, fp, refs, at, want, calls=(), callee_fps=None):
     """Distinct places where the field pattern (constraints included) occurs, and the offsets decoded there."""
     addr, size, fo = img.text
     # anchor the byte search on a word that has no masked bits
+    # (not the add/ldr after an adrp: its page offset is masked in the window although the word alone looks plain)
     j = next(k for k in range(len(fp)) if k != at and fingerprint_words([fp[k]])[1][0] == 0xffffffff
-             and fingerprint_words([fp[k]])[0][0] == fp[k])
+             and fingerprint_words([fp[k]])[0][0] == fp[k]
+             and not (k > 0 and (fp[k - 1] & 0x9f000000) == 0x90000000))
     needle = struct.pack("<I", fp[j])
     found = {}
     i = img.d.find(needle, fo, fo + size)

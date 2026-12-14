@@ -76,6 +76,20 @@ def expect_lufs(name, want, frm=1, to=3, tol=0.6):
     return report(got is not None and abs(got - want) <= tol, name, f"{got} LUFS (want {want} ± {tol})")
 
 
+def tone_hz(path, frm=0.1, to=0.9):
+    """Frequency of a rendered sine (zero crossings of the left channel between the given fractions)."""
+    import wave
+    with wave.open(path) as w:
+        n, ch, sw, sr = w.getnframes(), w.getnchannels(), w.getsampwidth(), w.getframerate()
+        raw = w.readframes(n)
+    def sample(i):
+        o = i * ch * sw
+        return int.from_bytes(raw[o:o + sw], "little", signed=True)
+    a, b = int(n * frm), int(n * to)
+    ups = sum(1 for i in range(a + 1, b) if sample(i - 1) < 0 <= sample(i))
+    return ups / ((b - a) / sr)
+
+
 def sine_wav(path, seconds=16, rate=48000, freq=1000.0, amp=0.1):
     """Stereo 1 kHz sine, peak -20 dBFS: -20 LUFS integrated."""
     n = seconds * rate
@@ -508,6 +522,20 @@ def main():
         tool("undo", {"steps": 3})
         t = ev()[0]
         report(t["start"] == "1.1.1.0" and t["end"] == "9.1.1.0" and abs(t["clip_offset_s"]) < 1e-3, "undo of the trims", f"{t['start']}-{t['end']}")
+        # pitch: transpose / fine-tune as in the info line (real-time, the length stays)
+        hz = tone_hz(tool("export_mix", {"from": 1, "to": 2})["file"])
+        t = tool("update_events", {"changes": [{"id": e, "transpose": 12}]})["events"][0]
+        hz12 = tone_hz(tool("export_mix", {"from": 1, "to": 2})["file"])
+        report(t.get("transpose") == 12 and abs(hz12 - 2 * hz) < 5 and t["end"] == "9.1.1.0",
+               "update_events transpose +12: an octave up, same length", f"{hz:.1f} -> {hz12:.1f} Hz, {t.get('end')}")
+        t = tool("update_events", {"changes": [{"id": e, "fine_tune": -50}]})["events"][0]
+        hzf = tone_hz(tool("export_mix", {"from": 1, "to": 2})["file"])
+        want = hz * 2 ** ((1200 - 50) / 1200)
+        report(t.get("transpose") == 12 and t.get("fine_tune") == -50 and abs(hzf - want) < 5,
+               "update_events fine_tune -50 keeps the transpose", f"{hzf:.1f} Hz (want {want:.1f})")
+        tool("undo", {"steps": 2})
+        t = ev()[0]
+        report(t.get("transpose") == 0 and t.get("fine_tune") == 0, "undo of the pitch changes", f"{t.get('transpose')} {t.get('fine_tune')}")
     step("audio events", audio_events)
 
     # --- tempo and time signature -----------------------------------------------------------------

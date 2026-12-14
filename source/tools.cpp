@@ -929,12 +929,14 @@ static std::vector<Tool> makeTools ()
 	              [] (const json& a) { return withTimeline (checked (P::setTimeSignature (a, timeMap ()))); }});
 
 	t.push_back ({"update_events",
-	              "Trim, mute, volume and fades of parts and audio events",
+	              "Trim, mute, volume, fades and pitch of parts and audio events",
 	              "Change parts and audio events (ids from project_overview, which also shows these values): start and "
 	              "end trim them (audio events: start and end, the audio stays where it is in the project, so a later "
 	              "start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted "
 	              "(parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio "
-	              "events; length in beats, or seconds as \"1.5s\", 0 removes the fade). All changes are one undo step.",
+	              "events; length in beats, or seconds as \"1.5s\", 0 removes the fade); transpose (semitones, -48..48) and "
+	              "fine_tune (cents, -100..100) of audio events, as in the info line: real-time pitch shift, the length "
+	              "stays (an omitted one of the two keeps its value). All changes are one undo step.",
 	              obj ({{"changes",
 	                     {{"type", "array"},
 	                      {"items",
@@ -944,7 +946,9 @@ static std::vector<Tool> makeTools ()
 	                             {"muted", boolean ("Mute or unmute")},
 	                             {"volume_db", {{"type", {"number", "null"}}, {"description", "Event volume in dB (0 = unchanged level)"}}},
 	                             {"fade_in", {{"type", {"number", "string"}}, {"description", "Fade-in length: beats, or \"1.5s\""}}},
-	                             {"fade_out", {{"type", {"number", "string"}}, {"description", "Fade-out length: beats, or \"1.5s\""}}}},
+	                             {"fade_out", {{"type", {"number", "string"}}, {"description", "Fade-out length: beats, or \"1.5s\""}}},
+	                             {"transpose", integer ("Audio event pitch in semitones (-48..48, 0 = original)")},
+	                             {"fine_tune", integer ("Audio event fine tuning in cents (-100..100)")}},
 	                            {"id"})}}}},
 	                   {"changes"}),
 	              {false, true, false},

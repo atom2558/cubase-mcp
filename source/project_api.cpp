@@ -557,6 +557,8 @@ struct Session
 	static double end (FUnknown* po, FUnknown* ctx) { return vcall<double> (po, Slot::End, ctx); }
 };
 
+void* objectTop (FUnknown* iface); // most derived object of an interface pointer (below)
+
 /** one Cubase undo step */
 struct Edit
 {
@@ -595,6 +597,33 @@ struct Edit
 	{
 		auto u = utf16 (n);
 		vcall<int32> (po, Slot::SetName, ctx, u.c_str (), e);
+		++changes;
+	}
+	/** Pitch of an audio event as the info line sets it (Transpose / Fine-Tune): IAudioEvent2 has no setter,
+	 *  so this follows IAudioEvent2::setVolume's own recipe with the pitch command: PAudioPitchCommand
+	 *  (factor, MAudioEvent, the context's edit target) appended to this edit (docs/internals.md). */
+	void setPitch (FUnknown* ae, FUnknown* ctx, double factor)
+	{
+		using Ctor = void* (*) (void* self, void* event, void* target, double factor);
+		using Add = void (*) (void* edit, void* command);
+		using Target = void* (*) (void* context);
+		auto ctor = (Ctor)Abi::function ("PAudioPitchCommand::PAudioPitchCommand");
+		auto add = (Add)Abi::function ("ProjectEdit::addCommand");
+		size_t size = Abi::field ("PAudioPitchCommand::size");
+		size_t slot = Abi::field ("MContext::editTarget");
+		void* event = objectTop (ae);
+		void* context = objectTop (ctx);
+		void* edit = objectTop (e);
+		if (Introspect::className (event).find ("AudioEvent") == std::string::npos ||
+		    Introspect::className (context).find ("Context") == std::string::npos)
+			throw std::runtime_error ("internal: unexpected objects for the pitch command");
+		void** vt = *(void***)context;
+		void* target = ((Target)vt[slot / sizeof (void*)]) (context);
+		if (!target)
+			throw std::runtime_error ("internal: the event has no edit target");
+		void* cmd = ::operator new (size);
+		ctor (cmd, event, target, factor);
+		add (edit, cmd);
 		++changes;
 	}
 	void setBpm (FUnknown* to, FUnknown* ctx, double bpm) { check (vcall<int32> (to, MusicSlot::SetBpm, ctx, e, (float)bpm), "tempo"); }
@@ -697,6 +726,20 @@ json noteJson (Session& s, FUnknown* npo, const NoteData& d, const TimeMap& tm, 
 	        {"channel", d.channel + 1}};
 }
 
+/** Transpose (semitones) and fine-tune (cents) of an audio event, from its pitch factor
+ *  2^((100 * semitones + cents) / 1200); the semitones are the nearest, cents within +-50 as in the info line. */
+std::pair<int, int> pitchOf (FUnknown* ae)
+{
+	using Get = double (*) (void* event);
+	double f = ((Get)Abi::function ("MAudioEvent::pitchFactor")) (objectTop (ae));
+	if (!(f > 0))
+		f = 1.0;
+	double total = 1200.0 * std::log2 (f);
+	int semi = (int)std::lround (total / 100.0);
+	int cents = (int)std::lround (total - 100.0 * semi);
+	return {semi, cents};
+}
+
 json partJson (Session& s, Node& p, FUnknown* trackCtx, const TimeMap& tm)
 {
 	double a = Session::start (p.po, trackCtx), b = Session::end (p.po, trackCtx);
@@ -724,6 +767,16 @@ json partJson (Session& s, Node& p, FUnknown* trackCtx, const TimeMap& tm)
 		j["fade_in_s"] = r3 (vcall<double> (ae, AudioSlot::FadeIn, trackCtx));
 		j["fade_out_s"] = r3 (vcall<double> (ae, AudioSlot::FadeOut, trackCtx));
 		j["clip_offset_s"] = r3 (std::max (0.0, vcall<double> (p.po, Slot::Offset, trackCtx)));
+		try
+		{
+			auto [semi, cents] = pitchOf (ae);
+			j["transpose"] = semi;
+			j["fine_tune"] = cents;
+		}
+		catch (const std::exception&)
+		{
+			// pitch not readable in this Cubase build: the rest of the event stays available
+		}
 	}
 	(void)s;
 	return j;
@@ -1987,7 +2040,7 @@ json updateEvents (const json& changes, const TimeMap& tm)
 			Node* t = nullptr;
 			Node& p = eventNode (s, c.value ("id", ""), t);
 			bool audio = qiNoRef (p.po, kAudioEvent2IID) != nullptr;
-			for (auto k : {"volume_db", "fade_in", "fade_out"})
+			for (auto k : {"volume_db", "fade_in", "fade_out", "transpose", "fine_tune"})
 				if (c.contains (k) && !audio)
 					throw std::runtime_error (std::string (k) + " applies to audio events; '" + c.value ("id", "") + "' is a MIDI part");
 			us.push_back ({&p, t, &c});
@@ -2044,6 +2097,19 @@ json updateEvents (const json& changes, const TimeMap& tm)
 			double curIn = ae ? vcall<double> (ae, AudioSlot::FadeIn, tctx) : 0, curOut = ae ? vcall<double> (ae, AudioSlot::FadeOut, tctx) : 0;
 			if ((fi >= 0 ? fi : curIn) + (fo >= 0 ? fo : curOut) > (b - a) + 1e-6)
 				throw std::runtime_error ("fade-in and fade-out together are longer than '" + c.value ("id", "") + "'");
+			if (c.contains ("transpose") || c.contains ("fine_tune"))
+			{
+				auto [semi, cents] = pitchOf (ae);
+				if (c.contains ("transpose"))
+					semi = c["transpose"].get<int> ();
+				if (c.contains ("fine_tune"))
+					cents = c["fine_tune"].get<int> ();
+				if (semi < -48 || semi > 48)
+					throw std::runtime_error ("transpose: -48..48 semitones");
+				if (cents < -100 || cents > 100)
+					throw std::runtime_error ("fine_tune: -100..100 cents");
+				e.setPitch (ae, tctx, std::pow (2.0, (100.0 * semi + cents) / 1200.0));
+			}
 			if (fi >= 0)
 				e.setFadeIn (ae, tctx, fi);
 			if (fo >= 0)
