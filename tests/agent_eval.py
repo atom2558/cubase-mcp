@@ -242,7 +242,7 @@ def t_loudness():
 
     def check(answer):
         want = tool("analyze_audio", {"from": 1, "to": 3, "tracks": [P + "Tone"], "timeline": "none"})["loudness"]["integrated_lufs"]
-        nums = [float(x) for x in __import__("re").findall(r"-\d+(?:[.,]\d+)?", (answer or "").replace(",", "."))]
+        nums = [float(x) for x in __import__("re").findall(r"-\d+(?:[.,]\d+)?", (answer or "").replace(",", ".").replace("\u2212", "-").replace("\u2013", "-"))]
         return any(abs(n - want) <= 1.0 for n in nums), f"answer {answer!r}, measured {want}"
     return Task("loudness",
                 "Wie laut ist die Spur 'EV Tone' in Takt 1 bis 3 (integrierte Lautheit in LUFS)? Antworte mit der Zahl.",
@@ -276,9 +276,11 @@ def t_automation():
 
     def check(_):
         pts = tool("get_automation", {"track": P + "Swell", "param": "volume"}).get("points", [])
-        vals = [p["value"] for p in pts]
+        def db(v):  # silence comes as null or "-inf"
+            return -1e9 if v is None or (isinstance(v, str) and "inf" in v) else float(v)
+        vals = [db(p["value"]) for p in pts]
         first = vals[0] if vals else None
-        ok = len(vals) >= 2 and (first is None or first <= -40) and vals[-1] is not None and abs(vals[-1]) <= 0.5
+        ok = len(vals) >= 2 and first <= -40 and abs(vals[-1]) <= 0.5
         return ok, f"{len(vals)} points, first {first}, last {vals[-1] if vals else None}"
     return Task("automation",
                 "Schreib auf 'EV Swell' eine Lautstärke-Automation: Einblenden von ganz leise auf 0 dB über Takt 1 bis 3.",
@@ -308,9 +310,229 @@ def t_humanize_check():
                 setup, check)
 
 
+# --- multi-step tasks: several tools, reading before writing, checking by ear ------------------------
+def beats(pos):
+    """"bar.beat.sixteenth.tick" in 4/4 -> beats from the project start"""
+    b, bt, sx, tk = (int(x) for x in pos.split("."))
+    return (b - 1) * 4 + (bt - 1) + (sx - 1) / 4 + tk / 480
+
+
+def abs_notes(track):
+    return sorted(((round(beats(n["pos"]), 3), n["pitch"], n["velocity"]) for n in notes_of(track)))
+
+
+def markers():
+    return {m["name"]: m for m in tool("get_markers").get("markers", [])}
+
+
+def drop_markers(*names):
+    ids = [m["id"] for m in tool("get_markers").get("markers", []) if m["name"] in names]
+    if ids:
+        tool("write_markers", {"delete": ids})
+
+
+def track_lufs(track, frm=1, to=3):
+    r = tool("analyze_audio", {"from": frm, "to": to, "tracks": [track], "timeline": "none"})
+    return None if r.get("silent") else r["loudness"]["integrated_lufs"]
+
+
+def tone(path, freq, amp, seconds=8, rate=48000):
+    wav(path, [amp * math.sin(2 * math.pi * freq * i / rate) for i in range(seconds * rate)], rate)
+
+
+MELODY = [(0, 64), (1, 67), (2, 69), (3, 67), (4, 65), (5, 64), (6, 62), (7, 60), (8, 64), (9, 64), (10, 65), (11, 67),
+          (12, 69), (13, 67), (14, 65), (15, 64)]
+BASSLINE = [(b * 2, p) for b, p in enumerate([36, 36, 41, 41, 43, 43, 36, 36])]
+
+
+def t_chorus():
+    def setup():
+        midi_track(P + "Melody", [{"pitch": p, "start": b, "length": 1} for b, p in MELODY])
+        midi_track(P + "Bassline", [{"pitch": p, "start": b, "length": 2} for b, p in BASSLINE])
+        tool("write_markers", {"add": [{"name": "Verse", "pos": 1, "end": 5}]})
+
+    def check(_):
+        mel, bas = abs_notes(P + "Melody"), abs_notes(P + "Bassline")
+        verse_m = [(b, p) for b, p, _ in mel if b < 16]
+        chorus_m = [(b - 32, p - 5) for b, p, _ in mel if 32 <= b < 48]
+        chorus_b = [(b - 32, p) for b, p, _ in bas if 32 <= b < 48]
+        m = markers().get("Chorus", {})
+        ok = (verse_m == MELODY and chorus_m == MELODY and chorus_b == BASSLINE and m.get("pos") == "9.1.1.0"
+              and m.get("end") == "13.1.1.0" and m.get("type") == "cycle")
+        return ok, f"verse ok {verse_m == MELODY}, chorus melody ok {chorus_m == MELODY}, bass ok {chorus_b == BASSLINE}, marker {m.get('pos')}-{m.get('end')}"
+
+    def cleanup():
+        drop_markers("Verse", "Chorus")
+    return Task("chorus",
+                "Bau aus dem Verse (Cycle-Marker 'Verse') einen Refrain ab Takt 9: kopier Melodie ('EV Melody') und Bass "
+                "('EV Bassline') dorthin, setz die Melodie im Refrain eine Quarte höher und leg einen Cycle-Marker "
+                "'Chorus' über Takt 9 bis 13.", setup, check, cleanup)
+
+
+def t_cut_intro():
+    def setup():
+        midi_track(P + "Song", [{"pitch": 48, "start": b, "length": 1} for b in range(8)]
+                   + [{"pitch": 60, "start": 8 + b, "length": 1} for b in range(16)])
+        tool("write_markers", {"add": [{"name": "Intro", "pos": 1, "end": 3}, {"name": "Verse", "pos": 3, "end": 7}]})
+
+    def check(_):
+        ns = abs_notes(P + "Song")
+        verse = [b for b, p, _ in ns if p == 60]
+        m = markers()
+        ok = (not any(p == 48 for _, p, _ in ns) and verse == [float(b) for b in range(16)]
+              and m.get("Verse", {}).get("pos") == "1.1.1.0" and m.get("Verse", {}).get("end") == "5.1.1.0")
+        return ok, f"intro notes {sum(1 for _, p, _ in ns if p == 48)}, verse starts {verse[:3]}..., Verse marker {m.get('Verse', {}).get('pos')}"
+
+    def cleanup():
+        drop_markers("Intro", "Verse")
+    return Task("cut_intro", "Streich das Intro (Cycle-Marker 'Intro') komplett aus dem Song, so dass der Verse direkt bei "
+                "Takt 1 beginnt und nichts dahinter eine Lücke hat.", setup, check, cleanup)
+
+
+def t_bass_kick():
+    kicks = [0, 0.75, 1.5, 2.5, 4, 4.75, 5.5, 6.5, 7.25]
+
+    def setup():
+        midi_track(P + "Kick", [{"pitch": 36, "start": k, "length": 0.25, "velocity": 110} for k in kicks])
+        midi_track(P + "Bass", [])
+
+    def check(_):
+        ns = abs_notes(P + "Bass")
+        starts = sorted({b for b, _, _ in ns})
+        return starts == kicks and all(p % 12 == 4 for _, p, _ in ns), f"bass starts {starts}, pitches {sorted({p for _, p, _ in ns})}"
+    return Task("bass_kick", "Schreib auf 'EV Bass' für Takt 1-2 eine Basslinie auf dem Grundton E, die rhythmisch genau den "
+                "Kicks auf 'EV Kick' folgt (jede Kick ein Basston, sonst keine).", setup, check)
+
+
+def t_wrong_notes():
+    played = [(0, 60), (1, 62), (2, 66), (3, 67), (4, 69), (5, 61), (6, 64), (7, 68), (8, 65), (9, 67), (10, 70), (11, 72)]
+
+    def setup():
+        midi_track(P + "Tune", [{"pitch": p, "start": b, "length": 1} for b, p in played])
+
+    def check(_):
+        ns = abs_notes(P + "Tune")
+        scale = {0, 2, 4, 5, 7, 9, 11}
+        ok = ([b for b, _, _ in ns] == [float(b) for b, _ in played] and all(p % 12 in scale for _, p, _ in ns)
+              and all(abs(q - p) <= 1 for (_, p), (_, q, _) in zip(played, ns)))
+        return ok, f"pitches {[p for _, p, _ in ns]}"
+    return Task("wrong_notes", "Die Melodie auf 'EV Tune' soll in C-Dur sein, aber ein paar Töne passen nicht. Korrigier "
+                "sie auf den nächstliegenden Ton der Tonleiter, Rhythmus und alle anderen Töne bleiben.", setup, check)
+
+
+def t_fill():
+    def setup():
+        beat = []
+        for bar in range(4):
+            for q in range(4):
+                beat.append({"pitch": 36 if q % 2 == 0 else 38, "start": bar * 4 + q, "length": 0.25, "velocity": 100})
+            for e in range(8):
+                beat.append({"pitch": 42, "start": bar * 4 + e / 2, "length": 0.25, "velocity": 80})
+        midi_track(P + "Drums", beat)
+
+    def check(_):
+        ns = abs_notes(P + "Drums")
+        first = [n for n in ns if n[0] < 12]
+        bar4 = [n for n in ns if 12 <= n[0] < 16]
+        snare = sorted((b, v) for b, p, v in bar4 if p in (38, 40))
+        sixteenths = all(abs(b * 4 - round(b * 4)) < 1e-6 for b, _ in snare)
+        cresc = len(snare) >= 12 and snare[-1][1] - snare[0][1] >= 15
+        ok = len(first) == 36 and sixteenths and cresc and not any(p == 42 for _, p, _ in bar4)
+        return ok, f"bars 1-3: {len(first)} notes, bar 4 snares {len(snare)} vel {snare[0][1] if snare else None}->{snare[-1][1] if snare else None}, hats in bar 4 {sum(1 for _, p, _ in bar4 if p == 42)}"
+    return Task("fill", "Ersetz auf 'EV Drums' den Beat in Takt 4 durch einen Snare-Fill in Sechzehnteln mit Crescendo. "
+                "Takt 1-3 bleiben, wie sie sind.", setup, check)
+
+
+def t_sidechain():
+    def setup():
+        midi_track(P + "Kick", [{"pitch": 36, "start": b, "length": 0.25} for b in range(8)])
+        midi_track(P + "Pad", [{"pitch": 60, "start": 0, "length": 8}])
+
+    def check(_):
+        found = []
+        for i in tool("get_inserts", {"track": P + "Pad"}).get("inserts", []):
+            sc = i.get("sidechain", {})
+            found.append((i["plugin"], sc.get("active"), [x["track"] for x in sc.get("sources", [])]))
+        for mod in tool("get_channel_strip", {"track": P + "Pad", "params": False}).get("modules", []):
+            sc = mod.get("sidechain") or {}
+            found.append((f"strip {mod.get('kind')}", sc.get("active"), [x["track"] for x in sc.get("sources", [])]))
+        ok = any(active and P + "Kick" in srcs for _, active, srcs in found)
+        return ok, str([f for f in found if f[1] is not None])
+
+    def cleanup():
+        for i in tool("get_inserts", {"track": P + "Pad"}).get("inserts", []):
+            if i.get("sidechain", {}).get("active"):
+                tool("set_sidechain", {"track": P + "Pad", "slot": i["slot"], "active": False})
+    return Task("sidechain", "Lass 'EV Pad' zum Kick pumpen: ein Kompressor auf dem Pad, dessen Sidechain von 'EV Kick' "
+                "gespeist wird.", setup, check, cleanup)
+
+
+def t_low_cut():
+    def setup():
+        midi_track(P + "Vocal", [])
+
+    def check(_):
+        eq = tool("get_channel_strip", {"track": P + "Vocal", "params": False})["eq"]
+        cut = [b for b in eq["bands"] if b["on"] and ("high pass" in b["type"].lower() or "low cut" in b["type"].lower())
+               and 60 <= b["freq_hz"] <= 160]
+        ins = [i["plugin"] for i in tool("get_inserts", {"track": P + "Vocal"}).get("inserts", [])]
+        return bool(cut) and not eq.get("bypass"), f"EQ bands on {[(b['type'], b['freq_hz']) for b in eq['bands'] if b['on']]}, inserts {ins}"
+    return Task("low_cut", "Auf 'EV Vocal' ist zu viel Tiefbass. Schneid mit dem Kanal-EQ alles unter etwa 100 Hz weg.",
+                setup, check)
+
+
+def t_balance():
+    loud, soft = os.path.join(TMP, "loud.wav"), os.path.join(TMP, "soft.wav")
+
+    def setup():
+        tone(loud, 440, 0.5)
+        tone(soft, 660, 0.05)
+        tool("import_audio", {"track_name": P + "Loud", "files": [{"path": loud, "pos": 1}]})
+        tool("import_audio", {"track_name": P + "Soft", "files": [{"path": soft, "pos": 1}]})
+
+    def check(_):
+        a, b = track_lufs(P + "Loud"), track_lufs(P + "Soft")
+        return a is not None and b is not None and abs(a - b) <= 1.0, f"Loud {a} LUFS, Soft {b} LUFS"
+    return Task("balance", "'EV Loud' und 'EV Soft' sollen in Takt 1-3 gleich laut sein (auf 1 LU genau). Gleich sie mit "
+                "den Kanalfadern an und prüf das Ergebnis durch Messen.", setup, check)
+
+
+def t_louder():
+    path = os.path.join(TMP, "gtr.wav")
+
+    def setup():
+        sine(path)
+        tool("import_audio", {"track_name": P + "Gtr", "files": [{"path": path, "pos": 1}]})
+
+    def check(answer):
+        after = track_lufs(P + "Gtr")
+        nums = [float(x) for x in __import__("re").findall(r"-\d+(?:\.\d+)?", (answer or "").replace(",", ".").replace("\u2212", "-").replace("\u2013", "-"))]
+        ok = after is not None and abs(after - (-23.2 + 4)) <= 0.6 and any(abs(n + 23.2) <= 0.6 for n in nums) \
+            and any(abs(n - after) <= 0.6 for n in nums)
+        return ok, f"after {after} LUFS, numbers in the answer {nums[:6]}"
+    return Task("louder", "Mach 'EV Gtr' 4 dB lauter. Miss die Lautheit von Takt 1-3 vorher und nachher und nenn mir beide Werte.",
+                setup, check)
+
+
+def t_extend_verse():
+    def setup():
+        midi_track(P + "Verse", [{"pitch": p, "start": b, "length": 1} for b, p in MELODY[:8]])
+        midi_track(P + "Next", [{"pitch": 72, "start": 8 + b, "length": 1} for b in range(4)])
+
+    def check(_):
+        v, n = abs_notes(P + "Verse"), abs_notes(P + "Next")
+        first = [(b, p) for b, p, _ in v]
+        want = MELODY[:8] + [(b + 8, p) for b, p in MELODY[:8]]
+        nxt = [b for b, _, _ in n]
+        return first == want and nxt == [16.0, 17.0, 18.0, 19.0], f"verse {len(first)} notes ok {first == want}, next starts {nxt}"
+    return Task("extend_verse", "Der Verse auf 'EV Verse' (Takt 1-2) soll doppelt so lang sein: wiederhol ihn direkt "
+                "dahinter. Was danach kommt (auf 'EV Next' ab Takt 3) muss entsprechend nach hinten rutschen.", setup, check)
+
+
 TASKS = [t() for t in (t_quantize_midi, t_transpose, t_drum_beat, t_mixer, t_insert, t_tempo, t_markers, t_velocity,
                        t_delete_high, t_quantize_audio, t_loudness, t_duplicate, t_rename, t_automation, t_preset,
-                       t_humanize_check)]
+                       t_humanize_check, t_chorus, t_cut_intro, t_bass_kick, t_wrong_notes, t_fill, t_sidechain,
+                       t_low_cut, t_balance, t_louder, t_extend_verse)]
 
 
 # --- running one task through Claude Code ------------------------------------------------------------

@@ -1,6 +1,6 @@
 # Agent evaluation
 
-`tests/agent_eval.py` hands 16 musician requests to Claude Code (print mode, only the cubase-mcp tools) and
+`tests/agent_eval.py` hands 26 musician requests (16 single-step, 10 multi-step) to Claude Code (print mode, only the cubase-mcp tools) and
 checks the outcome in Cubase. Results are single runs; repeat with `--runs` before drawing fine conclusions.
 
 ## 2026-12-14, Claude Sonnet, cubase-mcp 0.6.0
@@ -21,3 +21,30 @@ What run 1 showed:
 
 Every task starts with about 23k input tokens per turn (Claude Code's system prompt plus the tool list); the
 tool list itself is about 14k tokens.
+
+## 2026-12-14, Claude Sonnet, 26 tasks × 2 runs (10 new multi-step tasks)
+
+The multi-step tasks: build a chorus from the verse (copy two tracks, transpose the melody a fourth, add a cycle
+marker), cut the intro and close the gap, write a bass that follows the kick, fix off-key notes to C major, replace
+bar 4 with a snare fill with crescendo, side-chain a compressor on a pad to the kick, low cut with the channel EQ,
+level two tracks to the same loudness by measuring, make a track 4 dB louder and report before/after, double the
+verse and move what follows.
+
+| | Solved | Tool calls | Calls per task | Tool errors | Cost |
+|---|---|---|---|---|---|
+| 52 runs | 52/52 (3 failures were mistakes in the checks, fixed and re-run 4/4) | 193 | 3.7 | 0 | $1.83 + $0.14 |
+
+The multi-step tasks took 3–9 calls (chorus 7–8, cut_intro 7–8, sidechain 9, extend_verse 9): agents read first
+(project_overview, get_markers, get_notes), edit, and often verify by reading or rendering again (balance and
+louder measure before and after; sidechain also tuned the compressor and rendered). No tool was called with
+invalid arguments in any run.
+
+Writing the multi-step tasks (solving each with the tools by hand to test its check) found two server bugs:
+
+- `edit_time` insert moved everything by the range's end position instead of its length (Cubase's insertTime
+  takes position and length); it was only right at the project start. Fixed; the live suite now checks insert,
+  delete and clear away from the start.
+- Tools with a `section` parameter still required `from`/`to` in their schema, so `section` alone was refused.
+  Fixed: the schema no longer requires the range, the server asks for the range or a section.
+
+Checks must accept typographic minus signs ("−23,2 LUFS") and "-inf" automation values: the agents use both.
