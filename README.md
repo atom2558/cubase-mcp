@@ -37,15 +37,15 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `get_automation`, `write_automation` | Read and write volume, pan and mute automation (read switched on) |
 | `get_markers`, `write_markers` | Markers and cycle markers (song sections) |
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
-| `edit_arrangement` | Move, copy, duplicate, split or delete MIDI parts and audio events |
-| `update_events` | Trim parts and audio events; mute; volume, fade-in/out, pitch (transpose, fine-tune) and realtime time stretch of audio events |
+| `create_part`, `edit_arrangement` | Create empty (named) MIDI parts; move, copy, duplicate, split or delete MIDI parts and audio events |
+| `update_events` | Rename and trim parts and audio events; mute; volume, fade-in/out, pitch (transpose, fine-tune) and realtime time stretch of audio events |
 | `set_tempo`, `set_time_signature` | Tempo of the song or a section; time signature changes |
 | `get_channel_strip`, `set_channel_eq`, `set_channel_strip` | Channel EQ, gate, compressor, saturation, limiter |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |
 | `export_mix` | Render a range of the mix (or of some tracks: a stem) to a file to listen to |
 | `analyze_audio` | Render and measure a range: loudness (LUFS, range), true peak, RMS, frequency bands, stereo image, per-bar timeline; A/B comparison with an earlier render |
 | `compare_tracks` | Render each of several tracks alone and compare them per frequency band: who leads which band, where tracks mask each other |
-| `locators`, `transport` | Locators, play/stop/record/cycle |
+| `locators`, `transport` | Locators; play/stop/record/cycle; read and move the project cursor |
 | `get_chords_and_keys` | Chord track and key signature events |
 | `undo` | Undo or redo edit steps |
 | `run_command`, `list_commands` | Any Cubase command from the Key Commands catalogue (quantize, split, …) |

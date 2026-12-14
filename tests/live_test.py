@@ -467,6 +467,19 @@ def main():
         report([(q["start"], q["end"]) for q in parts()][-1] == ("9.1.1.0", "10.1.1.0"), "undo of split restores the part")
         x = tool("edit_arrangement", {"op": "delete", "ids": [q["id"] for q in parts()[1:]]})
         report(len(x.get("deleted", [])) == 3 and len(parts()) == 1, "edit_arrangement delete")
+        # empty part with a name, rename, overlap refused
+        cp = tool("create_part", {"track": R, "start": 12, "end": 14, "name": "Intro"})
+        report(cp.get("name") == "Intro" and cp.get("start") == "12.1.1.0" and cp.get("end") == "14.1.1.0" and cp.get("notes") == 0,
+               "create_part: empty, named", str(cp))
+        try:
+            tool("create_part", {"track": R, "start": 13})
+            report(False, "create_part refuses an overlap")
+        except ToolError as e:
+            report("already covers" in str(e), "create_part refuses an overlap", str(e)[:80])
+        u = tool("update_events", {"changes": [{"id": cp["id"], "name": "Verse"}]})["events"][0]
+        report(u.get("name") == "Verse", "update_events renames a part", str(u.get("name")))
+        tool("undo", {"steps": 2})
+        report(len(parts()) == 1, "undo removes the created part")
     step("arrangement", arrangement)
 
     # --- audio events: volume, fades, mute, split, copy --------------------------------------------
@@ -584,6 +597,21 @@ def main():
         tool("undo")
         report(len(tool("project_overview")["time_signature"]) == 1, "undo of set_time_signature")
     step("tempo", tempo)
+
+    # --- transport: the project cursor ------------------------------------------------------------
+    def cursor():
+        before = tool("locators")
+        tool("locators", {"left": 3, "right": 7})
+        r = tool("transport", {"action": "locate", "at": "9.3.1.0"})
+        report(r.get("position") == "9.3.1.0", "transport locate", str(r.get("position")))
+        r = tool("transport", {"action": "position"})
+        report(r.get("position") == "9.3.1.0", "transport position reads the cursor", str(r.get("position")))
+        l = tool("locators")
+        report((l["left"], l["right"]) == ("3.1.1.0", "7.1.1.0"), "locate leaves the locators alone", f"{l['left']}-{l['right']}")
+        tool("transport", {"action": "locate", "at": 1})
+        if before["right_s"] > before["left_s"]:
+            tool("locators", {"left": before["left"], "right": before["right"]})
+    step("cursor", cursor)
 
     # --- commands ---------------------------------------------------------------------------------
     def commands():

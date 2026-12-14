@@ -451,6 +451,15 @@ static std::vector<Tool> makeTools ()
 	              }});
 
 	// --- MIDI editing --------------------------------------------------
+	t.push_back ({"create_part",
+	              "Create an empty MIDI part",
+	              "Create an empty MIDI part on a MIDI or instrument track from 'start' to 'end' (default: one bar), "
+	              "optionally named. Refused where a part already is. One undo step. write_notes fills it (or creates "
+	              "a part by itself).",
+	              obj ({{"track", kTrack}, {"start", kPos}, {"end", kPos}, {"name", str ("Name of the part")}}, {"track", "start"}),
+	              {false, false, false},
+	              [] (const json& a) { return checked (P::createPart (a, timeMap ())); }});
+
 	t.push_back (
 	    {"write_notes",
 	     "Write MIDI notes",
@@ -929,8 +938,8 @@ static std::vector<Tool> makeTools ()
 	              [] (const json& a) { return withTimeline (checked (P::setTimeSignature (a, timeMap ()))); }});
 
 	t.push_back ({"update_events",
-	              "Trim, mute, volume, fades, pitch and time stretch of parts and audio events",
-	              "Change parts and audio events (ids from project_overview, which also shows these values): start and "
+	              "Rename, trim, mute, volume, fades, pitch and time stretch of parts and audio events",
+	              "Change parts and audio events (ids from project_overview, which also shows these values): name; start and "
 	              "end trim them (audio events: start and end, the audio stays where it is in the project, so a later "
 	              "start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted "
 	              "(parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio "
@@ -951,6 +960,7 @@ static std::vector<Tool> makeTools ()
 	                             {"fade_in", {{"type", {"number", "string"}}, {"description", "Fade-in length: beats, or \"1.5s\""}}},
 	                             {"fade_out", {{"type", {"number", "string"}}, {"description", "Fade-out length: beats, or \"1.5s\""}}},
 	                             {"transpose", integer ("Audio event pitch in semitones (-48..48, 0 = original)")},
+	                             {"name", str ("New name of the part / audio event")},
 	                             {"fine_tune", integer ("Audio event fine tuning in cents (-100..100)")},
 	                             {"stretch", {{"type", "number"}, {"description", "Audio event time stretch factor (0.1..10, 1 = original speed)"}}}},
 	                            {"id"})}}}},
@@ -1228,19 +1238,60 @@ static std::vector<Tool> makeTools ()
 	              }});
 
 	t.push_back ({"transport",
-	              "Transport",
-	              "Start or stop playback, switch recording or cycle on or off.",
-	              obj ({{"action", oneOf ({"play", "stop", "record", "cycle"}, "What to do")},
-	                    {"state", boolean ("For record/cycle: on (default) or off")}},
+	              "Transport and play position",
+	              "Start or stop playback, switch recording or cycle on or off, move the project cursor (locate: to 'at'), "
+	              "or just read where the cursor is (position). Every answer includes the cursor position. The locators are "
+	              "left as they were.",
+	              obj ({{"action", oneOf ({"play", "stop", "record", "cycle", "locate", "position"}, "What to do")},
+	                    {"state", boolean ("For record/cycle: on (default) or off")},
+	                    {"at", kPos}},
 	                   {"action"}),
 	              {false, false, false},
 	              [] (const json& a) {
 		              std::string act = a.value ("action", "");
 		              static const std::map<std::string, std::string> m = {{"play", "Start"}, {"stop", "Stop"}, {"record", "Record"}, {"cycle", "Cycle"}};
-		              if (!m.count (act))
-			              throw std::runtime_error ("action must be play, stop, record or cycle");
-		              cubase ({{"command", "Transport"}, {"action", m.at (act)}, {"state", a.value ("state", true)}});
-		              return json {{"action", act}, {"done", true}};
+		              auto tm = timeMap ();
+		              // The cursor is read and set through the left locator (Transport commands 'Set Left Locator' and
+		              // 'To Left Locator'); the locators are restored afterwards.
+		              auto run = [] (const char* name) {
+			              auto r = Introspect::command ("Transport", name, false);
+			              if (r.contains ("error") || (r.contains ("executed") && !r["executed"].get<bool> ()))
+				              throw std::runtime_error (std::string ("Cubase did not run Transport/") + name);
+		              };
+		              auto g = cubase ({{"command", "Locators"}, {"action", "Get"}});
+		              double l0 = g.value ("left_locator_time", 0.0), r0 = g.value ("right_locator_time", 0.0);
+		              auto restore = [&] {
+			              cubase ({{"command", "Locators"}, {"action", "Set"}, {"left_locator_time", l0}, {"right_locator_time", r0}});
+		              };
+		              double pos = 0;
+		              try
+		              {
+			              if (act == "locate")
+			              {
+				              if (!a.contains ("at"))
+					              throw std::runtime_error ("locate needs 'at'");
+				              double at = tm.parsePosition (a["at"]);
+				              if (at < 0)
+					              throw std::runtime_error ("'at' is before the project start");
+				              cubase ({{"command", "Locators"}, {"action", "Set"}, {"left_locator_time", at}, {"right_locator_time", std::max (r0, at)}});
+				              run ("To Left Locator");
+			              }
+			              else if (act != "position")
+			              {
+				              if (!m.count (act))
+					              throw std::runtime_error ("action must be play, stop, record, cycle, locate or position");
+				              cubase ({{"command", "Transport"}, {"action", m.at (act)}, {"state", a.value ("state", true)}});
+			              }
+			              run ("Set Left Locator");
+			              pos = cubase ({{"command", "Locators"}, {"action", "Get"}}).value ("left_locator_time", 0.0);
+		              }
+		              catch (...)
+		              {
+			              restore ();
+			              throw;
+		              }
+		              restore ();
+		              return json {{"action", act}, {"done", true}, {"position", tm.format (pos)}, {"position_s", pos}};
 	              }});
 
 	// --- Cubase commands -----------------------------------------------

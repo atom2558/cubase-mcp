@@ -771,6 +771,7 @@ json partJson (Session& s, Node& p, FUnknown* trackCtx, const TimeMap& tm)
 			j["controller_events"] = other;
 	}
 	j["muted"] = (vcall<int32> (p.po, Slot::IsMuted) & 1) != 0;
+	j["name"] = Session::name (p.po);
 	if (auto ae = qiNoRef (p.po, kAudioEvent2IID))
 	{
 		auto r3 = [] (double x) { return std::round (x * 1000) / 1000; };
@@ -1015,6 +1016,43 @@ json getNotes (const json& args, const TimeMap& tm)
 		             {"anchor", args.contains ("from") ? tm.format (from) : "1.1.1.0"},
 		             {"note_count", total},
 		             {"parts", parts}};
+	});
+}
+
+namespace {
+FUnknown* newPart (Session& s, Edit& e, Node& t, double a, double b);
+}
+
+json createPart (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		requireMidiTrack (t);
+		double a = tm.parsePosition (args.value ("start", json (1)));
+		double b = args.contains ("end") ? tm.parsePosition (args["end"])
+		                                 : tm.beatsToSeconds (tm.secondsToBeats (a) + tm.barLengthBeats (tm.secondsToBeats (a)));
+		if (b <= a + 1e-6)
+			throw std::runtime_error ("the end must be after the start");
+		auto tctx = s.context (t.po);
+		for (auto p : midiParts (t))
+			if (Session::start (p->po, tctx) < b - 1e-9 && a < Session::end (p->po, tctx) - 1e-9)
+				throw std::runtime_error ("part '" + idOf ("prt_", p->po) + "' already covers part of that range");
+		Edit e (s);
+		FUnknown* part = newPart (s, e, t, a, b);
+		std::string name = args.value ("name", "");
+		if (!name.empty ())
+			e.setName (part, tctx, name);
+		e.commit ("MCP: MIDI-Part anlegen");
+		std::string id = idOf ("prt_", part);
+		Session s2;
+		Node* t2 = nullptr;
+		Node* p2 = findPart (s2, id, &t2);
+		if (!p2 || !t2)
+			throw std::runtime_error ("Cubase did not create the part");
+		json j = partJson (s2, *p2, s2.context (t2->po), tm);
+		j["undo_steps"] = 1;
+		return j;
 	});
 }
 
@@ -2126,6 +2164,8 @@ json updateEvents (const json& changes, const TimeMap& tm)
 					b = a + (b - a) * r;
 				}
 			}
+			if (c.contains ("name"))
+				e.setName (u.p->po, tctx, c["name"].get<std::string> ());
 			if (c.contains ("muted"))
 				e.setMuted (u.p->po, tctx, c["muted"].get<bool> ());
 			if (c.contains ("volume_db"))

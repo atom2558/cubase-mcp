@@ -21,6 +21,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`project_overview`](#project_overview) | Project overview | read-only, idempotent |
 | [`get_notes`](#get_notes) | Read MIDI notes | read-only, idempotent |
 | [`get_chords_and_keys`](#get_chords_and_keys) | Read chord and key tracks | read-only, idempotent |
+| [`create_part`](#create_part) | Create an empty MIDI part |  |
 | [`write_notes`](#write_notes) | Write MIDI notes | destructive |
 | [`edit_notes`](#edit_notes) | Edit or delete MIDI notes | destructive |
 | [`get_controllers`](#get_controllers) | Read MIDI controllers | read-only, idempotent |
@@ -51,14 +52,14 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`edit_arrangement`](#edit_arrangement) | Move, copy, split or delete parts and audio events | destructive |
 | [`set_tempo`](#set_tempo) | Set the tempo of the song or a section | destructive |
 | [`set_time_signature`](#set_time_signature) | Set or remove a time signature change | destructive |
-| [`update_events`](#update_events) | Trim, mute, volume, fades, pitch and time stretch of parts and audio events | destructive |
+| [`update_events`](#update_events) | Rename, trim, mute, volume, fades, pitch and time stretch of parts and audio events | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
 | [`analyze_audio`](#analyze_audio) | Measure how it sounds |  |
 | [`compare_tracks`](#compare_tracks) | Compare tracks by frequency | idempotent |
 | [`locators`](#locators) | Get or set the locators | idempotent |
-| [`transport`](#transport) | Transport |  |
+| [`transport`](#transport) | Transport and play position |  |
 | [`run_command`](#run_command) | Run a Cubase command | destructive |
 | [`list_commands`](#list_commands) | Search Cubase commands | read-only, idempotent |
 | [`cubase_status`](#cubase_status) | Connection status | read-only, idempotent |
@@ -97,6 +98,19 @@ Events of the chord track and the key signature track, optionally in [from, to).
 | `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+
+## create_part
+
+**Create an empty MIDI part**
+
+Create an empty MIDI part on a MIDI or instrument track from 'start' to 'end' (default: one bar), optionally named. Refused where a part already is. One undo step. write_notes fills it (or creates a part by itself).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `end` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `name` | string |  | Name of the part |
+| `start` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
 ## write_notes
 
@@ -559,9 +573,9 @@ Time signature from the bar 'at' (default 1) on, until the next change: numerato
 
 ## update_events
 
-**Trim, mute, volume, fades, pitch and time stretch of parts and audio events**
+**Rename, trim, mute, volume, fades, pitch and time stretch of parts and audio events**
 
-Change parts and audio events (ids from project_overview, which also shows these values): start and end trim them (audio events: start and end, the audio stays where it is in the project, so a later start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade); transpose (semitones, -48..48) and fine_tune (cents, -100..100) of audio events, as in the info line: real-time pitch shift, the length stays (an omitted one of the two keeps its value); stretch (audio events: realtime time stretch factor relative to the original audio, 0.1..10, 1 = original speed, 2 = twice as long, pitch unchanged; the event's length, clip offset and fades scale with it, as with Cubase's 'Sizing applies time stretch'). All changes are one undo step.
+Change parts and audio events (ids from project_overview, which also shows these values): name; start and end trim them (audio events: start and end, the audio stays where it is in the project, so a later start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade); transpose (semitones, -48..48) and fine_tune (cents, -100..100) of audio events, as in the info line: real-time pitch shift, the length stays (an omitted one of the two keeps its value); stretch (audio events: realtime time stretch factor relative to the original audio, 0.1..10, 1 = original speed, 2 = twice as long, pitch unchanged; the event's length, clip offset and fades scale with it, as with Cubase's 'Sizing applies time stretch'). All changes are one undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -572,6 +586,7 @@ Change parts and audio events (ids from project_overview, which also shows these
 | `changes[].fine_tune` | integer |  | Audio event fine tuning in cents (-100..100) |
 | `changes[].id` | string | yes | Part / audio event id |
 | `changes[].muted` | boolean |  | Mute or unmute |
+| `changes[].name` | string |  | New name of the part / audio event |
 | `changes[].start` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `changes[].stretch` | number |  | Audio event time stretch factor (0.1..10, 1 = original speed) |
 | `changes[].transpose` | integer |  | Audio event pitch in semitones (-48..48, 0 = original) |
@@ -659,13 +674,14 @@ Get the left and right locators, or set them when both 'left' and 'right' are gi
 
 ## transport
 
-**Transport**
+**Transport and play position**
 
-Start or stop playback, switch recording or cycle on or off.
+Start or stop playback, switch recording or cycle on or off, move the project cursor (locate: to 'at'), or just read where the cursor is (position). Every answer includes the cursor position. The locators are left as they were.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `action` | `play` \| `stop` \| `record` \| `cycle` | yes | What to do |
+| `action` | `play` \| `stop` \| `record` \| `cycle` \| `locate` \| `position` | yes | What to do |
+| `at` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `state` | boolean |  | For record/cycle: on (default) or off |
 
 ## run_command

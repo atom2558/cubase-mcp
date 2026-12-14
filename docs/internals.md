@@ -192,6 +192,7 @@ times, because it resets the length.
 | Copy an audio event | `MAudioEvent` primary vtable slot 26 `clone(0)` (copy constructor: same clip, offset, volume, fades, name) → `setStart(ctx(track), t, null)` on the copy → `edit.insert(ctx(track), copy)` → commit |
 | Split an audio event | clone → `setStart`/`setEnd`/clip offset (old offset + distance to the split point)/fade-in 0 directly on the copy → insert; `setFadeOut(0)` and `setEnd(at)` on the original through the edit → commit (one undo step) |
 | Volume / fades / mute | `IAudioEvent2` setters and `setMuted` with the edit → commit |
+| Read / move the project cursor | no direct API: remember the locators, `Transport/Set Left Locator` (cursor → left locator) and read it, or set the left locator and `Transport/To Left Locator`; restore the locators |
 | Time-stretch an audio event | `PAudioStretchCommand(factor, event, edit target)` like the pitch, plus clip offset / end / fades scaled by the same ratio in the same edit → commit |
 | Transpose an audio event | `PAudioPitchCommand(factor, event, context edit target)` appended to the edit like `setVolume` does (see Audio events) → commit |
 | Trim an audio event | new start: `setStart(ctx(track), t, edit)` (moves the event as a whole), then `setEnd` back to the wanted end and `setOffset(old offset + (new start - old start))`, all in one edit; new end only: `setEnd` → commit. Cubase keeps the offset ≥ 0, so a start before the clip's beginning is refused up front |
