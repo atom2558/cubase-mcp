@@ -581,7 +581,7 @@ Undo the last edit steps in Cubase (or redo them with redo: true), e.g. to go ba
 
 **Render audio to listen**
 
-Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, so the result can be listened to. Cubase writes to the project's MixDown folder (audiopreview.wav, numbered -01, -02 ... when the file exists).
+Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, so the result can be listened to. The file is kept in ~/Library/Caches/cubase-mcp/renders (the newest 50 renders), not in the project folder.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

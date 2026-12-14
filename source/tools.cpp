@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <thread>
 #include <cmath>
 #include <cstdio>
@@ -266,6 +267,50 @@ struct Render
 	double from = 0, to = 0; // project seconds
 };
 
+/** Cubase always renders into the project's MixDown folder (a path in the request is ignored). Renders are
+ *  working files, not mixdowns: they go to ~/Library/Caches/cubase-mcp/renders, which keeps the newest kKeepRenders,
+ *  so the user's project folder stays as it was. */
+static constexpr size_t kKeepRenders = 50;
+
+static std::filesystem::path renderCache ()
+{
+	const char* home = getenv ("HOME");
+	return std::filesystem::path (home ? home : "/tmp") / "Library/Caches/cubase-mcp/renders";
+}
+
+static std::string moveToRenderCache (const std::string& rendered)
+{
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	fs::path dir = renderCache ();
+	fs::create_directories (dir, ec);
+	static std::atomic<unsigned> counter {0};
+	auto stamp = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::system_clock::now ().time_since_epoch ()).count ();
+	fs::path src (rendered);
+	fs::path dst = dir / ("render-" + std::to_string (stamp) + "-" + std::to_string (counter++) + src.extension ().string ());
+	fs::rename (src, dst, ec);
+	if (ec) // another volume: copy, then remove the original
+	{
+		ec.clear ();
+		fs::copy_file (src, dst, fs::copy_options::overwrite_existing, ec);
+		if (ec)
+			return rendered; // keep Cubase's file rather than lose the render
+		fs::remove (src, ec);
+	}
+	// keep the newest renders only
+	std::vector<std::pair<fs::file_time_type, fs::path>> files;
+	for (auto& e : fs::directory_iterator (dir, ec))
+		if (e.is_regular_file () && e.path ().filename ().string ().rfind ("render-", 0) == 0)
+			files.push_back ({e.last_write_time (), e.path ()});
+	if (files.size () > kKeepRenders)
+	{
+		std::sort (files.begin (), files.end ());
+		for (size_t i = 0; i + kKeepRenders < files.size (); ++i)
+			fs::remove (files[i].second, ec);
+	}
+	return dst.string ();
+}
+
 /** Renders [from, to) of the mix, or the locator range when neither is given. */
 static Render renderMix (const json& a, const P::TimeMap& tm, const std::string& format)
 {
@@ -297,6 +342,7 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	r.format = resp.value ("file_type", fmt);
 	if (r.file.empty ())
 		throw std::runtime_error ("Cubase did not report the rendered file");
+	r.file = moveToRenderCache (r.file);
 	return r;
 }
 
@@ -889,8 +935,8 @@ static std::vector<Tool> makeTools ()
 	t.push_back ({"export_mix",
 	              "Render audio to listen",
 	              "Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, "
-	              "so the result can be listened to. Cubase writes to the project's MixDown folder (audiopreview.wav, numbered "
-	              "-01, -02 ... when the file exists).",
+	              "so the result can be listened to. The file is kept in ~/Library/Caches/cubase-mcp/renders (the newest 50 "
+	              "renders), not in the project folder.",
 	              obj ({{"from", kPos}, {"to", kPos}, {"format", oneOf ({"wav", "aiff"}, "default wav")}}),
 	              {false, false, false},
 	              [] (const json& a) {
