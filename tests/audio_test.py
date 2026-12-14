@@ -125,6 +125,10 @@ s = sine(440, -10, 2)
 r = analyze(file=write("phase.wav", [s, [-x for x in s]]))
 check("anti-phase correlation", r["stereo"]["correlation"], -1.0, 0.01)
 check_true("anti-phase note", any("phase" in n for n in r["notes"]))
+r = analyze(file=write("left.wav", [s23, [0.0] * len(s23)]))
+check("left only: left rms", r["stereo"]["rms_dbfs_left"], -26.0, 0.1)
+check_true("left only: right channel silent, balance undefined",
+           r["stereo"]["rms_dbfs_right"] is None and r["stereo"]["balance_db"] is None, json.dumps(r["stereo"]))
 c = [max(-1.0, min(1.0, 2 * x)) for x in sine(100, 0, 1)]
 r = analyze(file=write("clip.wav", [c, c], kind="float32"))
 check_true("clipping reported", r["level"]["clipped_samples"] > 0 and any("Clipping" in n for n in r["notes"]))

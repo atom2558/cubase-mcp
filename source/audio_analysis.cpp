@@ -577,7 +577,10 @@ json analyze (const Buffer& b, const std::vector<Segment>& timeline)
 		double mid = (ll + rr + 2 * lr) / 4, side = (ll + rr - 2 * lr) / 4;
 		r["stereo"] = {{"correlation", (ll > kTiny && rr > kTiny) ? json (round2 (lr / std::sqrt (ll * rr))) : json (nullptr)},
 		               {"side_to_mid_db", (mid > kTiny && side > kTiny) ? db (side / mid) : json (nullptr)},
-		               {"balance_db", (ll > kTiny && rr > kTiny) ? db (ll / rr) : json (nullptr)}};
+		               {"balance_db", (ll > kTiny && rr > kTiny) ? db (ll / rr) : json (nullptr)},
+		               // per channel, so a one-sided signal (hard pan) still says which side: null = silent channel
+		               {"rms_dbfs_left", ll > kTiny ? db (ll / n) : json (nullptr)},
+		               {"rms_dbfs_right", rr > kTiny ? db (rr / n) : json (nullptr)}};
 	}
 
 	// --- spectrum ------------------------------------------------------------

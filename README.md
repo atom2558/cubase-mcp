@@ -134,6 +134,13 @@ python3 tests/audio_test.py http://127.0.0.1:7799/mcp
 `audio_test.py` checks `analyze_audio` against reference signals (EBU Tech 3341/3342 loudness, true peak, file formats,
 spectrum, comparison).
 
+In Cubase, with an empty scratch project open, the live suite checks every editing tool by what it does to the sound
+(after each Cubase update):
+
+```bash
+python3 tests/live_test.py
+```
+
 The protocol test also runs against the real extension (`http://127.0.0.1:7720/mcp`). After changing tools,
 regenerate the reference:
 

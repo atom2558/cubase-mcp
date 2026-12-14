@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Live regression suite: runs against the cubase-mcp server inside a running Cubase.
+
+    python3 tests/live_test.py [http://127.0.0.1:7720/mcp] [--keep]
+
+Use a scratch project: bars 1-3 must be silent before the test (the suite checks this). The suite adds its
+own tracks (names starting with "LiveTest"), checks every mutating tool by what it does to the sound
+(analyze_audio renders the mix), and deletes those tracks again (--keep leaves them for inspection).
+It also prints how each Cubase internal was located (cubase_status). Run it after every Cubase update.
+Standard library only.
+"""
+import json
+import math
+import os
+import struct
+import sys
+import tempfile
+import time
+import urllib.request
+
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+URL = ARGS[0] if ARGS else "http://127.0.0.1:7720/mcp"
+KEEP = "--keep" in sys.argv
+PREFIX = "LiveTest"
+failures = 0
+warnings = 0
+
+
+class ToolError(RuntimeError):
+    pass
+
+
+def tool(name, args=None, timeout=180):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args or {}}}
+    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    r = json.load(urllib.request.urlopen(req, timeout=timeout))
+    if "error" in r:
+        raise ToolError(f"{name}: {r['error']}")
+    r = r["result"]
+    if r.get("isError"):
+        raise ToolError(f"{name}: {r['content'][0]['text']}")
+    return r.get("structuredContent") or json.loads(r["content"][0]["text"])
+
+
+def report(ok, name, detail=""):
+    global failures
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f": {detail}" if detail else ""), flush=True)
+    return ok
+
+
+def warn(name, detail):
+    global warnings
+    warnings += 1
+    print(f"warn {name}: {detail}", flush=True)
+
+
+def step(name, fn):
+    """Run one check; a tool error fails the check instead of stopping the suite."""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001 - report and go on
+        report(False, name, f"{type(e).__name__}: {e}")
+
+
+def lufs(frm=1, to=3):
+    r = tool("analyze_audio", {"from": frm, "to": to, "timeline": "none"})
+    return None if r.get("silent") else r["loudness"]["integrated_lufs"], r
+
+
+def expect_lufs(name, want, frm=1, to=3, tol=0.6):
+    got, _ = lufs(frm, to)
+    if want is None:
+        return report(got is None, name, f"{got} (want silence)")
+    return report(got is not None and abs(got - want) <= tol, name, f"{got} LUFS (want {want} ± {tol})")
+
+
+def sine_wav(path, seconds=16, rate=48000, freq=1000.0, amp=0.1):
+    """Stereo 1 kHz sine, peak -20 dBFS: -20 LUFS integrated."""
+    n = seconds * rate
+    with open(path, "wb") as f:
+        data = bytearray()
+        for i in range(n):
+            s = int(round(amp * 32767 * math.sin(2 * math.pi * freq * i / rate)))
+            data += struct.pack("<hh", s, s)
+        f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE")
+        f.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 4, 4, 16))
+        f.write(b"data" + struct.pack("<I", len(data)) + data)
+
+
+created = []  # track names to delete at the end, most recent last
+
+
+def main():
+    print(f"cubase-mcp live regression suite against {URL}\n")
+
+    # --- the build and how its internals were located --------------------------------------------
+    st = tool("cubase_status")
+    cb = st.get("cubase", {})
+    print(f"Cubase {cb.get('version')} {cb.get('arch')} {cb.get('build_uuid')} "
+          f"(fingerprints from this build: {cb.get('same_build_as_fingerprints')})")
+    if not report(bool(cb.get("running_in_cubase")), "running inside Cubase"):
+        return
+
+    # --- scratch project precondition -------------------------------------------------------------
+    got, _ = lufs()
+    if not report(got is None, "bars 1-3 silent before the test (scratch project)", f"{got} LUFS"):
+        print("\nUse an empty scratch project (or mute everything in bars 1-3) and run again.")
+        return
+
+    wav = os.path.join(tempfile.mkdtemp(prefix="cubase-mcp-live-"), "sine-20.wav")
+    sine_wav(wav)
+    A = PREFIX + "Audio"
+
+    # --- audio track and mixer --------------------------------------------------------------------
+    def imp():
+        tool("import_audio", {"track_name": A, "files": [{"path": wav, "pos": 1}]})
+        created.append(A)
+        expect_lufs("import_audio: -20 LUFS sine audible", -20)
+    step("import_audio", imp)
+    if A not in created:
+        return
+
+    def volume():
+        tool("set_mixer", {"track": A, "volume_db": -6})
+        expect_lufs("set_mixer volume -6 dB", -26)
+        tool("set_mixer", {"track": A, "volume_db": 0})
+        expect_lufs("set_mixer volume back to 0 dB", -20)
+    step("set_mixer volume", volume)
+
+    def pan():
+        tool("set_mixer", {"track": A, "pan": -100})
+        _, left = lufs()
+        tool("set_mixer", {"track": A, "pan": 100})
+        _, right = lufs()
+        tool("set_mixer", {"track": A, "pan": 0})
+        _, centre = lufs()
+        def lr(x):
+            st = x["stereo"]
+            return st["rms_dbfs_left"], st["rms_dbfs_right"]
+        (ll, lr_), (rl, rr) = lr(left), lr(right)
+        quiet = lambda v: v is None or v < -60  # noqa: E731
+        report(ll is not None and quiet(lr_), "set_mixer pan hard left", f"L {ll} / R {lr_} dBFS")
+        report(rr is not None and quiet(rl), "set_mixer pan hard right", f"L {rl} / R {rr} dBFS")
+        bc = centre["stereo"]["balance_db"]
+        report(bc is not None and abs(bc) < 0.5, "set_mixer pan centre", f"balance {bc} dB")
+    step("set_mixer pan", pan)
+
+    def mute():
+        tool("set_mixer", {"track": A, "mute": True})
+        expect_lufs("set_mixer mute: silent", None)
+        tool("set_mixer", {"track": A, "mute": False})
+        expect_lufs("set_mixer unmute", -20)
+    step("set_mixer mute", mute)
+
+    m = tool("get_mixer", {"track": A})
+    report(isinstance(m, dict) and "volume_db" in json.dumps(m), "get_mixer reads the channel")
+
+    # --- inserts and plug-in parameters -----------------------------------------------------------
+    def inserts():
+        tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})
+        ins = tool("get_inserts", {"track": A})
+        report("DJ-Eq" in json.dumps(ins), "set_insert DJ-Eq / get_inserts")
+        params = tool("get_plugin_params", {"track": A, "slot": 1})
+        report("MidGain" in json.dumps(params), "get_plugin_params names (MidGain)")
+        tool("set_plugin_params", {"track": A, "slot": 1, "params": [{"name": "MidGain", "value": -12}]})
+        got, _ = lufs()
+        report(got is not None and got < -24, "set_plugin_params MidGain -12 dB cuts the 1 kHz sine", f"{got} LUFS")
+        tool("set_insert", {"track": A, "slot": 1, "bypass": True})
+        expect_lufs("set_insert bypass", -20)
+        tool("set_insert", {"track": A, "slot": 1, "plugin": None})
+        expect_lufs("set_insert remove", -20)
+        report("DJ-Eq" not in json.dumps(tool("get_inserts", {"track": A})), "insert slot empty again")
+    step("inserts", inserts)
+
+    def plugins():
+        fx = tool("list_plugins", {"track": A})
+        report(fx.get("count", 0) > 10, "list_plugins effects", f"{fx.get('count')} entries")
+    step("list_plugins", plugins)
+
+    # --- group channel and send -------------------------------------------------------------------
+    G = PREFIX + "Group"
+
+    def sends():
+        before = {t["id"] for t in tool("project_overview")["tracks"]}
+        g = tool("add_track", {"type": "group", "name": G})
+        created.append(G)
+        if g.get("undo_steps") == 2:  # the suite created the group folder: delete it last (by id, names repeat)
+            created.insert(0, next((t["id"] for t in tool("project_overview")["tracks"]
+                                    if t["id"] not in before and t.get("type") == "folder"), None))
+        tool("set_mixer", {"track": A, "volume_db": "-inf"})
+        expect_lufs("fader -inf: silent", None)
+        tool("set_send", {"track": A, "slot": 1, "destination": G, "on": True, "pre_fader": True, "volume_db": 0})
+        report(G in json.dumps(tool("get_sends", {"track": A})), "get_sends shows the group")
+        expect_lufs("set_send pre-fader to a new group", -20)
+        tool("set_send", {"track": A, "slot": 1, "volume_db": -10})
+        expect_lufs("set_send level -10 dB", -30)
+        tool("set_send", {"track": A, "slot": 1, "on": False})
+        expect_lufs("set_send off: silent", None)
+        tool("set_mixer", {"track": A, "volume_db": 0})
+        expect_lufs("fader back to 0 dB", -20)
+    step("sends", sends)
+
+    # --- automation, undo / redo ------------------------------------------------------------------
+    def automation():
+        tool("write_automation", {"track": A, "param": "volume", "mode": "replace", "from": 1, "to": 4,
+                                  "points": [{"pos": 1, "value": 0}, {"pos": 1.999, "value": 0},
+                                             {"pos": 2, "value": -12}, {"pos": 2.999, "value": -12},
+                                             {"pos": 3, "value": 0}]})
+        pts = tool("get_automation", {"track": A, "param": "volume"})
+        report(len(pts.get("points", [])) >= 4, "get_automation reads the points", f"{len(pts.get('points', []))}")
+        expect_lufs("write_automation -12 dB in bar 2", -32, 2, 3)
+        expect_lufs("bar 1 untouched", -20, 1, 2)
+        tool("undo")
+        expect_lufs("undo: automation gone", -20, 2, 3)
+        tool("undo", {"redo": True})
+        expect_lufs("redo: automation back", -32, 2, 3)
+    step("automation", automation)
+
+    # --- MIDI -------------------------------------------------------------------------------------
+    M = PREFIX + "Midi"
+
+    def midi():
+        tool("add_track", {"type": "midi", "name": M})
+        created.append(M)
+        w = tool("write_notes", {"track": M, "start": 1,
+                                 "notes": [{"pitch": "C3", "start": 0}, {"pitch": 64, "start": 1, "velocity": 80, "channel": 2}]})
+        report(w.get("added") == 2, "write_notes", f"added {w.get('added')}")
+        notes = [n for p in tool("get_notes", {"track": M})["parts"] for n in p["notes"]]
+        report([(n["pitch"], n["velocity"], n["channel"]) for n in notes] == [(60, 100, 1), (64, 80, 2)],
+               "get_notes pitch / velocity / channel")
+        tool("edit_notes", {"changes": [{"id": notes[0]["id"], "transpose": 2, "velocity": 90},
+                                        {"id": notes[1]["id"], "move": 0.5}]})
+        notes = [n for p in tool("get_notes", {"track": M})["parts"] for n in p["notes"]]
+        report([(n["pitch"], n["velocity"], n["start"]) for n in notes] == [(62, 90, 0.0), (64, 80, 1.5)],
+               "edit_notes transpose / velocity / move", str([(n["pitch"], n["velocity"], n["start"]) for n in notes]))
+        r = tool("update_track", {"track": M, "name": M + "2"})
+        created[created.index(M)] = M + "2"
+        report(r.get("name") == M + "2", "update_track rename")
+    step("midi", midi)
+
+    # --- commands ---------------------------------------------------------------------------------
+    def commands():
+        r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})
+        report(r.get("enabled") is True, "run_command check_only Transport/Start")
+        c = tool("list_commands", {"filter": "Start"})
+        report(len(c.get("commands", [])) > 0, "list_commands", f"{len(c.get('commands', []))} matches")
+    step("commands", commands)
+
+    report(isinstance(tool("project_overview").get("tracks"), list), "project_overview")
+
+    # --- how each internal was located (internals resolve on first use, so this comes last) -------
+    internals = tool("cubase_status").get("internals", {})
+    states = {}
+    for k, v in sorted(internals.items()):
+        states.setdefault(v.get("state"), []).append(k)
+    print("\ninternals used: " + ", ".join(f"{len(v)} {k}" for k, v in sorted(states.items())))
+    for k in states.get("similar", []) + states.get("moved", []):
+        print(f"     {k}: {json.dumps(internals[k])}")
+    report(len(internals) >= 40, "internals resolved by the run", f"{len(internals)}")
+    report(not states.get("missing"), "every internal located (none missing)", ", ".join(states.get("missing", [])))
+
+
+def cleanup():
+    if KEEP:
+        print(f"\n--keep: left {created}")
+        return
+    for name in reversed(created):
+        if not name:
+            continue
+        try:
+            tool("update_track", {"track": name, "delete": True})
+        except Exception as e:  # noqa: BLE001
+            warn("cleanup", f"could not delete {name}: {e}")
+
+
+if __name__ == "__main__":
+    t0 = time.time()
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001
+        report(False, "suite aborted", f"{type(e).__name__}: {e}")
+    finally:
+        cleanup()
+    print(f"\n{failures} failure(s), {warnings} warning(s), {time.time() - t0:.0f} s")
+    sys.exit(1 if failures else 0)

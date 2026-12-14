@@ -709,8 +709,8 @@ static std::vector<Tool> makeTools ()
 	t.push_back ({"analyze_audio",
 	              "Measure how it sounds",
 	              "Measure a rendered section so changes can be judged by numbers: loudness (integrated LUFS, short-term and "
-	              "momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation and "
-	              "width, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness "
+	              "momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation, "
+	              "width and RMS per channel, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness "
 	              "timeline per bar, plus plain-language notes (silence, clipping, phase problems). Without 'file' it first "
 	              "renders [from, to) of the mix (default: between the locators), like export_mix. With 'compare_to' (an "
 	              "earlier render of the same range) it adds the changes: loudness, peaks, bands, stereo, per-bar change_lu, "
