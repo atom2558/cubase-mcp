@@ -202,6 +202,37 @@ move parts therefore takes a probe (one event per MIDI part, its time and its pa
 afterwards waits, off the main thread, until each probe reads its old time plus the distance its part moved
 (`settle()` in project_api.cpp; usually one or two idle passes).
 
+### Time formats of content nodes — verified
+
+Every event list (`MDataNode`: a track's `MListNode`, a MIDI part's `MMidiPart`) has a time format at +0x38:
+`{int type; …}` — type 0 = musical (two referenced objects: positions in PPQ through the tempo map), type 1 =
+linear (`double` factor 1.0: seconds). `MEditContext` copies it (+0x50) and converts the seconds of the API.
+A MIDI track's list is musical. `IMidiPart::initContent` takes the format from the part's parent; a part that is
+not inserted yet has none and gets the linear default — its notes would stay at fixed seconds when the tempo
+changes (and the part keep its length in seconds). New parts therefore get their track's format right after
+`initContent`: `MEvent` slot 75 (content node, +0x58) of track and part, `MDataNode` slot 33 `timeFormat()` of the
+track's list → slot 35 `setTimeFormat(fmt)` on the part's content (copies it and keeps the references).
+
+### Tempo and time signature — verified
+
+`IProject4` slot 13 → `ITempoTrack` and slot 14 → `ISignatureTrack` (both at +352 of `MTempoTrackEvent` /
+`MSignatureTrackEvent`; not children of the root). Their `IProjectObject2` children are the events, created
+through `IHostClasses` (CID = interface IID): `MTempoEvent` (`ITempoObject` at +64, `744BA1A4-81F4-4B37-B070-2929FB512527`)
+and `MTimeSignatureEvent` (`ISignatureObject` at +64, `08EB2289-6242-4422-96DF-63D8F770BAF2`). Positions are PPQ (+0x58).
+
+| Interface | Slot | Function |
+|---|---|---|
+| ITempoTrack | 3 / 5 / 6 | tempo at a position; seconds → PPQ; PPQ → seconds |
+| ITempoTrack | 7 / 8 | `setFixedTempo(float)` (direct, no undo) / `fixedTempo()` |
+| ITempoTrack | 9 / 10 | set / get "tempo track off" (the project plays the fixed tempo) |
+| ITempoObject | 3 / 4 | `bpm()` → float / `setBpm(ctx, edit, float)` (`MSetTempoCommand`) |
+| ITempoObject | 5 / 6 | type (0 jump, 1 ramp from the previous event) / `setType(ctx, int, edit)` |
+| ISignatureObject | 3 / 4 / 5 | numerator / denominator (int16) / `set(ctx, num, den, edit)` |
+
+Recipe: all positions of new events are set (directly, before insert) while the old tempo map still applies;
+removals, `setBpm` and inserts go into one edit, so bars keep their place. `GetMusicalTrack` reports no ramps,
+so only jumps are written.
+
 ### Audio events (MAudioEvent) — verified
 
 `MAudioEvent` (0x140 bytes): MEvent at 0, `IProjectObject2` at +40, `IAudioEvent2` at +64 (IIDs
@@ -270,6 +301,20 @@ mute, solo, insert bypass, plug-in parameters and sends. Verified by rendering: 
 IValue2 (subobject at +16): slot 3 getString, 5 getValue, 6 setInt (= 29 + 50), 18 fromString (model only, no
 performEdit). Plug-in text values are therefore parsed with fromString, the normalized result is read back, the old
 value restored and the result applied with the edit protocol.
+
+### Channel strip and channel EQ — verified (values; audible checks in the live suite)
+Same `IController::lookup` as above. EQ: `eqs:band<1-4>:{on,type,freq,gain,q,inv}` are `VstParamValue`s,
+`eqs:bypass` a `Binding::ValueProxy`. `IValue2::fromString` parses "1000", "1.5 kHz", "-6 dB", "2" (Q) but not filter
+type names; the type is a stepped value (`Binding::Value` slot 33 `maximum()` = 7) whose step names differ per band
+(band 1: Parametric I/II, Low Shelf I–IV, High Pass I/II; band 4 the high-side counterparts). The names are read by
+setting each step in the model and restoring the old value; the chosen step is then applied with the edit protocol.
+
+Strip modules: `strips:slot<n>:effectType` (`VstEffectTypeValue`, menu as for inserts), `strips:slot<n>:bypass`,
+`strips:slot<n>:param:<i>` (`VstParamValue`, named through the plug-in's IEditController), `strips:bypass` for all.
+In the default order slot 1 offers Noise Gate, 2 Standard/Tube/VintageCompressor, 3 is the EQ position (empty menu),
+4 DeEsser/EnvelopeShaper, 5 Magneto II/Tape/Tube Saturation, 6 Brickwall Limiter/Maximizer/Standard Limiter. The
+slots can be reordered by the user, so cubase-mcp finds a module kind by the modules a slot offers, not by number.
+Loading/unloading is `IValue2::setInt(tag)` as for inserts. None of this is an undo step.
 
 ### Automation playback — verified
 `IAutomation` slot 9/10 (setRead/isRead) is a node flag only (bit 0x800 at node+0x50); it neither lights the R button

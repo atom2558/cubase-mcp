@@ -181,6 +181,42 @@ def main():
         report("DJ-Eq" not in json.dumps(tool("get_inserts", {"track": A})), "insert slot empty again")
     step("inserts", inserts)
 
+    def channel_strip():
+        cs = tool("get_channel_strip", {"track": A, "params": False})
+        bands = cs.get("eq", {}).get("bands", [])
+        kinds = [m["kind"] for m in cs.get("modules", [])]
+        report(len(bands) == 4 and {"gate", "compressor", "limiter"} <= set(kinds), "get_channel_strip: 4 EQ bands, modules",
+               f"{len(bands)} bands, {kinds}")
+        old = bands[1] if len(bands) > 1 else {}
+        r = tool("set_channel_eq", {"track": A, "bands": [{"band": 2, "on": True, "type": "Parametric II",
+                                                             "freq_hz": 1000, "gain_db": -12, "q": 1}]})
+        b2 = r["eq"]["bands"][1]
+        report(b2["on"] and b2["freq_hz"] == 1000 and b2["gain_db"] == -12, "set_channel_eq values", json.dumps(b2))
+        got, _ = lufs()
+        report(got is not None and got < -29, "set_channel_eq -12 dB at 1 kHz cuts the sine", f"{got} LUFS")
+        tool("set_channel_eq", {"track": A, "bypass": True})
+        expect_lufs("set_channel_eq bypass", -20)
+        tool("set_channel_eq", {"track": A, "bypass": False, "bands": [
+            {"band": 2, **{k: old[k] for k in ("on", "type", "freq_hz", "gain_db", "q") if k in old}}]})
+        expect_lufs("channel EQ restored", -20)
+        try:
+            tool("set_channel_eq", {"track": A, "bands": [{"band": 2, "gain_db": 40}]})
+            report(False, "set_channel_eq refuses gain 40 dB")
+        except ToolError:
+            report(True, "set_channel_eq refuses gain 40 dB")
+
+        g = tool("set_channel_strip", {"track": A, "module": "gate", "load": "Noise Gate"})["module"]
+        thr = [p for p in g.get("params", []) if "thresh" in p["name"].lower()]
+        report(g.get("module") == "Noise Gate" and thr, "set_channel_strip loads the Noise Gate", json.dumps(g)[:200])
+        tool("set_channel_strip", {"track": A, "module": "gate", "params": [{"index": thr[0]["index"], "value": -6}]})
+        got, _ = lufs()
+        report(got is None or got < -40, "gate threshold above the signal closes the gate", f"{got} LUFS")
+        tool("set_channel_strip", {"track": A, "module": "gate", "bypass": True})
+        expect_lufs("gate bypassed", -20)
+        tool("set_channel_strip", {"track": A, "module": "gate", "load": None})
+        expect_lufs("gate unloaded", -20)
+    step("channel strip", channel_strip)
+
     def plugins():
         fx = tool("list_plugins", {"track": A})
         report(fx.get("count", 0) > 10, "list_plugins effects", f"{fx.get('count')} entries")
@@ -322,6 +358,37 @@ def main():
         tool("undo", {"steps": c.get("undo_steps", 1)})
         report(len(ev()) == 1, "undo restores the audio event")
     step("audio events", audio_events)
+
+    # --- tempo and time signature -----------------------------------------------------------------
+    T = PREFIX + "Tempo"
+
+    def tempo():
+        tool("add_track", {"type": "midi", "name": T})
+        created.append(T)
+        tool("write_notes", {"track": T, "start": 5, "notes": [{"pitch": 60, "start": 0}, {"pitch": 62, "start": 4}]})
+
+        def bars():  # where Cubase puts the part and its notes (musical positions follow the tempo map)
+            ps = tool("get_notes", {"track": T})["parts"]
+            return [(p["start"], p["end"], [n["pos"] for n in p["notes"]]) for p in ps]
+
+        before = bars()
+        bpm = tool("project_overview")["tempo"][0]["bpm"]
+        r = tool("set_tempo", {"bpm": bpm / 2, "at": 5, "until": 9})
+        report([x["at"] for x in r.get("tempo", [])] == ["1.1.1.0", "5.1.1.0", "9.1.1.0"]
+               and [x["bpm"] for x in r["tempo"]] == [bpm, bpm / 2, bpm], "set_tempo section: tempo list", str(r.get("tempo")))
+        report(bars() == before, "set_tempo: part and notes keep their bars", f"{bars()} (before {before})")
+        a = tool("analyze_audio", {"from": 5, "to": 6, "timeline": "none"})
+        report(abs(a.get("length_s", 0) - 2 * 240 / bpm) < 0.01, "set_tempo: bar 5 lasts twice as long", str(a.get("length_s")))
+        tool("undo")
+        report(len(tool("project_overview")["tempo"]) == 1 and bars() == before, "undo of set_tempo")
+        g = tool("set_time_signature", {"at": 3, "numerator": 3, "denominator": 4})
+        report(g.get("time_signature", [])[-1:] == [{"bar": 3, "signature": "3/4"}], "set_time_signature 3/4 at bar 3",
+               str(g.get("time_signature")))
+        a = tool("analyze_audio", {"from": 3, "to": 4, "timeline": "none"})
+        report(abs(a.get("length_s", 0) - 3 * 60 / bpm) < 0.01, "3/4 bar lasts three beats", str(a.get("length_s")))
+        tool("undo")
+        report(len(tool("project_overview")["time_signature"]) == 1, "undo of set_time_signature")
+    step("tempo", tempo)
 
     # --- commands ---------------------------------------------------------------------------------
     def commands():

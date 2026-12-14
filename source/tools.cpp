@@ -129,7 +129,27 @@ static json musicalTrack (const char* type, double from = 0, double duration = 3
 	}
 }
 
-static P::TimeMap timeMap () { return P::TimeMap::fromCubase (musicalTrack ("Tempo"), musicalTrack ("Bar Signature")); }
+/** With the tempo track switched off Cubase plays one fixed tempo, whatever the tempo track holds. */
+static P::TimeMap timeMap ()
+{
+	json tempo = musicalTrack ("Tempo");
+	if (auto f = P::fixedTempo ())
+		tempo = {{"response", {{"track", {{{"events", {{{"start_time", 0.0}, {"tempo", *f}}}}}}}}}};
+	return P::TimeMap::fromCubase (tempo, musicalTrack ("Bar Signature"));
+}
+
+/** tempo and signature lists as project_overview shows them, read after an edit */
+static json withTimeline (json r)
+{
+	if (r.contains ("error"))
+		return r;
+	auto d = timeMap ().describe ();
+	r["tempo"] = d["tempo"];
+	r["time_signature"] = d["time_signature"];
+	if (auto f = P::fixedTempo ())
+		r["tempo_track"] = "off (fixed tempo)";
+	return r;
+}
 
 /** project_api functions report errors as {"error": "..."} */
 static json checked (json r)
@@ -603,6 +623,57 @@ static std::vector<Tool> makeTools ()
 		              [] (const json& a) { return checked (P::setPluginParams (a)); }});
 	}
 
+	t.push_back ({"get_channel_strip",
+	              "Read a channel's EQ and dynamics",
+	              "The channel strip of an audio, instrument or group track: the 4-band channel EQ (per band: on, type, "
+	              "freq_hz, gain_db, q, inverted; bypass) and the strip modules by kind (gate, compressor, tools, "
+	              "saturation, limiter) with the loaded module, the modules available for that slot, bypass and the "
+	              "module's parameters (as get_plugin_params; params: false leaves them out).",
+	              obj ({{"track", kTrack}, {"params", boolean ("Include module parameters (default true)")}}, {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::getChannelStrip (a)); }});
+
+	{
+		json band = obj ({{"band", integer ("1 (low) .. 4 (high)")},
+		                  {"on", boolean ("Band switched on")},
+		                  {"type", str ("Filter type as get_channel_strip shows it for this band, e.g. \"Parametric II\", \"Low Shelf I\", \"High Pass II\"")},
+		                  {"freq_hz", number ("20..20000")},
+		                  {"gain_db", number ("-24..24")},
+		                  {"q", number ("0.5..12")},
+		                  {"inverted", boolean ("Inverted band (gain mirrored)")}},
+		                 {"band"});
+		t.push_back ({"set_channel_eq",
+		              "Set the channel EQ",
+		              "Set bands of a track's channel EQ; only the given fields change. A band is inaudible until on: true. "
+		              "All values are checked before anything changes. bypass: true bypasses the whole EQ. Not an undo "
+		              "step: read the old values with get_channel_strip first. Returns the EQ.",
+		              obj ({{"track", kTrack}, {"bands", {{"type", "array"}, {"items", band}}}, {"bypass", boolean ("Bypass the EQ")}},
+		                   {"track"}),
+		              {false, false, true},
+		              [] (const json& a) { return checked (P::setChannelEq (a)); }});
+	}
+	{
+		json change = obj ({{"name", str ("Parameter name from get_channel_strip")},
+		                    {"index", integer ("Parameter index (when names repeat)")},
+		                    {"value", {{"type", {"string", "number", "boolean"}}, {"description", "Value in the module's units, e.g. -20, \"10 ms\", \"On\""}}},
+		                    {"normalized", number ("0..1")}});
+		t.push_back ({"set_channel_strip",
+		              "Gate, compressor, limiter ... of a channel",
+		              "Load and set a channel-strip module of a track. module: a kind (gate, compressor, tools, saturation, "
+		              "limiter) or a module name (\"Tube Compressor\" loads it in its slot). load: module name for the "
+		              "kind's slot, or null to unload it. bypass: bypass the module, or all modules when no module is "
+		              "given. params: [{name|index, value|normalized}] as set_plugin_params. Not an undo step: read the "
+		              "old state with get_channel_strip first. Returns the module (with its parameters or the changed ones).",
+		              obj ({{"track", kTrack},
+		                    {"module", str ("gate | compressor | tools | saturation | limiter, or a module name")},
+		                    {"load", {{"type", {"string", "null"}}, {"description", "Module to load in that slot, or null to unload"}}},
+		                    {"bypass", boolean ("Bypass the module (all modules without 'module')")},
+		                    {"params", {{"type", "array"}, {"items", change}}}},
+		                   {"track"}),
+		              {false, false, true},
+		              [] (const json& a) { return checked (P::setChannelStrip (a)); }});
+	}
+
 	t.push_back ({"get_sends",
 	              "Read a track's sends",
 	              "Used sends of a track's channel: slot, destination (FX channel or group), on, volume_db, pre_fader.",
@@ -719,6 +790,28 @@ static std::vector<Tool> makeTools ()
 	                   {"op", "ids"}),
 	              {false, true, false},
 	              [] (const json& a) { return editArrangement (a); }});
+
+	t.push_back ({"set_tempo",
+	              "Set the tempo of the song or a section",
+	              "Tempo in bpm (30..300) from 'at' (default: song start) to 'until' (default: song end). Tempo changes "
+	              "inside the range are removed; with 'until' the tempo that was there before resumes. Bars keep their "
+	              "positions (notes and parts move in time with the tempo, audio events keep their bar). One undo step. "
+	              "The result shows the tempo list.",
+	              obj ({{"bpm", number ("Tempo in beats per minute")}, {"at", kPos}, {"until", kPos}}, {"bpm"}),
+	              {false, true, false},
+	              [] (const json& a) { return withTimeline (checked (P::setTempo (a, timeMap ()))); }});
+
+	t.push_back ({"set_time_signature",
+	              "Set or remove a time signature change",
+	              "Time signature from the bar 'at' (default 1) on, until the next change: numerator and denominator "
+	              "(e.g. 3 and 4 for 3/4). remove: true deletes the change at that bar. Bars after it are renumbered; "
+	              "events keep their time. One undo step. The result shows the time signature list.",
+	              obj ({{"at", kPos},
+	                    {"numerator", integer ("Beats per bar, 1..32")},
+	                    {"denominator", integer ("Note value of a beat: 1, 2, 4, 8, 16 or 32")},
+	                    {"remove", boolean ("Remove the time signature change at 'at'")}}),
+	              {false, true, false},
+	              [] (const json& a) { return withTimeline (checked (P::setTimeSignature (a, timeMap ()))); }});
 
 	t.push_back ({"update_events",
 	              "Mute, volume and fades of parts and audio events",
@@ -948,7 +1041,7 @@ static std::vector<Tool> makeTools ()
 	              "vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | "
 	              "adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). "
 	              "Roots: context, host, plugin, handler. call args: numbers, '#N', "
-	              "'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes "
+	              "'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0' (double), 'f32:1.0' (float); ret: u64|i32|double|float|obj|void. Calls are guarded against crashes "
 	              "but can corrupt Cubase's state.",
 	              obj ({{"action", oneOf ({"describe", "qi", "vtable", "call", "adopt", "read", "write", "create", "project", "children"}, "")},
 	                    {"handle", {{"type", "string"}}},

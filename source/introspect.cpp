@@ -400,7 +400,8 @@ json readMemory (const std::string& address, int size)
      "str16:text"              -> const char16_t* (UTF-16) text
      "buf:N"                   -> pointer to N zeroed bytes (dumped after the call)
      "f:1.5"                   -> double (passed in a floating-point register)
-   ret: "u64" (default), "i32", "double", "obj" (x0 is an FUnknown*, stored as handle), "void" */
+     "f32:1.5"                 -> float (same register, single precision)
+   ret: "u64" (default), "i32", "double", "float", "obj" (x0 is an FUnknown*, stored as handle), "void" */
 json call (const std::string& handle, int slot, const json& args, const std::string& ret, const std::string& function, bool force)
 {
 	json r;
@@ -475,6 +476,14 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 			std::string s = a.is_string () ? a.get<std::string> () : "";
 			if (s.rfind ("f:", 0) == 0 && nd < 4)
 				d[nd++] = atof (s.c_str () + 2);
+			else if (s.rfind ("f32:", 0) == 0 && nd < 4)
+			{
+				// a float argument: its bits in the low half of the d register (s<n>)
+				float f = (float)atof (s.c_str () + 4);
+				uint64_t bits = 0;
+				memcpy (&bits, &f, sizeof (f));
+				memcpy (&d[nd++], &bits, sizeof (bits));
+			}
 			else if (s.rfind ("str16:", 0) == 0)
 			{
 				std::u16string u;
@@ -546,7 +555,7 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 		if (sig == 0)
 		{
 			gGuardActive = 1;
-			if (ret == "double")
+			if (ret == "double" || ret == "float")
 				rd = ((FnD)fn) (obj, x[0], x[1], x[2], x[3], x[4], x[5], x[6], d[0], d[1], d[2], d[3]);
 			else
 				rx = ((FnU)fn) (obj, x[0], x[1], x[2], x[3], x[4], x[5], x[6], d[0], d[1], d[2], d[3]);
@@ -563,6 +572,12 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 		}
 		if (ret == "double")
 			r["result"] = rd;
+		else if (ret == "float")
+		{
+			float f;
+			memcpy (&f, &rd, sizeof (f)); // s0 is the low half of d0
+			r["result"] = f;
+		}
 		else if (ret == "i32")
 			r["result"] = (int32_t)rx;
 		else if (ret == "obj")

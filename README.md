@@ -38,6 +38,8 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
 | `edit_arrangement` | Move, copy, duplicate, split or delete MIDI parts and audio events |
 | `update_events` | Mute parts and audio events; volume and fade-in/out of audio events |
+| `set_tempo`, `set_time_signature` | Tempo of the song or a section; time signature changes |
+| `get_channel_strip`, `set_channel_eq`, `set_channel_strip` | Channel EQ, gate, compressor, saturation, limiter |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |
 | `export_mix` | Render a range of the mix to a file to listen to |
 | `analyze_audio` | Render and measure a range: loudness (LUFS, range), true peak, RMS, frequency bands, stereo image, per-bar timeline; A/B comparison with an earlier render |

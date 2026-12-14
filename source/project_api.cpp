@@ -14,10 +14,12 @@
 #include <atomic>
 #include <mach-o/dyld.h>
 #include <cmath>
+#include <optional>
 #include <cstdio>
 #include <functional>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 using json = nlohmann::json;
@@ -270,6 +272,8 @@ struct IHostClassesRaw : FUnknown
 	virtual tresult PLUGIN_API createInstance (const TUID cid, FUnknown** obj) = 0;
 };
 
+const TUID kTempoEventCID = INLINE_UID (0x744BA1A4, 0x81F44B37, 0xB0702929, 0xFB512527);     // MTempoEvent; also the ITempoObject IID
+const TUID kSignatureEventCID = INLINE_UID (0x08EB2289, 0x62424422, 0x96DF63D8, 0xF770BAF2); // MTimeSignatureEvent; also ISignatureObject
 const TUID kAudioEvent2IID = INLINE_UID (0x21FFE452, 0xD83240D6, 0xAE8B6DB6, 0xAE400165); // IAudioEvent2 (MAudioEvent +64)
 
 /** the complete object of an interface pointer (Itanium C++ ABI: offset-to-top sits before the vtable) */
@@ -593,6 +597,12 @@ struct Edit
 		vcall<int32> (po, Slot::SetName, ctx, u.c_str (), e);
 		++changes;
 	}
+	void setBpm (FUnknown* to, FUnknown* ctx, double bpm) { check (vcall<int32> (to, MusicSlot::SetBpm, ctx, e, (float)bpm), "tempo"); }
+	void setTempoType (FUnknown* to, FUnknown* ctx, int t) { check (vcall<int32> (to, MusicSlot::SetType, ctx, (int32)t, e), "tempo type"); }
+	void setSignature (FUnknown* so, FUnknown* ctx, int num, int den)
+	{
+		check (vcall<int32> (so, MusicSlot::SetSignature, ctx, (int32)num, (int32)den, e), "time signature");
+	}
 	void insertTime (double from, double to) { vcall<int32> (e, Slot::InsertTime, s.project, from, to); ++changes; }
 	void deleteTime (double from, double to, bool shift) { vcall<int32> (e, Slot::DeleteTime, s.project, (int32)(shift ? 1 : 0), from, to); ++changes; }
 	void commit (const std::string& label)
@@ -815,6 +825,22 @@ std::vector<Node*> midiParts (Node& t)
 	return v;
 }
 
+/** A new MIDI part's content in the time format of its track, as for parts Cubase creates inside a track.
+ * initContent takes the format from the part's parent; a part that is not inserted yet has none and gets the
+ * linear default, so its notes would sit at fixed seconds and not follow tempo changes. */
+void adoptTrackTimeFormat (FUnknown* partPo, FUnknown* trackPo)
+{
+	void* trackNode = vcall<void*> (topOf (trackPo), NodeSlot::TrackNode);
+	void* partNode = vcall<void*> (topOf (partPo), NodeSlot::PartNode);
+	if (!trackNode || !partNode)
+		throw std::runtime_error ("internal: MIDI part or track without content node");
+	const void* fmt = vcall<const void*> (trackNode, NodeSlot::TimeFormat);
+	if (!fmt)
+		throw std::runtime_error ("internal: track without time format");
+	vcall<void> (partNode, NodeSlot::SetTimeFormat, fmt);
+}
+
+
 /** The MIDI part for writing at [startS, rangeEnd): the part containing startS, else one ending exactly there
     (to be extended), else a new part on bar lines (its own undo step). Returns its IProjectObject2. */
 FUnknown* targetPart (Session& s, Node& t, double startS, double rangeEndB, const TimeMap& tm, bool& created)
@@ -834,6 +860,7 @@ FUnknown* targetPart (Session& s, Node& t, double startS, double rangeEndB, cons
 	FUnknown* mp = s.create (kMidiPartCID); // IMidiPart
 	vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
 	FUnknown* part = qiNoRef (mp, kProjectObject2IID);
+	adoptTrackTimeFormat (part, t.po);
 	vcall<int32> (part, Slot::SetStart, tctx, tm.beatsToSeconds (ps), (FUnknown*)nullptr);
 	vcall<int32> (part, Slot::SetEnd, tctx, tm.beatsToSeconds (pe), (FUnknown*)nullptr);
 	Edit e (s);
@@ -1645,6 +1672,7 @@ FUnknown* newPart (Session& s, Edit& e, Node& t, double a, double b)
 	FUnknown* mp = s.create (kMidiPartCID);
 	vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
 	FUnknown* part = qiNoRef (mp, kProjectObject2IID);
+	adoptTrackTimeFormat (part, t.po);
 	vcall<int32> (part, Slot::SetStart, tctx, a, (FUnknown*)nullptr);
 	vcall<int32> (part, Slot::SetEnd, tctx, b, (FUnknown*)nullptr);
 	e.insert (tctx, mp);
@@ -2271,9 +2299,15 @@ std::string readU16 (const char16_t* p, size_t maxLen = 256)
 	return utf8 (buf);
 }
 
-void* effectType (void* ctl, int slot)
+/** "inserts:slot3:bypass", "strips:slot1:param:0" ...: values of a channel's insert or channel-strip slots */
+std::string slotValue (const char* group, int slot, const std::string& what)
 {
-	return lookupValue (ctl, "inserts:slot" + std::to_string (slot) + ":effectType", "VstEffectTypeValue");
+	return std::string (group) + ":slot" + std::to_string (slot) + ":" + what;
+}
+
+void* effectType (void* ctl, int slot, const char* group = "inserts")
+{
+	return lookupValue (ctl, slotValue (group, slot, "effectType"), "VstEffectTypeValue");
 }
 
 struct MenuEntry { std::string path, name; int tag; };
@@ -2425,12 +2459,12 @@ bool vst3ParamInfo (void* v, std::string& title, std::string& units)
 
 struct Param { int index; void* value; std::string title, units; };
 
-std::vector<Param> paramsOf (void* ctl, int slot)
+std::vector<Param> paramsOf (void* ctl, int slot, const char* group = "inserts")
 {
 	std::vector<Param> out;
 	for (int i = 0; i < 4096; ++i)
 	{
-		void* v = lookupValue (ctl, "inserts:slot" + std::to_string (slot) + ":param:" + std::to_string (i), nullptr);
+		void* v = lookupValue (ctl, slotValue (group, slot, "param:" + std::to_string (i)), nullptr);
 		if (!v)
 			break;
 		if (Introspect::className (v) != "Steinberg::VstParamValue")
@@ -2459,6 +2493,68 @@ json paramJson (const Param& p)
 	if (!p.units.empty ())
 		j["units"] = p.units;
 	return j;
+}
+
+/** text in a value's own units, parsed by the value itself (fromString), as the normalized value it stands for;
+ *  the model is restored, so applying the result with editValue is a real, audible change */
+float parsedNormalized (void* v, const std::string& text)
+{
+	float before = vcall<float> (v, MixSlot::GetNormalized);
+	auto u = utf16 (text);
+	vcall<void> (iface (v, "Steinberg::IValue2"), FxSlot::FromString, u.c_str (), (int32)0);
+	float target = vcall<float> (v, MixSlot::GetNormalized);
+	vcall<void> (v, MixSlot::SetNormalized, before);
+	return target;
+}
+
+/** parameter changes [{name|index, value|normalized}] applied through the edit protocol; returns the new values */
+json applyParams (const std::vector<Param>& params, const json& changes)
+{
+	json changed = json::array ();
+	for (auto& c : changes)
+	{
+		const Param* p = nullptr;
+		if (c.contains ("index"))
+		{
+			int i = c["index"].get<int> ();
+			for (auto& x : params)
+				if (x.index == i)
+					p = &x;
+		}
+		else
+		{
+			std::string n = lower (c.value ("name", ""));
+			for (auto& x : params)
+				if (lower (x.title) == n)
+				{
+					if (p)
+						throw std::runtime_error ("parameter name '" + c.value ("name", "") + "' is ambiguous; use index");
+					p = &x;
+				}
+		}
+		if (!p)
+			throw std::runtime_error ("no parameter " + c.dump () + " (see the parameter list)");
+		if (c.contains ("normalized"))
+			editValue (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
+		else if (c.contains ("value"))
+		{
+			std::string v = c["value"].is_string () ? c["value"].get<std::string> () : c["value"].dump ();
+			std::string lv = lower (v);
+			float target;
+			if (c["value"].is_boolean () || lv == "on" || lv == "off")
+				target = (c["value"].is_boolean () ? c["value"].get<bool> () : lv == "on") ? 1.0f : 0.0f;
+			else
+			{
+				// fromString alone only changes the model and the plug-in never hears about it
+				target = parsedNormalized (p->value, v);
+			}
+			editValue (p->value, MixSlot::SetNormalized, target);
+		}
+		else
+			throw std::runtime_error ("give 'value' (as shown, e.g. \"300 ms\", \"On\") or 'normalized' (0..1)");
+		changed.push_back (paramJson (*p));
+	}
+	return changed;
 }
 
 } // namespace
@@ -2618,58 +2714,327 @@ json setPluginParams (const json& args)
 		void* et = effectType (ctl, slot);
 		if (!et || vcall<int32> (et, MixSlot::GetValue) <= 0)
 			throw std::runtime_error ("insert slot " + std::to_string (slot) + " is empty");
-		auto params = paramsOf (ctl, slot);
-		json changed = json::array ();
-		for (auto& c : args.value ("params", json::array ()))
-		{
-			const Param* p = nullptr;
-			if (c.contains ("index"))
-			{
-				int i = c["index"].get<int> ();
-				for (auto& x : params)
-					if (x.index == i)
-						p = &x;
-			}
-			else
-			{
-				std::string n = lower (c.value ("name", ""));
-				for (auto& x : params)
-					if (lower (x.title) == n)
-					{
-						if (p)
-							throw std::runtime_error ("parameter name '" + c.value ("name", "") + "' is ambiguous; use index");
-						p = &x;
-					}
-			}
-			if (!p)
-				throw std::runtime_error ("no parameter " + c.dump () + " (see get_plugin_params)");
-			if (c.contains ("normalized"))
-				editValue (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
-			else if (c.contains ("value"))
-			{
-				std::string v = c["value"].is_string () ? c["value"].get<std::string> () : c["value"].dump ();
-				std::string lv = lower (v);
-				float target;
-				if (c["value"].is_boolean () || lv == "on" || lv == "off")
-					target = (c["value"].is_boolean () ? c["value"].get<bool> () : lv == "on") ? 1.0f : 0.0f;
-				else
-				{
-					// Let the parameter parse the text (units, scaling), then apply the resulting
-					// normalized value through the edit protocol: fromString alone only changes the
-					// model and the plug-in never hears about it.
-					float before = vcall<float> (p->value, MixSlot::GetNormalized);
-					auto u = utf16 (v);
-					vcall<void> (iface (p->value, "Steinberg::IValue2"), FxSlot::FromString, u.c_str (), (int32)0);
-					target = vcall<float> (p->value, MixSlot::GetNormalized);
-					vcall<void> (p->value, MixSlot::SetNormalized, before); // restore, so the edit below is a real change
-				}
-				editValue (p->value, MixSlot::SetNormalized, target);
-			}
-			else
-				throw std::runtime_error ("give 'value' (as shown, e.g. \"300 ms\", \"On\") or 'normalized' (0..1)");
-			changed.push_back (paramJson (*p));
-		}
+		json changed = applyParams (paramsOf (ctl, slot), args.value ("params", json::array ()));
 		return json {{"plugin", valueString (et)}, {"slot", slot}, {"changed", changed}};
+	});
+}
+
+//------------------------------------------------------------------------
+// Channel strip: the channel EQ and the strip modules (gate, compressor, tools, saturation, limiter)
+//------------------------------------------------------------------------
+namespace {
+
+constexpr int kEqBands = 4;
+constexpr int kStripSlots = 8;
+
+void* eqValue (void* ctl, int band, const char* what)
+{
+	return lookupValue (ctl, "eqs:band" + std::to_string (band) + ":" + what, nullptr);
+}
+
+bool switchedOn (void* v) { return v && vcall<float> (v, MixSlot::GetNormalized) >= 0.5f; }
+
+/** a switch (VstParamValue or Binding value) set the way its button does */
+void setSwitch (void* v, bool on)
+{
+	if (Introspect::className (v).find ("VstParamValue") != std::string::npos)
+		editValue (v, MixSlot::SetNormalized, on ? 1.0f : 0.0f);
+	else
+		editValue (v, MixSlot::SetValue, (int32)(on ? 1 : 0));
+}
+
+/** the number a value shows ("100.0Hz", "1.5kHz", "-3.0dB", "1.0") */
+json shownNumber (void* v)
+{
+	std::string t = valueString (v);
+	char* end = nullptr;
+	double x = strtod (t.c_str (), &end);
+	if (end == t.c_str ())
+		return t; // "-oo" and the like
+	if (*end == 'k' || *end == 'K')
+		x *= 1000.0;
+	return std::round (x * 100.0) / 100.0;
+}
+
+/** names of a stepped value (filter types ...): each step shown once in the model, then the old value back */
+std::vector<std::string> stepNames (void* v)
+{
+	int steps = vcall<int32> (v, MixSlot::Max);
+	std::vector<std::string> out;
+	if (steps <= 0 || steps > 64)
+		return out;
+	float before = vcall<float> (v, MixSlot::GetNormalized);
+	for (int k = 0; k <= steps; ++k)
+	{
+		vcall<void> (v, MixSlot::SetNormalized, (float)k / (float)steps);
+		out.push_back (valueString (v));
+	}
+	vcall<void> (v, MixSlot::SetNormalized, before);
+	return out;
+}
+
+json eqJson (void* ctl)
+{
+	json bands = json::array ();
+	for (int b = 1; b <= kEqBands; ++b)
+	{
+		void* on = eqValue (ctl, b, "on");
+		if (!on)
+			break;
+		json j = {{"band", b}, {"on", switchedOn (on)}};
+		if (void* v = eqValue (ctl, b, "type"))
+			j["type"] = valueString (v);
+		if (void* v = eqValue (ctl, b, "freq"))
+			j["freq_hz"] = shownNumber (v);
+		if (void* v = eqValue (ctl, b, "gain"))
+			j["gain_db"] = shownNumber (v);
+		if (void* v = eqValue (ctl, b, "q"))
+			j["q"] = shownNumber (v);
+		if (void* v = eqValue (ctl, b, "inv"))
+			j["inverted"] = switchedOn (v);
+		bands.push_back (j);
+	}
+	json eq = {{"bands", bands}};
+	if (void* b = lookupValue (ctl, "eqs:bypass", nullptr))
+		eq["bypass"] = switchedOn (b);
+	return eq;
+}
+
+/** the modules a strip slot offers (its menu); empty for the fixed EQ position */
+std::vector<MenuEntry> stripChoices (void* ctl, int slot)
+{
+	void* et = effectType (ctl, slot, "strips");
+	return et ? menuEntries (et) : std::vector<MenuEntry> {};
+}
+
+/** what a strip slot is for, from the modules it offers (the user can reorder the slots) */
+std::string stripKind (const std::vector<MenuEntry>& choices)
+{
+	static const std::vector<std::pair<const char*, const char*>> kinds = {
+	    {"gate", "gate"}, {"compressor", "compressor"}, {"limiter", "limiter"}, {"maximizer", "limiter"},
+	    {"saturation", "saturation"}, {"magneto", "saturation"}, {"deesser", "tools"}, {"envelopeshaper", "tools"}};
+	for (auto& c : choices)
+		for (auto& k : kinds)
+			if (lower (c.name).find (k.first) != std::string::npos)
+				return k.second;
+	return {};
+}
+
+json stripModuleJson (void* ctl, int slot, const std::vector<MenuEntry>& choices, bool withParams)
+{
+	void* et = effectType (ctl, slot, "strips");
+	bool loaded = vcall<int32> (et, MixSlot::GetValue) > 0;
+	json j = {{"kind", stripKind (choices)}, {"module", loaded ? json (valueString (et)) : json (nullptr)}};
+	json avail = json::array ();
+	for (auto& c : choices)
+		avail.push_back (c.name);
+	j["available"] = avail;
+	if (loaded)
+	{
+		if (void* b = lookupValue (ctl, slotValue ("strips", slot, "bypass"), nullptr))
+			j["bypass"] = switchedOn (b);
+		if (withParams)
+		{
+			json ps = json::array ();
+			for (auto& p : paramsOf (ctl, slot, "strips"))
+				ps.push_back (paramJson (p));
+			j["params"] = ps;
+		}
+	}
+	return j;
+}
+
+/** strip slot of a module kind ("compressor") or of a module name ("Tube Compressor") */
+int stripSlotOf (void* ctl, const std::string& want, std::vector<MenuEntry>& choicesOut)
+{
+	std::string w = lower (want);
+	for (int n = 1; n <= kStripSlots; ++n)
+	{
+		auto choices = stripChoices (ctl, n);
+		if (choices.empty ())
+			continue;
+		bool hit = stripKind (choices) == w;
+		for (auto& c : choices)
+			hit = hit || lower (c.name) == w;
+		if (hit)
+		{
+			choicesOut = choices;
+			return n;
+		}
+	}
+	throw std::runtime_error ("no channel strip module '" + want +
+	                          "': use gate, compressor, tools, saturation, limiter or a module name (see get_channel_strip)");
+}
+
+} // namespace
+
+json getChannelStrip (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		json mods = json::array ();
+		for (int n = 1; n <= kStripSlots; ++n)
+		{
+			auto choices = stripChoices (ctl, n);
+			if (!choices.empty ())
+				mods.push_back (stripModuleJson (ctl, n, choices, args.value ("params", true)));
+		}
+		json out = {{"track", Session::name (t->po)}, {"eq", eqJson (ctl)}, {"modules", mods}};
+		if (void* b = lookupValue (ctl, "strips:bypass", nullptr))
+			out["modules_bypass"] = switchedOn (b);
+		return out;
+	});
+}
+
+json setChannelEq (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		// check everything first, so a bad band changes nothing
+		struct Change { void* v; float normalized; };
+		std::vector<Change> todo;
+		auto number = [&] (void* v, const json& x, double lo, double hi, const char* what) {
+			if (!x.is_number ())
+				throw std::runtime_error (std::string (what) + ": a number");
+			double d = x.get<double> ();
+			if (d < lo || d > hi)
+				throw std::runtime_error (std::string (what) + ": " + std::to_string ((int)lo) + ".." + std::to_string ((int)hi));
+			std::ostringstream o;
+			o << d;
+			todo.push_back ({v, parsedNormalized (v, o.str ())});
+		};
+		for (auto& c : args.value ("bands", json::array ()))
+		{
+			int b = c.value ("band", 0);
+			if (b < 1 || b > kEqBands || !eqValue (ctl, b, "on"))
+				throw std::runtime_error ("band: 1.." + std::to_string (kEqBands));
+			auto need = [&] (const char* what) {
+				void* v = eqValue (ctl, b, what);
+				if (!v)
+					throw std::runtime_error ("band " + std::to_string (b) + " has no '" + what + "'");
+				return v;
+			};
+			if (c.contains ("type"))
+			{
+				void* v = need ("type");
+				auto names = stepNames (v);
+				std::string want = lower (c["type"].get<std::string> ());
+				int k = -1;
+				for (size_t i = 0; i < names.size (); ++i)
+					if (lower (names[i]) == want)
+						k = (int)i;
+				if (k < 0)
+				{
+					std::string list;
+					for (auto& n : names)
+						list += (list.empty () ? "" : ", ") + n;
+					throw std::runtime_error ("band " + std::to_string (b) + " type: one of " + list);
+				}
+				todo.push_back ({v, names.size () > 1 ? (float)k / (float)(names.size () - 1) : 0.0f});
+			}
+			if (c.contains ("freq_hz"))
+				number (need ("freq"), c["freq_hz"], 20, 20000, "freq_hz");
+			if (c.contains ("gain_db"))
+				number (need ("gain"), c["gain_db"], -24, 24, "gain_db");
+			if (c.contains ("q"))
+				number (need ("q"), c["q"], 0.5, 12, "q");
+			if (c.contains ("inverted"))
+				todo.push_back ({need ("inv"), c["inverted"].get<bool> () ? 1.0f : 0.0f});
+			if (c.contains ("on"))
+				todo.push_back ({need ("on"), c["on"].get<bool> () ? 1.0f : 0.0f});
+		}
+		for (auto& x : todo)
+			editValue (x.v, MixSlot::SetNormalized, x.normalized);
+		if (args.contains ("bypass"))
+		{
+			void* b = lookupValue (ctl, "eqs:bypass", nullptr);
+			if (!b)
+				throw std::runtime_error ("this channel has no EQ bypass");
+			setSwitch (b, args["bypass"].get<bool> ());
+		}
+		return json {{"track", Session::name (t->po)}, {"eq", eqJson (ctl)}};
+	});
+}
+
+json setChannelStrip (const json& args)
+{
+	return run ([&] {
+		Session s;
+		Node* t = nullptr;
+		void* ctl = insertController (s, args, &t);
+		json out = {{"track", Session::name (t->po)}};
+		if (!args.contains ("module"))
+		{
+			if (!args.contains ("bypass"))
+				throw std::runtime_error ("give 'module' (and module, bypass or params), or 'bypass' for all modules");
+			void* b = lookupValue (ctl, "strips:bypass", nullptr);
+			if (!b)
+				throw std::runtime_error ("this channel has no channel strip");
+			setSwitch (b, args["bypass"].get<bool> ());
+			out["modules_bypass"] = switchedOn (b);
+			return out;
+		}
+		std::vector<MenuEntry> choices;
+		int slot = stripSlotOf (ctl, args["module"].get<std::string> (), choices);
+		void* et = effectType (ctl, slot, "strips");
+		// load: the module named in 'module' (if it is a module name) or in 'load'; null unloads
+		std::string wantName;
+		bool unload = args.contains ("load") && args["load"].is_null ();
+		if (args.contains ("load") && args["load"].is_string ())
+			wantName = args["load"].get<std::string> ();
+		else
+			for (auto& c : choices)
+				if (lower (c.name) == lower (args["module"].get<std::string> ()))
+					wantName = c.name;
+		if (unload || !wantName.empty ())
+		{
+			int value = 0;
+			if (!unload)
+			{
+				for (auto& c : choices)
+					if (lower (c.name) == lower (wantName))
+						value = c.tag;
+				if (!value)
+				{
+					std::string list;
+					for (auto& c : choices)
+						list += (list.empty () ? "" : ", ") + c.name;
+					throw std::runtime_error ("this strip slot offers " + list);
+				}
+			}
+			if (vcall<int32> (et, MixSlot::GetValue) != value)
+			{
+				vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
+				if (vcall<int32> (et, MixSlot::GetValue) != value)
+					throw std::runtime_error ("Cubase did not accept the module");
+			}
+		}
+		bool loaded = vcall<int32> (et, MixSlot::GetValue) > 0;
+		if ((args.contains ("bypass") || args.contains ("params")) && !loaded)
+			throw std::runtime_error ("no module loaded in this slot: give 'load' (one of the available modules)");
+		if (args.contains ("bypass"))
+		{
+			void* b = lookupValue (ctl, slotValue ("strips", slot, "bypass"), nullptr);
+			if (!b)
+				throw std::runtime_error ("module has no bypass switch");
+			setSwitch (b, args["bypass"].get<bool> ());
+		}
+		json mod = stripModuleJson (ctl, slot, choices, false);
+		if (args.contains ("params"))
+			mod["changed"] = applyParams (paramsOf (ctl, slot, "strips"), args["params"]);
+		else if (loaded)
+		{
+			json ps = json::array ();
+			for (auto& p : paramsOf (ctl, slot, "strips"))
+				ps.push_back (paramJson (p));
+			mod["params"] = ps;
+		}
+		out["module"] = mod;
+		return out;
 	});
 }
 
@@ -3190,6 +3555,177 @@ bool findMarker (const std::string& name, double& start, double& end)
 			}
 	}, err);
 	return found;
+}
+
+//========================================================================
+// Tempo and time signature
+//========================================================================
+namespace {
+struct MusicalTrack { FUnknown* track; FUnknown* po; FUnknown* ctx; };
+
+MusicalTrack musicalTrack (Session& s, const Abi::Method& m)
+{
+	auto t = vcall<FUnknown*> (s.project, m);
+	auto po = t ? qiNoRef (t, kProjectObject2IID) : nullptr;
+	if (!po)
+		throw std::runtime_error ("internal: the project has no tempo / signature track");
+	return {t, po, s.context (po)};
+}
+
+bool tempoTrackOff (FUnknown* tempoTrack) { return (vcall<int32> (tempoTrack, MusicSlot::IsFixed) & 0xff) != 0; }
+
+struct TempoEv { FUnknown* po; FUnknown* to; double t; double bpm; };
+
+std::vector<TempoEv> tempoEvents (const MusicalTrack& mt)
+{
+	std::vector<TempoEv> v;
+	for (auto c : Session::children (mt.po))
+		if (auto to = qiNoRef (c, kTempoEventCID))
+			v.push_back ({c, to, Session::start (c, mt.ctx), vcall<float> (to, MusicSlot::Bpm)});
+	std::sort (v.begin (), v.end (), [] (auto& a, auto& b) { return a.t < b.t; });
+	return v;
+}
+
+/** a new tempo event, not inserted yet: position and value set directly (they take effect with the insert) */
+FUnknown* newTempoEvent (Session& s, const MusicalTrack& mt, double t, double bpm)
+{
+	auto to = s.create (kTempoEventCID);
+	auto po = qiNoRef (to, kProjectObject2IID);
+	if (!po)
+		throw std::runtime_error ("internal: tempo event without IProjectObject2");
+	vcall<int32> (to, MusicSlot::SetBpm, mt.ctx, (FUnknown*)nullptr, (float)bpm);
+	vcall<int32> (po, Slot::SetStart, mt.ctx, t, (FUnknown*)nullptr);
+	return po;
+}
+} // namespace
+
+std::optional<double> fixedTempo ()
+{
+	std::optional<double> r;
+	run ([&] {
+		Session s;
+		auto t = vcall<FUnknown*> (s.project, MusicSlot::TempoTrack);
+		if (t && tempoTrackOff (t))
+			r = vcall<float> (t, MusicSlot::FixedTempo);
+		return json ();
+	});
+	return r;
+}
+
+json setTempo (const json& a, const TimeMap& tm)
+{
+	if (!a.contains ("bpm") || !a["bpm"].is_number ())
+		throw std::runtime_error ("'bpm' is required");
+	double bpm = a["bpm"].get<double> ();
+	if (bpm < 30 || bpm > 300)
+		throw std::runtime_error ("bpm must be within 30..300 (Cubase's range)");
+	double at = a.contains ("at") ? tm.parsePosition (a["at"]) : 0.0;
+	bool hasUntil = a.contains ("until") && !a["until"].is_null ();
+	double until = hasUntil ? tm.parsePosition (a["until"]) : 0.0;
+	if (at < 0 || (hasUntil && until <= at + 1e-9))
+		throw std::runtime_error ("'until' must come after 'at'");
+	return run ([&] {
+		Session s;
+		auto mt = musicalTrack (s, MusicSlot::TempoTrack);
+		if (tempoTrackOff (mt.track))
+		{
+			// the project plays one fixed tempo; Cubase keeps it outside the undo history
+			if (at > 1e-9 || hasUntil)
+				throw std::runtime_error ("the tempo track is switched off in this project (fixed tempo): only the tempo of "
+				                          "the whole song can be set (leave out 'at' and 'until'), or switch the tempo "
+				                          "track on in Cubase");
+			vcall<void> (mt.track, MusicSlot::SetFixedTempo, (float)bpm, (float)0);
+			return json {{"fixed_tempo", vcall<float> (mt.track, MusicSlot::FixedTempo)}, {"undo_steps", 0},
+			             {"note", "fixed tempo (tempo track off): Cubase cannot undo this change; set the old value again"}};
+		}
+		auto ev = tempoEvents (mt);
+		auto tempoAt = [&] (double t) {
+			double b = ev.empty () ? 120.0 : ev.front ().bpm;
+			for (auto& e : ev)
+				if (e.t <= t + 1e-6)
+					b = e.bpm;
+			return b;
+		};
+		auto eventAt = [&] (double t) -> TempoEv* {
+			for (auto& e : ev)
+				if (std::fabs (e.t - t) < 1e-6)
+					return &e;
+			return nullptr;
+		};
+		// every position is set before any tempo changes (the edit applies at commit), so bars stay where they were
+		double restore = hasUntil ? tempoAt (until) : 0;
+		int removed = 0;
+		Edit e (s);
+		for (auto& x : ev)
+			if (x.t > at + 1e-6 && (!hasUntil || x.t < until - 1e-6))
+			{
+				e.remove (mt.ctx, x.po);
+				++removed;
+			}
+		if (hasUntil && !eventAt (until))
+			e.insert (mt.ctx, newTempoEvent (s, mt, until, restore));
+		if (auto x = eventAt (at))
+		{
+			e.setBpm (x->to, mt.ctx, bpm);
+			if (vcall<int32> (x->to, MusicSlot::Type) != 0)
+				e.setTempoType (x->to, mt.ctx, 0);
+		}
+		else
+			e.insert (mt.ctx, newTempoEvent (s, mt, at, bpm));
+		e.commit ("MCP: Tempo");
+		json r = {{"undo_steps", 1}};
+		if (removed)
+			r["removed_tempo_changes"] = removed;
+		return r;
+	});
+}
+
+json setTimeSignature (const json& a, const TimeMap& tm)
+{
+	double sec = a.contains ("at") ? tm.parsePosition (a["at"]) : 0.0;
+	double beats = tm.secondsToBeats (sec);
+	if (std::fabs (tm.barStartBeats (beats) - beats) > 1e-6)
+		throw std::runtime_error ("a time signature starts at the beginning of a bar ('at' is " + tm.format (sec) + ")");
+	bool remove = a.value ("remove", false);
+	int num = 0, den = 0;
+	if (!remove)
+	{
+		num = (int)a.value ("numerator", 0);
+		den = (int)a.value ("denominator", 0);
+		if (num < 1 || num > 32 || (den != 1 && den != 2 && den != 4 && den != 8 && den != 16 && den != 32))
+			throw std::runtime_error ("numerator 1..32 and denominator 1, 2, 4, 8, 16 or 32 are required");
+	}
+	return run ([&] {
+		Session s;
+		auto mt = musicalTrack (s, MusicSlot::SignatureTrack);
+		FUnknown *po = nullptr, *so = nullptr;
+		for (auto c : Session::children (mt.po))
+			if (auto x = qiNoRef (c, kSignatureEventCID); x && std::fabs (Session::start (c, mt.ctx) - sec) < 1e-6)
+				po = c, so = x;
+		Edit e (s);
+		if (remove)
+		{
+			if (!po)
+				throw std::runtime_error ("there is no time signature change at " + tm.format (sec));
+			if (sec < 1e-9)
+				throw std::runtime_error ("the time signature at the start of the song cannot be removed; set another one");
+			e.remove (mt.ctx, po);
+		}
+		else if (po)
+			e.setSignature (so, mt.ctx, num, den);
+		else
+		{
+			auto nso = s.create (kSignatureEventCID);
+			auto npo = qiNoRef (nso, kProjectObject2IID);
+			if (!npo)
+				throw std::runtime_error ("internal: signature event without IProjectObject2");
+			vcall<int32> (nso, MusicSlot::SetSignature, mt.ctx, (int32)num, (int32)den, (FUnknown*)nullptr);
+			vcall<int32> (npo, Slot::SetStart, mt.ctx, sec, (FUnknown*)nullptr);
+			e.insert (mt.ctx, npo);
+		}
+		e.commit ("MCP: Taktart");
+		return json {{"undo_steps", 1}};
+	});
 }
 
 } // namespace CubaseMcp::ProjectApi

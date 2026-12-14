@@ -37,6 +37,9 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`set_instrument`](#set_instrument) | Load the instrument of an instrument track | destructive, idempotent |
 | [`get_plugin_params`](#get_plugin_params) | Read effect parameters | read-only, idempotent |
 | [`set_plugin_params`](#set_plugin_params) | Set effect parameters | idempotent |
+| [`get_channel_strip`](#get_channel_strip) | Read a channel's EQ and dynamics | read-only, idempotent |
+| [`set_channel_eq`](#set_channel_eq) | Set the channel EQ | idempotent |
+| [`set_channel_strip`](#set_channel_strip) | Gate, compressor, limiter ... of a channel | idempotent |
 | [`get_sends`](#get_sends) | Read a track's sends | read-only, idempotent |
 | [`set_send`](#set_send) | Route and level a send | idempotent |
 | [`get_automation`](#get_automation) | Read automation | read-only, idempotent |
@@ -45,6 +48,8 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`write_markers`](#write_markers) | Add, change or delete markers | destructive |
 | [`edit_time`](#edit_time) | Insert, delete or clear time | destructive |
 | [`edit_arrangement`](#edit_arrangement) | Move, copy, split or delete parts and audio events | destructive |
+| [`set_tempo`](#set_tempo) | Set the tempo of the song or a section | destructive |
+| [`set_time_signature`](#set_time_signature) | Set or remove a time signature change | destructive |
 | [`update_events`](#update_events) | Mute, volume and fades of parts and audio events | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
@@ -337,6 +342,54 @@ Set parameters of the effect in an insert slot, by name or index, either as a va
 | `slot` | integer | yes | Insert slot 1-16 |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
+## get_channel_strip
+
+**Read a channel's EQ and dynamics**
+
+The channel strip of an audio, instrument or group track: the 4-band channel EQ (per band: on, type, freq_hz, gain_db, q, inverted; bypass) and the strip modules by kind (gate, compressor, tools, saturation, limiter) with the loaded module, the modules available for that slot, bypass and the module's parameters (as get_plugin_params; params: false leaves them out).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `params` | boolean |  | Include module parameters (default true) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_channel_eq
+
+**Set the channel EQ**
+
+Set bands of a track's channel EQ; only the given fields change. A band is inaudible until on: true. All values are checked before anything changes. bypass: true bypasses the whole EQ. Not an undo step: read the old values with get_channel_strip first. Returns the EQ.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `bands` | array of objects |  |  |
+| `bands[].band` | integer | yes | 1 (low) .. 4 (high) |
+| `bands[].freq_hz` | number |  | 20..20000 |
+| `bands[].gain_db` | number |  | -24..24 |
+| `bands[].inverted` | boolean |  | Inverted band (gain mirrored) |
+| `bands[].on` | boolean |  | Band switched on |
+| `bands[].q` | number |  | 0.5..12 |
+| `bands[].type` | string |  | Filter type as get_channel_strip shows it for this band, e.g. "Parametric II", "Low Shelf I", "High Pass II" |
+| `bypass` | boolean |  | Bypass the EQ |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_channel_strip
+
+**Gate, compressor, limiter ... of a channel**
+
+Load and set a channel-strip module of a track. module: a kind (gate, compressor, tools, saturation, limiter) or a module name ("Tube Compressor" loads it in its slot). load: module name for the kind's slot, or null to unload it. bypass: bypass the module, or all modules when no module is given. params: [{name|index, value|normalized}] as set_plugin_params. Not an undo step: read the old state with get_channel_strip first. Returns the module (with its parameters or the changed ones).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `bypass` | boolean |  | Bypass the module (all modules without 'module') |
+| `load` | string or null |  | Module to load in that slot, or null to unload |
+| `module` | string |  | gate \| compressor \| tools \| saturation \| limiter, or a module name |
+| `params` | array of objects |  |  |
+| `params[].index` | integer |  | Parameter index (when names repeat) |
+| `params[].name` | string |  | Parameter name from get_channel_strip |
+| `params[].normalized` | number |  | 0..1 |
+| `params[].value` | string or number or boolean |  | Value in the module's units, e.g. -20, "10 ms", "On" |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
 ## get_sends
 
 **Read a track's sends**
@@ -458,6 +511,31 @@ Edit parts and audio events as a whole (ids from project_overview). move: the fi
 | `op` | `move` \| `copy` \| `duplicate` \| `split` \| `delete` | yes | What to do |
 | `times` | integer |  | duplicate: number of copies (default 1) |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+
+## set_tempo
+
+**Set the tempo of the song or a section**
+
+Tempo in bpm (30..300) from 'at' (default: song start) to 'until' (default: song end). Tempo changes inside the range are removed; with 'until' the tempo that was there before resumes. Bars keep their positions (notes and parts move in time with the tempo, audio events keep their bar). One undo step. The result shows the tempo list.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `at` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `bpm` | number | yes | Tempo in beats per minute |
+| `until` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+
+## set_time_signature
+
+**Set or remove a time signature change**
+
+Time signature from the bar 'at' (default 1) on, until the next change: numerator and denominator (e.g. 3 and 4 for 3/4). remove: true deletes the change at that bar. Bars after it are renumbered; events keep their time. One undo step. The result shows the time signature list.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `at` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `denominator` | integer |  | Note value of a beat: 1, 2, 4, 8, 16 or 32 |
+| `numerator` | integer |  | Beats per bar, 1..32 |
+| `remove` | boolean |  | Remove the time signature change at 'at' |
 
 ## update_events
 
@@ -585,7 +663,7 @@ No parameters.
 
 **Inspect host objects (debug)**
 
-Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). Roots: context, host, plugin, handler. call args: numbers, '#N', 'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes but can corrupt Cubase's state.
+Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). Roots: context, host, plugin, handler. call args: numbers, '#N', 'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0' (double), 'f32:1.0' (float); ret: u64|i32|double|float|obj|void. Calls are guarded against crashes but can corrupt Cubase's state.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

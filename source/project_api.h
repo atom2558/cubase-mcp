@@ -5,6 +5,8 @@
 // named undo step in Cubase. Internal interfaces, vtable slots and object lifetimes stay in here.
 #pragma once
 
+#include <optional>
+
 #include "nlohmann/json.hpp"
 #include <string>
 #include <vector>
@@ -56,6 +58,12 @@ nlohmann::json copyParts (const nlohmann::json& copies, const TimeMap& tm);
 nlohmann::json splitParts (const nlohmann::json& ids, double at, const TimeMap& tm);
 /** mute parts and audio events; volume (dB) and fades of audio events: [{id, muted, volume_db, fade_in, fade_out}] */
 nlohmann::json updateEvents (const nlohmann::json& changes, const TimeMap& tm);
+/** the tempo when the project's tempo track is switched off (fixed tempo), else nothing */
+std::optional<double> fixedTempo ();
+/** tempo from 'at' (default: song start) to 'until' (default: song end), one undo step */
+nlohmann::json setTempo (const nlohmann::json& args, const TimeMap& tm);
+/** time signature from the bar 'at' on, or remove: true; one undo step */
+nlohmann::json setTimeSignature (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getControllers (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json writeControllers (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);
@@ -70,6 +78,10 @@ nlohmann::json setInsert (const nlohmann::json& args);
 nlohmann::json setInstrument (const nlohmann::json& args);
 nlohmann::json getPluginParams (const nlohmann::json& args);
 nlohmann::json setPluginParams (const nlohmann::json& args);
+/** channel strip: EQ bands and the strip modules (gate, compressor, tools, saturation, limiter) */
+nlohmann::json getChannelStrip (const nlohmann::json& args);
+nlohmann::json setChannelEq (const nlohmann::json& args);
+nlohmann::json setChannelStrip (const nlohmann::json& args);
 nlohmann::json getSends (const nlohmann::json& args);
 nlohmann::json setSend (const nlohmann::json& args);
 nlohmann::json getAutomation (const nlohmann::json& args, const TimeMap& tm);

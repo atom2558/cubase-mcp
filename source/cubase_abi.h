@@ -58,6 +58,30 @@ constexpr Abi::Method SetVelocity {"IMidiEvent::setVelocity", 9};
 constexpr Abi::Method InitContent {"IMidiPart::initContent", 7};
 } // namespace Slot
 
+/** event content nodes and their time format (musical: positions in PPQ through the tempo map; linear: seconds) */
+namespace NodeSlot {
+constexpr Abi::Method PartNode {"MMidiPartEvent::node", 75};       // () -> MMidiPart (the part's content, +0x58)
+constexpr Abi::Method TrackNode {"MTrackEvent::node", 75};         // () -> MListNode (the track's events)
+constexpr Abi::Method TimeFormat {"MDataNode::timeFormat", 33};    // () -> const format* (node +0x38)
+constexpr Abi::Method SetTimeFormat {"MDataNode::setTimeFormat", 35}; // (const format*): copied, references kept
+} // namespace NodeSlot
+
+/** tempo and signature tracks (IProject4 slots 13/14 return the ITempoTrack / ISignatureTrack at +352) */
+namespace MusicSlot {
+constexpr Abi::Method TempoTrack {"IProject4::tempoTrack", 13};
+constexpr Abi::Method SignatureTrack {"IProject4::signatureTrack", 14};
+constexpr Abi::Method SetFixedTempo {"ITempoTrack::setFixedTempo", 7}; // (float bpm): direct, no undo
+constexpr Abi::Method FixedTempo {"ITempoTrack::fixedTempo", 8};       // () -> float
+constexpr Abi::Method IsFixed {"ITempoTrack::isFixed", 10};            // () -> bool: tempo track switched off
+constexpr Abi::Method Bpm {"ITempoObject::bpm", 3};                    // () -> float
+constexpr Abi::Method SetBpm {"ITempoObject::setBpm", 4};              // (ctx, edit, float)
+constexpr Abi::Method Type {"ITempoObject::type", 5};                  // () -> 0 jump, 1 ramp (from the event before)
+constexpr Abi::Method SetType {"ITempoObject::setType", 6};            // (ctx, int, edit)
+constexpr Abi::Method Numerator {"ISignatureObject::numerator", 3};    // () -> int16
+constexpr Abi::Method Denominator {"ISignatureObject::denominator", 4};
+constexpr Abi::Method SetSignature {"ISignatureObject::set", 5};       // (ctx, int num, int den, edit)
+} // namespace MusicSlot
+
 /** IAudioEvent2 of MAudioEvent (+64) and the event's own copy */
 namespace AudioSlot {
 constexpr Abi::Method Volume {"IAudioEvent2::volume", 7};          // () -> float, linear gain
@@ -94,6 +118,7 @@ constexpr Abi::Method Lookup {"IController::lookup", 4}; // (const char* name) -
 // Binding::Value (primary vtable)
 constexpr Abi::Method SetValue {"Binding::Value::setValue", 29};
 constexpr Abi::Method GetValue {"Binding::Value::getValue", 30};
+constexpr Abi::Method Max {"Binding::Value::maximum", 33}; // int: highest step of a stepped value (0..7 for an EQ type)
 constexpr Abi::Method GetNormalized {"Binding::Value::getNormalized", 36};
 constexpr Abi::Method SetNormalized {"Binding::Value::setNormalized", 37};
 // Binding::Value edit protocol, as a UI control drives it
