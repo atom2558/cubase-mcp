@@ -81,6 +81,8 @@ nlohmann::json setPluginParams (const nlohmann::json& args);
 /** channel strip: EQ bands and the strip modules (gate, compressor, tools, saturation, limiter) */
 nlohmann::json getChannelStrip (const nlohmann::json& args);
 nlohmann::json setChannelEq (const nlohmann::json& args);
+/** after a render: end the EQ registrations set_channel_eq made to wake the EQ (see project_api.cpp) */
+void releaseEqUsers ();
 nlohmann::json setChannelStrip (const nlohmann::json& args);
 nlohmann::json getSends (const nlohmann::json& args);
 nlohmann::json setSend (const nlohmann::json& args);

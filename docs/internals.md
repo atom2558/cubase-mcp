@@ -309,6 +309,17 @@ type names; the type is a stepped value (`Binding::Value` slot 33 `maximum()` = 
 (band 1: Parametric I/II, Low Shelf I–IV, High Pass I/II; band 4 the high-side counterparts). The names are read by
 setting each step in the model and restoring the old value; the chosen step is then applied with the edit protocol.
 
+**The EQ of a loaded project sleeps.** In a project loaded from disk, a channel's EQ (`VstCtrlEQ`) takes edited
+values into its model and the MixConsole shows them, but the audio does not change until audio runs through the EQ
+while something is registered with its spectrum display. The EQ view registers when it opens (`eqs:fftUseCount` +1;
+VstCtrlEQ `paramChanged` → "enableSpectrum"); after one processed block the EQ follows every change, also after the
+view closes. Channels created in the session were awake already (their EQ is shown in the inspector). With the
+transport stopped Cubase processes nothing on a silent channel, so registering and unregistering at once does not
+wake it. cubase-mcp registers (edit protocol on `eqs:fftUseCount`) when set_channel_eq changes a channel and
+unregisters after the next render (`export_mix`/`analyze_audio`), which has run audio through the EQ. Found in a real
+project: edits became audible only after the channel settings had been open once; `eqs:active`, `eqs:changed` and the
+band switches alone did not wake the EQ.
+
 Strip modules: `strips:slot<n>:effectType` (`VstEffectTypeValue`, menu as for inserts), `strips:slot<n>:bypass`,
 `strips:slot<n>:param:<i>` (`VstParamValue`, named through the plug-in's IEditController), `strips:bypass` for all.
 In the default order slot 1 offers Noise Gate, 2 Standard/Tube/VintageCompressor, 3 is the EQ position (empty menu),

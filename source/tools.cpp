@@ -343,6 +343,13 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	if (r.file.empty ())
 		throw std::runtime_error ("Cubase did not report the rendered file");
 	r.file = moveToRenderCache (r.file);
+	try
+	{
+		P::releaseEqUsers (); // the render ran audio through every woken EQ
+	}
+	catch (const std::exception&)
+	{
+	}
 	return r;
 }
 

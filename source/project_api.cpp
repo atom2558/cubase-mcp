@@ -2773,6 +2773,22 @@ std::vector<std::string> stepNames (void* v)
 	return out;
 }
 
+/** Waking the channel EQ. In a loaded project the EQ of a channel does not process the values it is given until
+ *  audio runs through it while something is registered with its spectrum display: the EQ view registers when it
+ *  opens (eqs:fftUseCount, VstCtrlEQ "enableSpectrum"); after one processed block the EQ follows every change, also
+ *  once the view is gone. Cubase processes nothing while the transport stands still and the channel is silent, so
+ *  cubase-mcp registers when it sets the EQ and unregisters after the next render (releaseEqUsers), when the EQ has
+ *  certainly processed audio. Playback in Cubase wakes it as well. */
+void* eqUsers (void* ctl) { return lookupValue (ctl, "eqs:fftUseCount", nullptr); }
+
+void addEqUser (void* ctl, int32 delta)
+{
+	if (void* users = eqUsers (ctl))
+		editValue (users, MixSlot::SetValue, std::max<int32> (0, vcall<int32> (users, MixSlot::GetValue) + delta));
+}
+
+std::set<std::string> gEqUsers; // tracks ("trk_...") registered by cubase-mcp, released after the next render (main thread)
+
 json eqJson (void* ctl)
 {
 	json bands = json::array ();
@@ -2956,7 +2972,28 @@ json setChannelEq (const json& args)
 				throw std::runtime_error ("this channel has no EQ bypass");
 			setSwitch (b, args["bypass"].get<bool> ());
 		}
+		std::string id = idOf ("trk_", t->po);
+		if (gEqUsers.insert (id).second)
+			addEqUser (ctl, +1);
 		return json {{"track", Session::name (t->po)}, {"eq", eqJson (ctl)}};
+	});
+}
+
+void releaseEqUsers ()
+{
+	run ([&] {
+		Session s;
+		for (auto& id : gEqUsers)
+			try
+			{
+				if (void* ctl = channelController (s.track (json (id))))
+					addEqUser (ctl, -1);
+			}
+			catch (const std::exception&) // track deleted meanwhile: nothing to release
+			{
+			}
+		gEqUsers.clear ();
+		return json ();
 	});
 }
 
