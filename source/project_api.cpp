@@ -602,21 +602,25 @@ struct Edit
 	/** Pitch of an audio event as the info line sets it (Transpose / Fine-Tune): IAudioEvent2 has no setter,
 	 *  so this follows IAudioEvent2::setVolume's own recipe with the pitch command: PAudioPitchCommand
 	 *  (factor, MAudioEvent, the context's edit target) appended to this edit (docs/internals.md). */
-	void setPitch (FUnknown* ae, FUnknown* ctx, double factor)
+	void setPitch (FUnknown* ae, FUnknown* ctx, double factor) { eventFactor (ae, ctx, "PAudioPitchCommand", factor); }
+	/** Realtime time stretch of an audio event (the "StrF" factor, as "Sizing applies time stretch" sets it):
+	 *  PAudioStretchCommand, same recipe as the pitch. */
+	void setStretch (FUnknown* ae, FUnknown* ctx, double factor) { eventFactor (ae, ctx, "PAudioStretchCommand", factor); }
+	void eventFactor (FUnknown* ae, FUnknown* ctx, const std::string& command, double factor)
 	{
 		using Ctor = void* (*) (void* self, void* event, void* target, double factor);
 		using Add = void (*) (void* edit, void* command);
 		using Target = void* (*) (void* context);
-		auto ctor = (Ctor)Abi::function ("PAudioPitchCommand::PAudioPitchCommand");
+		auto ctor = (Ctor)Abi::function ((command + "::" + command).c_str ());
 		auto add = (Add)Abi::function ("ProjectEdit::addCommand");
-		size_t size = Abi::field ("PAudioPitchCommand::size");
+		size_t size = Abi::field ((command + "::size").c_str ());
 		size_t slot = Abi::field ("MContext::editTarget");
 		void* event = objectTop (ae);
 		void* context = objectTop (ctx);
 		void* edit = objectTop (e);
 		if (Introspect::className (event).find ("AudioEvent") == std::string::npos ||
 		    Introspect::className (context).find ("Context") == std::string::npos)
-			throw std::runtime_error ("internal: unexpected objects for the pitch command");
+			throw std::runtime_error ("internal: unexpected objects for the " + command);
 		void** vt = *(void***)context;
 		void* target = ((Target)vt[slot / sizeof (void*)]) (context);
 		if (!target)
@@ -728,6 +732,14 @@ json noteJson (Session& s, FUnknown* npo, const NoteData& d, const TimeMap& tm, 
 
 /** Transpose (semitones) and fine-tune (cents) of an audio event, from its pitch factor
  *  2^((100 * semitones + cents) / 1200); the semitones are the nearest, cents within +-50 as in the info line. */
+/** Realtime stretch factor of an audio event (1.0 = original speed, 2.0 = twice as long). */
+double stretchOf (FUnknown* ae)
+{
+	using Get = double (*) (void* event);
+	double f = ((Get)Abi::function ("MAudioEvent::stretchFactor")) (objectTop (ae));
+	return f > 0 ? f : 1.0;
+}
+
 std::pair<int, int> pitchOf (FUnknown* ae)
 {
 	using Get = double (*) (void* event);
@@ -772,6 +784,7 @@ json partJson (Session& s, Node& p, FUnknown* trackCtx, const TimeMap& tm)
 			auto [semi, cents] = pitchOf (ae);
 			j["transpose"] = semi;
 			j["fine_tune"] = cents;
+			j["stretch"] = std::round (stretchOf (ae) * 10000) / 10000;
 		}
 		catch (const std::exception&)
 		{
@@ -2040,7 +2053,7 @@ json updateEvents (const json& changes, const TimeMap& tm)
 			Node* t = nullptr;
 			Node& p = eventNode (s, c.value ("id", ""), t);
 			bool audio = qiNoRef (p.po, kAudioEvent2IID) != nullptr;
-			for (auto k : {"volume_db", "fade_in", "fade_out", "transpose", "fine_tune"})
+			for (auto k : {"volume_db", "fade_in", "fade_out", "transpose", "fine_tune", "stretch"})
 				if (c.contains (k) && !audio)
 					throw std::runtime_error (std::string (k) + " applies to audio events; '" + c.value ("id", "") + "' is a MIDI part");
 			us.push_back ({&p, t, &c});
@@ -2076,13 +2089,42 @@ json updateEvents (const json& changes, const TimeMap& tm)
 					if (off + (na - a) < -1e-6)
 						throw std::runtime_error ("'" + id + "' cannot start before " + tm.format (a - off) +
 						                          ": its audio begins there");
-					e.setStart (u.p->po, tctx, na); // moves the event as a whole ...
-					e.setEnd (u.p->po, tctx, nb);   // ... so the end and the offset are set after it
+					// the edit's commands are built against the event as it is now and keep its length: setStart
+					// moves the event as a whole, so the end is given as the start-relative end it must have
+					// before that move (measured: start 2 + end 4 otherwise ends at 5)
+					e.setStart (u.p->po, tctx, na);
 					e.setOffset (u.p->po, tctx, std::max (0.0, off + (na - a)));
+					e.setEnd (u.p->po, tctx, a + (nb - na));
 				}
 				else if (std::fabs (nb - b) > 1e-9)
 					e.setEnd (u.p->po, tctx, nb);
 				a = na, b = nb;
+			}
+			// time stretch: the audio plays slower/faster without changing pitch; the event's length, clip
+			// offset and fades scale with it (as "Sizing applies time stretch" does)
+			if (c.contains ("stretch"))
+			{
+				if (c.contains ("start") || c.contains ("end"))
+					throw std::runtime_error ("stretch and start/end in one change: stretch first, then trim");
+				double want = c["stretch"].get<double> ();
+				if (!(want >= 0.1 && want <= 10.0))
+					throw std::runtime_error ("stretch: 0.1..10 (1 = original speed, 2 = twice as long)");
+				double old = stretchOf (ae);
+				double r = want / old;
+				if (std::fabs (r - 1.0) > 1e-6)
+				{
+					double off = vcall<double> (u.p->po, Slot::Offset, tctx);
+					double fin = vcall<double> (ae, AudioSlot::FadeIn, tctx), fout = vcall<double> (ae, AudioSlot::FadeOut, tctx);
+					e.setStretch (ae, tctx, want);
+					if (off > 1e-9) // the offset first: setting it moves the end along
+						e.setOffset (u.p->po, tctx, off * r);
+					e.setEnd (u.p->po, tctx, a + (b - a) * r);
+					if (fin > 0 && !c.contains ("fade_in"))
+						e.setFadeIn (ae, tctx, fin * r);
+					if (fout > 0 && !c.contains ("fade_out"))
+						e.setFadeOut (ae, tctx, fout * r);
+					b = a + (b - a) * r;
+				}
 			}
 			if (c.contains ("muted"))
 				e.setMuted (u.p->po, tctx, c["muted"].get<bool> ());

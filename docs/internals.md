@@ -192,6 +192,7 @@ times, because it resets the length.
 | Copy an audio event | `MAudioEvent` primary vtable slot 26 `clone(0)` (copy constructor: same clip, offset, volume, fades, name) → `setStart(ctx(track), t, null)` on the copy → `edit.insert(ctx(track), copy)` → commit |
 | Split an audio event | clone → `setStart`/`setEnd`/clip offset (old offset + distance to the split point)/fade-in 0 directly on the copy → insert; `setFadeOut(0)` and `setEnd(at)` on the original through the edit → commit (one undo step) |
 | Volume / fades / mute | `IAudioEvent2` setters and `setMuted` with the edit → commit |
+| Time-stretch an audio event | `PAudioStretchCommand(factor, event, edit target)` like the pitch, plus clip offset / end / fades scaled by the same ratio in the same edit → commit |
 | Transpose an audio event | `PAudioPitchCommand(factor, event, context edit target)` appended to the edit like `setVolume` does (see Audio events) → commit |
 | Trim an audio event | new start: `setStart(ctx(track), t, edit)` (moves the event as a whole), then `setEnd` back to the wanted end and `setOffset(old offset + (new start - old start))`, all in one edit; new end only: `setEnd` → commit. Cubase keeps the offset ≥ 0, so a start before the clip's beginning is refused up front |
 | Move a track into a folder | `edit.remove(ctx(old folder or null), track)` + `edit.insert(ctx(new folder or null), track)` of the same object in one edit → commit: the track keeps its parts and its channel (settings, inserts, routing); one undo step |
@@ -262,6 +263,18 @@ field 0x22879) builds `PAudioPitchCommand` (0x38 bytes, ctor 0x1001469d0(this, e
 is part of the edit's undo step like volume and fades. All of it is found by code: the setVolume body and the
 constructor (its vtable reference) as patterns, the append function through setVolume's call, the 0xd8 from
 setVolume's `ldr`, the size from every `mov w0, #0x38; bl new; ...; bl PAudioPitchCommand`.
+
+**Time stretch (realtime) — verified.** The same pattern with the attribute `StrF` (stretch factor relative to the
+original audio, 1.0 = none; read 0x100120f58) and `PAudioStretchCommand` (0x38 bytes, ctor 0x100146b90 with the
+same arguments and layout as the pitch command; its do-slot swaps the factor in and out for undo). Cubase's own user
+is "Sizing applies time stretch" (0x1000f1454): it clamps the factor to 0.1..10 (the algorithm's limits) and adds,
+in the same macro, the stretch command and a sizing command that scales the event's length and clip offset by the
+same ratio, and scales the fades. cubase-mcp does the same in one edit: stretch command, offset, end, fades. A 1 kHz
+/ 500 Hz test file stretched ×2 plays 1000.0 Hz and 500.0 Hz in twice the time; ×0.5 halves it; undo restores it.
+
+**Edit setters work on the event as it was.** In one IProjectEdit, `setStart` moves an event as a whole, and a later
+`setEnd` in the same edit is applied relative to the event's start before that move (measured: start bar 2 + end
+bar 4 ended at bar 5). Trimming the start therefore passes `old start + (new end − new start)` as the end.
 
 **Renders follow some edits one idle pass late.** Cubase derives an audio event's fade data (and applies the undo
 of an event volume) on its next idle pass; an `ExportMix` started right after the edit plays the old state

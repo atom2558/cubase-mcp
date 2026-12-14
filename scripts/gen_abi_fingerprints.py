@@ -133,6 +133,10 @@ FUNCTIONS = [
     ("PAudioPitchCommand::PAudioPitchCommand", 0x1001469d0),
     # MAudioEvent's pitch factor ("PitF" attribute, 1.0 = untransposed) -> double
     ("MAudioEvent::pitchFactor", 0x10011e11c),
+    # PAudioStretchCommand(this, double factor, MAudioEvent*, edit target): realtime time stretch ("StrF")
+    ("PAudioStretchCommand::PAudioStretchCommand", 0x100146b90),
+    # MAudioEvent's stretch factor ("StrF" attribute, 1.0 = original speed) -> double
+    ("MAudioEvent::stretchFactor", 0x100120f58),
 ]
 
 FUNCTION_VIAS = [
@@ -167,6 +171,8 @@ FIELDS = [
     ("MContext::editTarget", 0x1001203bc, 10, 20, 0xd8),
     # sizeof (PAudioPitchCommand): mov w0, #0x38; bl operator new; ...; bl PAudioPitchCommand (every caller agrees)
     ("PAudioPitchCommand::size", 0x10004b860, 0, 7, 0x38),
+    # sizeof (PAudioStretchCommand), from "Sizing applies time stretch": mov w0, #0x38; bl new; ...; bl ctor
+    ("PAudioStretchCommand::size", 0x1000f168c, 0, 12, 0x38),
     # sizeof (MMacroCommand): mov w0, #0x48; bl operator new; mov x19, x0; bl MMacroCommand::MMacroCommand.
     # Hundreds of places allocate it this way; all of them must agree on the size (consensus).
     ("MMacroCommand::size", 0x10006a134, 0, 4, 0x48),
@@ -177,8 +183,9 @@ FIELDS = [
 FIELD_CALLS = [
     ("MMacroCommand::size", 3, "MMacroCommand::MMacroCommand"),
     ("PAudioPitchCommand::size", 6, "PAudioPitchCommand::PAudioPitchCommand"),
+    ("PAudioStretchCommand::size", 11, "PAudioStretchCommand::PAudioStretchCommand"),
 ]
-CONSENSUS = {"MMacroCommand::size", "PAudioPitchCommand::size"}
+CONSENSUS = {"MMacroCommand::size", "PAudioPitchCommand::size", "PAudioStretchCommand::size"}
 
 
 def bl_target(img, a):

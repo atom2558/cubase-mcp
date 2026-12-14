@@ -38,7 +38,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `get_markers`, `write_markers` | Markers and cycle markers (song sections) |
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
 | `edit_arrangement` | Move, copy, duplicate, split or delete MIDI parts and audio events |
-| `update_events` | Trim parts and audio events; mute; volume, fade-in/out and pitch (transpose, fine-tune) of audio events |
+| `update_events` | Trim parts and audio events; mute; volume, fade-in/out, pitch (transpose, fine-tune) and realtime time stretch of audio events |
 | `set_tempo`, `set_time_signature` | Tempo of the song or a section; time signature changes |
 | `get_channel_strip`, `set_channel_eq`, `set_channel_strip` | Channel EQ, gate, compressor, saturation, limiter |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |

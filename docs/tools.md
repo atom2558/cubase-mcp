@@ -51,7 +51,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`edit_arrangement`](#edit_arrangement) | Move, copy, split or delete parts and audio events | destructive |
 | [`set_tempo`](#set_tempo) | Set the tempo of the song or a section | destructive |
 | [`set_time_signature`](#set_time_signature) | Set or remove a time signature change | destructive |
-| [`update_events`](#update_events) | Trim, mute, volume, fades and pitch of parts and audio events | destructive |
+| [`update_events`](#update_events) | Trim, mute, volume, fades, pitch and time stretch of parts and audio events | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
@@ -559,9 +559,9 @@ Time signature from the bar 'at' (default 1) on, until the next change: numerato
 
 ## update_events
 
-**Trim, mute, volume, fades and pitch of parts and audio events**
+**Trim, mute, volume, fades, pitch and time stretch of parts and audio events**
 
-Change parts and audio events (ids from project_overview, which also shows these values): start and end trim them (audio events: start and end, the audio stays where it is in the project, so a later start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade); transpose (semitones, -48..48) and fine_tune (cents, -100..100) of audio events, as in the info line: real-time pitch shift, the length stays (an omitted one of the two keeps its value). All changes are one undo step.
+Change parts and audio events (ids from project_overview, which also shows these values): start and end trim them (audio events: start and end, the audio stays where it is in the project, so a later start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade); transpose (semitones, -48..48) and fine_tune (cents, -100..100) of audio events, as in the info line: real-time pitch shift, the length stays (an omitted one of the two keeps its value); stretch (audio events: realtime time stretch factor relative to the original audio, 0.1..10, 1 = original speed, 2 = twice as long, pitch unchanged; the event's length, clip offset and fades scale with it, as with Cubase's 'Sizing applies time stretch'). All changes are one undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -573,6 +573,7 @@ Change parts and audio events (ids from project_overview, which also shows these
 | `changes[].id` | string | yes | Part / audio event id |
 | `changes[].muted` | boolean |  | Mute or unmute |
 | `changes[].start` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `changes[].stretch` | number |  | Audio event time stretch factor (0.1..10, 1 = original speed) |
 | `changes[].transpose` | integer |  | Audio event pitch in semitones (-48..48, 0 = original) |
 | `changes[].volume_db` | number or null |  | Event volume in dB (0 = unchanged level) |
 

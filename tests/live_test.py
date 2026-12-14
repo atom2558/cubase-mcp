@@ -503,8 +503,10 @@ def main():
         tool("undo", {"steps": c.get("undo_steps", 1)})
         report(len(ev()) == 1, "undo restores the audio event")
         # trim: the sine runs bars 1-9 (16 s at 120 bpm); a later start cuts bar 1 off, the audio stays in place
+        end0 = ev()[0]["end_s"]
         t = tool("update_events", {"changes": [{"id": e, "start": 2}]})["events"][0]
-        report(t["start"] == "2.1.1.0" and abs(t["clip_offset_s"] - 2.0) < 1e-3, "update_events start trims the event",
+        report(t["start"] == "2.1.1.0" and abs(t["clip_offset_s"] - 2.0) < 1e-3 and abs(t["end_s"] - end0) < 1e-3,
+               "update_events start trims the event (end stays)",
                f"{t['start']} offset {t['clip_offset_s']}")
         expect_lufs("trimmed start: bar 1 silent", None, 1, 2)
         expect_lufs("... the rest still in place", -20, 3, 4)
@@ -536,6 +538,20 @@ def main():
         tool("undo", {"steps": 2})
         t = ev()[0]
         report(t.get("transpose") == 0 and t.get("fine_tune") == 0, "undo of the pitch changes", f"{t.get('transpose')} {t.get('fine_tune')}")
+        # time stretch: twice as long, same pitch; the trimmed start (clip offset) scales with it
+        tool("update_events", {"changes": [{"id": e, "start": 2}]})
+        t = tool("update_events", {"changes": [{"id": e, "stretch": 2}]})["events"][0]
+        hzs = tone_hz(tool("export_mix", {"from": 12, "to": 13})["file"])
+        report(t.get("stretch") == 2.0 and t["start"] == "2.1.1.0" and t["end"] == "16.1.1.0" and abs(t["clip_offset_s"] - 4.0) < 1e-3
+               and abs(hzs - hz) < 5, "update_events stretch 2: twice as long, same pitch",
+               f"{t['start']}-{t['end']} offset {t['clip_offset_s']}, {hzs:.1f} Hz (want {hz:.1f})")
+        expect_lufs("stretched: audible near its new end", -20, 15, 16)
+        t = tool("update_events", {"changes": [{"id": e, "stretch": 0.5}]})["events"][0]
+        report(t["end"] == "5.3.1.0" and abs(t["clip_offset_s"] - 1.0) < 1e-3, "update_events stretch 0.5 (relative to the original audio)",
+               f"{t['end']} offset {t['clip_offset_s']}")
+        tool("undo", {"steps": 3})
+        t = ev()[0]
+        report(t.get("stretch") == 1.0 and t["start"] == "1.1.1.0" and t["end"] == "9.1.1.0", "undo of the stretch", f"{t.get('stretch')} {t['start']}-{t['end']}")
     step("audio events", audio_events)
 
     # --- tempo and time signature -----------------------------------------------------------------
