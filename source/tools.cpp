@@ -944,6 +944,24 @@ static void resolveMarkerRefs (json& v)
 	v = seconds (atEnd ? en : st);
 }
 
+/** Top-level argument check against the tool's schema: unknown names and missing required
+ *  arguments are errors, so a misspelled argument never silently does something else. */
+static void checkArgs (const Tool& t, const json& a)
+{
+	const json& props = t.input.value ("properties", json::object ());
+	for (auto& [k, v] : a.items ())
+		if (!props.contains (k))
+		{
+			std::string known;
+			for (auto& [pk, pv] : props.items ())
+				known += (known.empty () ? "" : ", ") + pk;
+			throw std::runtime_error ("unknown argument '" + k + "' (accepted: " + known + ")");
+		}
+	for (auto& r : t.input.value ("required", json::array ()))
+		if (!a.contains (r.get<std::string> ()))
+			throw std::runtime_error ("missing required argument '" + r.get<std::string> () + "'");
+}
+
 static json withMarkers (const Tool& t, json a)
 {
 	if (a.contains ("section") && a["section"].is_string ())
@@ -1015,6 +1033,8 @@ Result call (const std::string& name, const json& args)
 	}
 	try
 	{
+		if (!it->debug)
+			checkArgs (*it, args);
 		json out = it->run (it->debug ? args : withMarkers (*it, args));
 		r.structured = out.is_object () ? out : json {{"result", out}};
 		r.text = r.structured.dump (1);

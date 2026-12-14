@@ -2000,8 +2000,22 @@ json setPluginParams (const json& args)
 			else if (c.contains ("value"))
 			{
 				std::string v = c["value"].is_string () ? c["value"].get<std::string> () : c["value"].dump ();
-				auto u = utf16 (v);
-				vcall<void> (iface (p->value, "Steinberg::IValue2"), FxSlot::FromString, u.c_str (), (int32)0);
+				std::string lv = lower (v);
+				float target;
+				if (c["value"].is_boolean () || lv == "on" || lv == "off")
+					target = (c["value"].is_boolean () ? c["value"].get<bool> () : lv == "on") ? 1.0f : 0.0f;
+				else
+				{
+					// Let the parameter parse the text (units, scaling), then apply the resulting
+					// normalized value through the edit protocol: fromString alone only changes the
+					// model and the plug-in never hears about it.
+					float before = vcall<float> (p->value, MixSlot::GetNormalized);
+					auto u = utf16 (v);
+					vcall<void> (iface (p->value, "Steinberg::IValue2"), FxSlot::FromString, u.c_str (), (int32)0);
+					target = vcall<float> (p->value, MixSlot::GetNormalized);
+					vcall<void> (p->value, MixSlot::SetNormalized, before); // restore, so the edit below is a real change
+				}
+				editValue (p->value, MixSlot::SetNormalized, target);
 			}
 			else
 				throw std::runtime_error ("give 'value' (as shown, e.g. \"300 ms\", \"On\") or 'normalized' (0..1)");
