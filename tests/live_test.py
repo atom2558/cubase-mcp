@@ -247,6 +247,47 @@ def main():
         report(r.get("name") == M + "2", "update_track rename")
     step("midi", midi)
 
+    # --- arrangement: parts as a whole --------------------------------------------------------------
+    R = PREFIX + "Arr"
+
+    def arrangement():
+        tool("add_track", {"type": "midi", "name": R})
+        created.append(R)
+        tool("write_notes", {"track": R, "start": 1, "notes": [{"pitch": 60, "start": 0, "length": 3}, {"pitch": 62, "start": 2}]})
+        tool("write_controllers", {"track": R, "start": 1, "events": [{"type": "cc", "controller": 1, "start": 3, "value": 90}]})
+
+        def parts():
+            return tool("get_notes", {"track": R})["parts"]
+
+        bps = tool("project_overview")["tempo"][0]["bpm"] / 60.0
+
+        def shape(p):  # notes relative to their part, so copies compare equal
+            return [(n["pitch"], round(n["start"] - p["start_s"] * bps, 3), n["length"]) for n in p["notes"]]
+
+        pid = parts()[0]["id"]
+        m = tool("edit_arrangement", {"op": "move", "ids": [pid], "to": 3})
+        p = parts()[0]
+        # right after the move the notes must read at their new place (Cubase updates part contexts lazily)
+        report(m.get("moved", [{}])[0].get("start") == "3.1.1.0" and [n["pos"] for n in p["notes"]] == ["3.1.1.0", "3.3.1.0"],
+               "edit_arrangement move: part and its notes", str([n["pos"] for n in p["notes"]]))
+        original = shape(p)
+        d = tool("edit_arrangement", {"op": "duplicate", "ids": [pid], "times": 2})
+        c = tool("edit_arrangement", {"op": "copy", "ids": [pid], "to": 9})
+        ps = parts()
+        report([q["start"] for q in ps] == ["3.1.1.0", "4.1.1.0", "5.1.1.0", "9.1.1.0"] and all(shape(q) == original for q in ps),
+               "edit_arrangement duplicate x2 / copy: same content at new places",
+               str([(q["start"], shape(q)) for q in ps]))
+        report(all(x.get("events") == 3 for x in d.get("copies", []) + c.get("copies", [])), "copies carry notes and controllers")
+        s = tool("edit_arrangement", {"op": "split", "ids": [ps[-1]["id"]], "at": "9.2.1.0"})
+        ps = parts()
+        report([(q["start"], [n["pitch"] for n in q["notes"]]) for q in ps[-2:]] == [("9.1.1.0", [60]), ("9.2.1.0", [62])]
+               and s.get("notes_across_split") == 1, "edit_arrangement split", str([(q["start"], q["end"]) for q in ps[-2:]]))
+        tool("undo", {"steps": s.get("undo_steps", 2)})
+        report([(q["start"], q["end"]) for q in parts()][-1] == ("9.1.1.0", "10.1.1.0"), "undo of split restores the part")
+        x = tool("edit_arrangement", {"op": "delete", "ids": [q["id"] for q in parts()[1:]]})
+        report(len(x.get("deleted", [])) == 3 and len(parts()) == 1, "edit_arrangement delete")
+    step("arrangement", arrangement)
+
     # --- commands ---------------------------------------------------------------------------------
     def commands():
         r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})

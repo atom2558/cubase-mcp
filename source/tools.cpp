@@ -140,6 +140,66 @@ static json checked (json r)
 static double num (const json& v, double def) { return v.is_number () ? v.get<double> () : def; }
 
 //------------------------------------------------------------------------
+// Arrangement edits on parts as a whole
+//------------------------------------------------------------------------
+/** start and end (seconds) of every part / audio event, from project_overview */
+static std::map<std::string, std::pair<double, double>> eventSpans (const P::TimeMap& tm)
+{
+	std::map<std::string, std::pair<double, double>> m;
+	json ov = checked (P::overview (tm));
+	for (auto& t : ov["tracks"])
+		for (auto& p : t.value ("parts", json::array ()))
+			m[p["id"].get<std::string> ()] = {p.value ("start_s", 0.0), p.value ("end_s", 0.0)};
+	return m;
+}
+
+static json editArrangement (const json& a)
+{
+	auto tm = timeMap ();
+	std::string op = a.value ("op", "");
+	json ids = a.value ("ids", json::array ());
+	if (!ids.is_array () || ids.empty ())
+		throw std::runtime_error ("give the ids of the parts / audio events (project_overview)");
+	auto spans = eventSpans (tm);
+	double first = 1e300, last = -1e300;
+	for (auto& id : ids)
+	{
+		auto it = spans.find (id.get<std::string> ());
+		if (it == spans.end ())
+			throw std::runtime_error ("no part or audio event '" + id.get<std::string> () + "' (see project_overview)");
+		first = std::min (first, it->second.first);
+		last = std::max (last, it->second.second);
+	}
+	auto at = [&] (const std::string& id, double base) {
+		return json (std::to_string (spans[id].first - first + base) + "s");
+	};
+	if (op == "delete")
+		return checked (P::deleteEvents (ids));
+	if (op == "move")
+	{
+		double to = tm.parsePosition (a.value ("to", json ()));
+		json moves = json::array ();
+		for (auto& id : ids)
+			moves.push_back ({{"id", id}, {"to", at (id, to)}});
+		return checked (P::moveEvents (moves, tm));
+	}
+	if (op == "copy" || op == "duplicate")
+	{
+		// copy: one copy at 'to'; duplicate: 'times' copies back to back after the given block
+		int times = op == "copy" ? 1 : std::clamp (a.value ("times", 1), 1, 64);
+		double base = op == "copy" ? tm.parsePosition (a.value ("to", json ())) : last;
+		json copies = json::array ();
+		for (int i = 0; i < times; ++i)
+			for (auto& id : ids)
+				copies.push_back ({{"id", id}, {"to", at (id, base + i * (last - first))}});
+		return checked (P::copyParts (copies, tm));
+	}
+	if (op == "split")
+		return checked (P::splitParts (ids, tm.parsePosition (a.value ("at", json ())), tm));
+	throw std::runtime_error ("op must be move, copy, duplicate, split or delete");
+}
+
+//------------------------------------------------------------------------
 // Schema helpers
 //------------------------------------------------------------------------
 static json obj (json props, json required = json::array ())
@@ -638,6 +698,22 @@ static std::vector<Tool> makeTools ()
 	                   {"action", "from", "to"}),
 	              {false, true, false},
 	              [] (const json& a) { return checked (P::editTime (a, timeMap ())); }});
+
+	t.push_back ({"edit_arrangement",
+	              "Move, copy, split or delete parts and audio events",
+	              "Edit parts and audio events as a whole (ids from project_overview). move: the first to 'to', several ids "
+	              "keep their distances. delete. copy: copies at 'to' (distances kept). duplicate: 'times' copies back to "
+	              "back right after the given block. split: at 'at'; notes that start before 'at' stay in the left part. "
+	              "copy, duplicate and split work on MIDI parts and name the new ids. The result gives undo_steps (move, "
+	              "delete: 1; copy, duplicate, split: 2) for undo.",
+	              obj ({{"op", oneOf ({"move", "copy", "duplicate", "split", "delete"}, "What to do")},
+	                    {"ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Part / audio event ids"}}},
+	                    {"to", kPos},
+	                    {"at", kPos},
+	                    {"times", integer ("duplicate: number of copies (default 1)")}},
+	                   {"op", "ids"}),
+	              {false, true, false},
+	              [] (const json& a) { return editArrangement (a); }});
 
 	t.push_back ({"import_audio",
 	              "Import audio files",

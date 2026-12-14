@@ -183,7 +183,22 @@ times, because it resets the length.
 | Change velocity | `IMidiEvent.setVelocity(ctx(part), v, edit)` → commit |
 | Change pitch or timing | remove the note and insert a changed copy in the same edit |
 | Insert / delete / clear time | `edit.insertTime(project, a, b)` or `edit.deleteTime(project, 1 or 0, a, b)` → commit |
+| Move a part / audio event | `IProjectObject2.setStart(ctx(track), t, edit)` → commit; the length and the content move with it |
+| Delete a part / audio event | `edit.remove(ctx(track), part)` → commit |
+| Copy a MIDI part | edit 1: new part at the target → commit; edit 2: every note and controller rebuilt into `ctx(new part)` → commit (a part's content context exists only once the part is inserted) |
+| Split a MIDI part | edit 1: new empty right part → commit; edit 2: events from the split point on move over (remove + insert), `setEnd` of the left part → commit |
 | Undo | command `Edit/Undo` |
+
+**Part contexts follow the part lazily.** Event times through `ctx(part)` are project seconds: the `MEditContext`
+(`start()` = `MContext` slot 31 → event position + an offset cached at `MEditContext+0x78`, converted with the
+time format at `+0x50`) caches the part's position and is brought up to date only on Cubase's next idle pass.
+Right after a part moved, its events still read (and would be written) at the old position. Every edit that can
+move parts therefore takes a probe (one event per MIDI part, its time and its part's start) before the edit and
+afterwards waits, off the main thread, until each probe reads its old time plus the distance its part moved
+(`settle()` in project_api.cpp; usually one or two idle passes).
+
+Cubase commands (`Edit/Duplicate`, `Edit/Split at Cursor`, `Edit/Select None` ...) act on the window that has the
+focus and are refused while Cubase is not the active application, so the arrangement edits do not use them.
 
 ## 6a. MIDI controllers, markers, mixer, inserts
 

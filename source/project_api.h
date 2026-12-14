@@ -47,6 +47,13 @@ nlohmann::json editNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json addTrack (const nlohmann::json& args);
 nlohmann::json updateTrack (const nlohmann::json& args);
 nlohmann::json editTime (const nlohmann::json& args, const TimeMap& tm);
+/** Parts and audio events as a whole: move ([{id, to}]) and delete, one undo step each. */
+nlohmann::json moveEvents (const nlohmann::json& moves, const TimeMap& tm);
+nlohmann::json deleteEvents (const nlohmann::json& ids);
+/** copies of MIDI parts: [{id, to}]; two undo steps (the parts, then their content) */
+nlohmann::json copyParts (const nlohmann::json& copies, const TimeMap& tm);
+/** split MIDI parts at a position (seconds); two undo steps */
+nlohmann::json splitParts (const nlohmann::json& ids, double at, const TimeMap& tm);
 nlohmann::json getControllers (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json writeControllers (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);

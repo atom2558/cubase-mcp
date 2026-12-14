@@ -44,6 +44,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`get_markers`](#get_markers) | List markers and sections | read-only, idempotent |
 | [`write_markers`](#write_markers) | Add, change or delete markers | destructive |
 | [`edit_time`](#edit_time) | Insert, delete or clear time | destructive |
+| [`edit_arrangement`](#edit_arrangement) | Move, copy, split or delete parts and audio events | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
@@ -442,6 +443,20 @@ Arrange sections across all tracks in one undo step. insert: insert empty time i
 | `from` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 | `to` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+
+## edit_arrangement
+
+**Move, copy, split or delete parts and audio events**
+
+Edit parts and audio events as a whole (ids from project_overview). move: the first to 'to', several ids keep their distances. delete. copy: copies at 'to' (distances kept). duplicate: 'times' copies back to back right after the given block. split: at 'at'; notes that start before 'at' stay in the left part. copy, duplicate and split work on MIDI parts and name the new ids. The result gives undo_steps (move, delete: 1; copy, duplicate, split: 2) for undo.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `at` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `ids` | array of string | yes | Part / audio event ids |
+| `op` | `move` \| `copy` \| `duplicate` \| `split` \| `delete` | yes | What to do |
+| `times` | integer |  | duplicate: number of copies (default 1) |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 
 ## import_audio
 

@@ -9,6 +9,8 @@
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <atomic>
 #include <mach-o/dyld.h>
 #include <cmath>
@@ -581,37 +583,46 @@ struct Edit
 	}
 };
 
+/** The edit context of a part's content. Event times through it are project seconds; Cubase brings the context
+ *  up to date with the part's position only on its next idle pass (see settle()). */
+struct PartCtx
+{
+	FUnknown* ctx = nullptr;
+};
+
+PartCtx partCtx (Session& s, FUnknown* part, Node* = nullptr) { return {s.context (part)}; }
+
 struct NoteData
 {
 	int pitch = 60, velocity = 100, channel = 0;
 	double start = 0, end = 0; // seconds
 };
 
-NoteData readNote (FUnknown* npo, FUnknown* ctx)
+NoteData readNote (FUnknown* npo, const PartCtx& ctx)
 {
 	NoteData d;
 	auto me = qiNoRef (npo, kMidiEventIID);
 	if (!me)
 		throw std::runtime_error ("internal: note without MIDI event interface");
-	d.pitch = vcall<uint16> (me, Slot::Pitch, ctx) & 0x7F;
-	d.velocity = vcall<int32> (me, Slot::Velocity, ctx);
-	d.channel = vcall<uint8> (me, Slot::Channel, ctx) & 0x0F;
-	d.start = Session::start (npo, ctx);
-	d.end = Session::end (npo, ctx);
+	d.pitch = vcall<uint16> (me, Slot::Pitch, ctx.ctx) & 0x7F;
+	d.velocity = vcall<int32> (me, Slot::Velocity, ctx.ctx);
+	d.channel = vcall<uint8> (me, Slot::Channel, ctx.ctx) & 0x0F;
+	d.start = Session::start (npo, ctx.ctx);
+	d.end = Session::end (npo, ctx.ctx);
 	return d;
 }
 
 /** a new note object, fully set up but not yet inserted */
-FUnknown* makeNote (Session& s, FUnknown* partCtx, const NoteData& d)
+FUnknown* makeNote (Session& s, const PartCtx& partCtx, const NoteData& d)
 {
 	FUnknown* me = s.create (kMidiNoteCID); // IMidiEvent; owned by the part after insertion
-	vcall<int32> (me, Slot::SetPitch, partCtx, (int32)d.pitch, (FUnknown*)nullptr);
-	vcall<int32> (me, Slot::SetVelocity, partCtx, (int32)std::clamp (d.velocity, 1, 127), (FUnknown*)nullptr);
+	vcall<int32> (me, Slot::SetPitch, partCtx.ctx, (int32)d.pitch, (FUnknown*)nullptr);
+	vcall<int32> (me, Slot::SetVelocity, partCtx.ctx, (int32)std::clamp (d.velocity, 1, 127), (FUnknown*)nullptr);
 	if (d.channel)
-		vcall<int32> (me, Slot::SetChannel, partCtx, (int32)d.channel, (FUnknown*)nullptr);
+		vcall<int32> (me, Slot::SetChannel, partCtx.ctx, (int32)d.channel, (FUnknown*)nullptr);
 	auto po = qiNoRef (me, kProjectObject2IID);
-	vcall<int32> (po, Slot::SetStart, partCtx, d.start, (FUnknown*)nullptr);
-	vcall<int32> (po, Slot::SetEnd, partCtx, d.end, (FUnknown*)nullptr);
+	vcall<int32> (po, Slot::SetStart, partCtx.ctx, d.start, (FUnknown*)nullptr);
+	vcall<int32> (po, Slot::SetEnd, partCtx.ctx, d.end, (FUnknown*)nullptr);
 	return me;
 }
 
@@ -701,6 +712,68 @@ Node* findPart (Session& s, const std::string& id, Node** trackOut)
 				return &p;
 			}
 	return nullptr;
+}
+
+/** Cubase updates a part's content context with the part's new position only on its next idle pass; until then
+ *  event times through it are those of the old position. A probe remembers one event per MIDI part before an
+ *  edit; settle() waits until every probe reads its old time plus the distance its part moved. */
+struct Probe
+{
+	FUnknown* part;
+	FUnknown* ev;
+	double evTime, partStart;
+};
+
+std::vector<Probe> takeProbes (Session& s)
+{
+	std::vector<Probe> v;
+	for (auto t : s.tracks ())
+		for (auto& p : t->kids)
+			if (p.kind == Kind::MidiPart)
+			{
+				auto kids = Session::children (p.po);
+				if (!kids.empty ())
+					v.push_back ({p.po, kids.front (), Session::start (kids.front (), s.context (p.po)),
+					              Session::start (p.po, s.context (t->po))});
+			}
+	return v;
+}
+
+/** true when every probe whose part and event still exist reads the time its part's position implies */
+bool probesSettled (Session& s, const std::vector<Probe>& probes)
+{
+	for (auto& pr : probes)
+		for (auto t : s.tracks ())
+			for (auto& p : t->kids)
+			{
+				if (p.po != pr.part)
+					continue;
+				auto kids = Session::children (p.po);
+				if (std::find (kids.begin (), kids.end (), pr.ev) == kids.end ())
+					continue; // the event went away with the edit (pointers are compared, never followed)
+				double moved = Session::start (p.po, s.context (t->po)) - pr.partStart;
+				if (std::fabs (Session::start (pr.ev, s.context (p.po)) - (pr.evTime + moved)) > 1e-6)
+					return false;
+			}
+	return true;
+}
+
+/** After an edit that may move parts: give Cubase its idle passes until the probes agree (off the main thread). */
+void settle (const std::vector<Probe>& probes, json& result)
+{
+	if (result.contains ("error") || probes.empty ())
+		return;
+	for (int i = 0; i < 200; ++i)
+	{
+		json r = run ([&] {
+			Session s;
+			return json (probesSettled (s, probes));
+		});
+		if (r.is_boolean () && r.get<bool> ())
+			return;
+		std::this_thread::sleep_for (std::chrono::milliseconds (10));
+	}
+	result["warning"] = "Cubase has not updated the event positions of the moved parts yet; read them again shortly";
 }
 
 std::vector<Node*> midiParts (Node& t)
@@ -796,7 +869,7 @@ json getNotes (const json& args, const TimeMap& tm)
 			double ps = Session::start (p->po, tctx), pe = Session::end (p->po, tctx);
 			if (pe <= from || ps >= to)
 				continue;
-			auto pctx = s.context (p->po);
+			auto pctx = partCtx (s, p->po);
 			json notes = json::array ();
 			for (auto n : notesOf (p->po))
 			{
@@ -861,7 +934,7 @@ json writeNotes (const json& args, const TimeMap& tm)
 		auto tctx = s.context (t.po);
 		bool created = false;
 		FUnknown* part = targetPart (s, t, startS, rangeEndB, tm, created);
-		auto pctx = s.context (part);
+		auto pctx = partCtx (s, part, &t);
 		Edit e (s);
 		if (Session::end (part, tctx) < rangeEndS - 1e-9)
 			e.setEnd (part, tctx, tm.beatsToSeconds (tm.barStartBeats (rangeEndB - 1e-6) + tm.barLengthBeats (rangeEndB - 1e-6)));
@@ -872,7 +945,7 @@ json writeNotes (const json& args, const TimeMap& tm)
 				auto d = readNote (n, pctx);
 				if (d.start >= startS - 1e-9 && d.start < rangeEndS - 1e-9)
 				{
-					e.remove (pctx, n);
+					e.remove (pctx.ctx, n);
 					++removed;
 				}
 			}
@@ -880,7 +953,7 @@ json writeNotes (const json& args, const TimeMap& tm)
 		for (auto& d : notes)
 		{
 			FUnknown* me = makeNote (s, pctx, d);
-			e.insert (pctx, me);
+			e.insert (pctx.ctx, me);
 			ids.push_back (idOf ("note_", qiNoRef (me, kProjectObject2IID)));
 		}
 		e.commit (mode == "replace" ? "MCP: Noten ersetzen" : "MCP: Noten schreiben");
@@ -924,7 +997,7 @@ json editNotes (const json& args, const TimeMap& tm)
 		for (auto& c : args.value ("changes", json::array ()))
 		{
 			auto& r = get (c.value ("id", json ()));
-			auto pctx = s.context (r.part);
+			auto pctx = partCtx (s, r.part);
 			auto d = readNote (r.note, pctx);
 			NoteData nd = d;
 			if (c.contains ("pitch"))
@@ -948,14 +1021,14 @@ json editNotes (const json& args, const TimeMap& tm)
 			if (onlyVelocity)
 			{
 				if (nd.velocity != d.velocity)
-					e.setVelocity (qiNoRef (r.note, kMidiEventIID), pctx, nd.velocity);
+					e.setVelocity (qiNoRef (r.note, kMidiEventIID), pctx.ctx, nd.velocity);
 			}
 			else
 			{
 				// replace the note in the same undo step (pitch has no undoable setter in Cubase)
 				FUnknown* me = makeNote (s, pctx, nd);
-				e.remove (pctx, r.note);
-				e.insert (pctx, me);
+				e.remove (pctx.ctx, r.note);
+				e.insert (pctx.ctx, me);
 				newIds[c["id"].get<std::string> ()] = idOf ("note_", qiNoRef (me, kProjectObject2IID));
 			}
 			++changed;
@@ -1111,8 +1184,10 @@ json updateTrack (const json& args)
 
 json editTime (const json& args, const TimeMap& tm)
 {
-	return run ([&] {
+	std::vector<Probe> probes;
+	json r = run ([&] {
 		Session s;
+		probes = takeProbes (s);
 		std::string action = args.value ("action", "");
 		double from = tm.parsePosition (args.value ("from", json ()));
 		double to = tm.parsePosition (args.value ("to", json ()));
@@ -1128,6 +1203,68 @@ json editTime (const json& args, const TimeMap& tm)
 		else
 			throw std::runtime_error ("action must be insert, delete or clear");
 		return json {{"action", action}, {"from", tm.format (from)}, {"to", tm.format (to)}};
+	});
+	settle (probes, r);
+	return r;
+}
+
+//------------------------------------------------------------------------
+// Arrangement: parts and audio events as a whole
+//------------------------------------------------------------------------
+json moveEvents (const json& moves, const TimeMap& tm)
+{
+	std::vector<Probe> probes;
+	json r = run ([&] {
+		Session s;
+		probes = takeProbes (s);
+		struct M { Node* p; Node* t; double to, len; };
+		std::vector<M> ms;
+		for (auto& m : moves)
+		{
+			Node* t = nullptr;
+			std::string id = m.value ("id", "");
+			Node* p = findPart (s, id, &t);
+			if (!p)
+				throw std::runtime_error ("no part or audio event '" + id + "' (see project_overview)");
+			auto ctx = s.context (t->po);
+			ms.push_back ({p, t, tm.parsePosition (m.value ("to", json ())), Session::end (p->po, ctx) - Session::start (p->po, ctx)});
+		}
+		Edit e (s);
+		for (auto& m : ms)
+			e.setStart (m.p->po, s.context (m.t->po), m.to);
+		e.commit ("MCP: Verschieben");
+		json out = json::array ();
+		for (auto& m : ms)
+		{
+			auto ctx = s.context (m.t->po);
+			double a = Session::start (m.p->po, ctx), b = Session::end (m.p->po, ctx);
+			if (std::fabs (a - m.to) > 1e-6 || std::fabs ((b - a) - m.len) > 1e-6)
+				throw std::runtime_error ("Cubase did not move '" + idOf ("prt_", m.p->po) + "' as a whole (undo to restore)");
+			out.push_back ({{"id", idOf ("prt_", m.p->po)}, {"start", tm.format (a)}, {"end", tm.format (b)}});
+		}
+		return json {{"moved", out}, {"undo_steps", 1}};
+	});
+	settle (probes, r);
+	return r;
+}
+
+json deleteEvents (const json& ids)
+{
+	return run ([&] {
+		Session s;
+		Edit e (s);
+		json out = json::array ();
+		for (auto& id : ids)
+		{
+			Node* t = nullptr;
+			Node* p = findPart (s, id.get<std::string> (), &t);
+			if (!p)
+				throw std::runtime_error ("no part or audio event '" + id.get<std::string> () + "' (see project_overview)");
+			e.remove (s.context (t->po), p->po);
+			out.push_back (id);
+		}
+		e.commit ("MCP: Löschen");
+		return json {{"deleted", out}, {"undo_steps", 1}};
 	});
 }
 
@@ -1171,16 +1308,16 @@ Ev evFromName (const std::string& n)
 bool isController (Ev t) { return t == Ev::CC || t == Ev::PitchBend || t == Ev::Aftertouch || t == Ev::PolyPressure || t == Ev::Program; }
 
 // IMidiEvent data bytes: slot 6/7 = data1, slot 8/9 = data2 (verified per type via the ICurvePoint value)
-CtlData readCtl (FUnknown* po, FUnknown* ctx)
+CtlData readCtl (FUnknown* po, const PartCtx& ctx)
 {
 	CtlData d;
 	d.type = evType (po);
 	auto me = qiNoRef (po, kMidiEventIID);
 	if (!me)
 		throw std::runtime_error ("internal: event without MIDI event interface");
-	int d1 = vcall<uint16> (me, Slot::Pitch, ctx) & 0x7F;
-	int d2 = vcall<int32> (me, Slot::Velocity, ctx) & 0x7F;
-	d.channel = vcall<uint8> (me, Slot::Channel, ctx) & 0x0F;
+	int d1 = vcall<uint16> (me, Slot::Pitch, ctx.ctx) & 0x7F;
+	int d2 = vcall<int32> (me, Slot::Velocity, ctx.ctx) & 0x7F;
+	d.channel = vcall<uint8> (me, Slot::Channel, ctx.ctx) & 0x0F;
 	switch (d.type)
 	{
 		case Ev::CC: d.controller = d1, d.value = d2; break;
@@ -1190,11 +1327,11 @@ CtlData readCtl (FUnknown* po, FUnknown* ctx)
 		case Ev::Program: d.value = d1; break;
 		default: break;
 	}
-	d.start = Session::start (po, ctx);
+	d.start = Session::start (po, ctx.ctx);
 	return d;
 }
 
-FUnknown* makeCtl (Session& s, FUnknown* partCtx, const CtlData& d)
+FUnknown* makeCtl (Session& s, const PartCtx& partCtx, const CtlData& d)
 {
 	const TUID* cid = nullptr;
 	int d1 = 0, d2 = 0;
@@ -1213,13 +1350,13 @@ FUnknown* makeCtl (Session& s, FUnknown* partCtx, const CtlData& d)
 		default: throw std::runtime_error ("internal: not a controller type");
 	}
 	FUnknown* me = s.create (*cid);
-	vcall<int32> (me, Slot::SetPitch, partCtx, (int32)d1, (FUnknown*)nullptr);
-	vcall<int32> (me, Slot::SetVelocity, partCtx, (int32)d2, (FUnknown*)nullptr);
+	vcall<int32> (me, Slot::SetPitch, partCtx.ctx, (int32)d1, (FUnknown*)nullptr);
+	vcall<int32> (me, Slot::SetVelocity, partCtx.ctx, (int32)d2, (FUnknown*)nullptr);
 	if (d.channel)
-		vcall<int32> (me, Slot::SetChannel, partCtx, (int32)d.channel, (FUnknown*)nullptr);
+		vcall<int32> (me, Slot::SetChannel, partCtx.ctx, (int32)d.channel, (FUnknown*)nullptr);
 	auto po = qiNoRef (me, kProjectObject2IID);
-	vcall<int32> (po, Slot::SetStart, partCtx, d.start, (FUnknown*)nullptr);
-	vcall<int32> (po, Slot::SetEnd, partCtx, d.start, (FUnknown*)nullptr);
+	vcall<int32> (po, Slot::SetStart, partCtx.ctx, d.start, (FUnknown*)nullptr);
+	vcall<int32> (po, Slot::SetEnd, partCtx.ctx, d.start, (FUnknown*)nullptr);
 	return me;
 }
 
@@ -1263,7 +1400,7 @@ json getControllers (const json& args, const TimeMap& tm)
 		std::map<std::string, int> lanes;
 		for (auto p : midiParts (t))
 		{
-			auto pctx = s.context (p->po);
+			auto pctx = partCtx (s, p->po);
 			for (auto c : Session::children (p->po))
 			{
 				if (!isController (evType (c)))
@@ -1402,7 +1539,7 @@ json writeControllers (const json& args, const TimeMap& tm)
 		}
 		else
 			part = targetPart (s, t, startS, std::max (rangeEndB, maxB + 1e-3), tm, created);
-		auto pctx = s.context (part);
+		auto pctx = partCtx (s, part, &t);
 		Edit e (s);
 		double needEndB = std::max (rangeEndB, maxB + 1e-3);
 		if (!out.empty () && Session::end (part, tctx) < tm.beatsToSeconds (needEndB) - 1e-9)
@@ -1411,7 +1548,7 @@ json writeControllers (const json& args, const TimeMap& tm)
 		if (mode == "replace")
 			for (auto p : midiParts (t))
 			{
-				auto ctx2 = s.context (p->po);
+				auto ctx2 = partCtx (s, p->po);
 				for (auto c : Session::children (p->po))
 				{
 					if (!isController (evType (c)))
@@ -1422,14 +1559,14 @@ json writeControllers (const json& args, const TimeMap& tm)
 					for (auto& l : lanes)
 						if (ctlMatches (d, l.first, l.second))
 						{
-							e.remove (ctx2, c);
+							e.remove (ctx2.ctx, c);
 							++removed;
 							break;
 						}
 				}
 			}
 		for (auto& d : out)
-			e.insert (pctx, makeCtl (s, pctx, d));
+			e.insert (pctx.ctx, makeCtl (s, pctx, d));
 		e.commit (mode == "replace" ? "MCP: Controller ersetzen" : "MCP: Controller schreiben");
 		return json {{"track", Session::name (t.po)},
 		             {"part_id", idOf ("prt_", part)},
@@ -1438,6 +1575,210 @@ json writeControllers (const json& args, const TimeMap& tm)
 		             {"added", out.size ()},
 		             {"removed", removed}};
 	});
+}
+
+//------------------------------------------------------------------------
+// Arrangement: copies and splits of MIDI parts, built on the object model (no commands, no window focus)
+//------------------------------------------------------------------------
+namespace {
+
+/** every event of a MIDI part as data, absolute times; refuses kinds it cannot rebuild */
+struct PartContent
+{
+	std::vector<NoteData> notes;
+	std::vector<CtlData> ctls;
+};
+
+PartContent readContent (Session& s, Node& part, Node& track)
+{
+	PartContent c;
+	auto pctx = partCtx (s, part.po, &track);
+	for (auto ev : Session::children (part.po))
+	{
+		Ev t = evType (ev);
+		if (t == Ev::Note)
+			c.notes.push_back (readNote (ev, pctx));
+		else if (isController (t))
+			c.ctls.push_back (readCtl (ev, pctx));
+		else
+			throw std::runtime_error ("part '" + idOf ("prt_", part.po) +
+			                          "' holds MIDI events other than notes and controllers (SysEx, text ...); "
+			                          "copying it would lose them");
+	}
+	return c;
+}
+
+/** a new, empty MIDI part [a, b) on track t, inserted within e (its content context exists only after the commit) */
+FUnknown* newPart (Session& s, Edit& e, Node& t, double a, double b)
+{
+	auto tctx = s.context (t.po);
+	FUnknown* mp = s.create (kMidiPartCID);
+	vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
+	FUnknown* part = qiNoRef (mp, kProjectObject2IID);
+	vcall<int32> (part, Slot::SetStart, tctx, a, (FUnknown*)nullptr);
+	vcall<int32> (part, Slot::SetEnd, tctx, b, (FUnknown*)nullptr);
+	e.insert (tctx, mp);
+	return part;
+}
+
+/** content events with take(start) into an inserted part starting at a, shifted by dt; returns their count */
+size_t fillPart (Session& s, Edit& e, FUnknown* part, double a, const PartContent& c, double dt,
+                 const std::function<bool (double)>& take)
+{
+	PartCtx pctx {s.context (part)};
+	size_t n = 0;
+	for (auto x : c.notes)
+		if (take (x.start))
+		{
+			x.start += dt, x.end += dt;
+			e.insert (pctx.ctx, makeNote (s, pctx, x));
+			++n;
+		}
+	for (auto k : c.ctls)
+		if (take (k.start))
+		{
+			k.start += dt;
+			e.insert (pctx.ctx, makeCtl (s, pctx, k));
+			++n;
+		}
+	return n;
+}
+
+Node& midiPartNode (Session& s, const std::string& id, Node*& track)
+{
+	Node* p = findPart (s, id, &track);
+	if (!p)
+		throw std::runtime_error ("no part or audio event '" + id + "' (see project_overview)");
+	if (p->kind != Kind::MidiPart)
+		throw std::runtime_error ("'" + id + "' is an audio event: copy and split work on MIDI parts so far");
+	return *p;
+}
+
+} // namespace
+
+json copyParts (const json& copies, const TimeMap& tm)
+{
+	std::vector<Probe> probes;
+	json r = run ([&] {
+		Session s;
+		probes = takeProbes (s);
+		struct C { Node* p; Node* t; PartContent c; double a, b, to; };
+		std::vector<C> cs;
+		for (auto& c : copies)
+		{
+			Node* t = nullptr;
+			Node& p = midiPartNode (s, c.value ("id", ""), t);
+			auto tctx = s.context (t->po);
+			cs.push_back ({&p, t, readContent (s, p, *t), Session::start (p.po, tctx), Session::end (p.po, tctx),
+			               tm.parsePosition (c.value ("to", json ()))});
+		}
+		// two undo steps: the empty parts, then their content (a part's content context exists once it is inserted)
+		std::vector<std::pair<FUnknown*, size_t>> made;
+		{
+			Edit e (s);
+			for (auto& c : cs)
+				made.push_back ({newPart (s, e, *c.t, c.to, c.to + (c.b - c.a)), 0});
+			e.commit ("MCP: Kopieren");
+		}
+		{
+			Edit e (s);
+			for (size_t i = 0; i < cs.size (); ++i)
+				made[i].second = fillPart (s, e, made[i].first, cs[i].to, cs[i].c, cs[i].to - cs[i].a, [] (double) { return true; });
+			e.commit ("MCP: Kopieren (Inhalt)");
+		}
+		json out = json::array ();
+		for (size_t i = 0; i < cs.size (); ++i)
+		{
+			auto np = made[i].first;
+			auto tctx = s.context (cs[i].t->po);
+			size_t have = Session::children (np).size ();
+			if (have != made[i].second)
+				throw std::runtime_error ("the copy of '" + idOf ("prt_", cs[i].p->po) + "' holds " + std::to_string (have) +
+				                          " events instead of " + std::to_string (made[i].second) + " (undo to restore)");
+			out.push_back ({{"source", idOf ("prt_", cs[i].p->po)},
+			                {"id", idOf ("prt_", np)},
+			                {"start", tm.format (Session::start (np, tctx))},
+			                {"end", tm.format (Session::end (np, tctx))},
+			                {"events", have}});
+		}
+		return json {{"copies", out}, {"undo_steps", 2}};
+	});
+	settle (probes, r);
+	return r;
+}
+
+json splitParts (const json& ids, double at, const TimeMap& tm)
+{
+	std::vector<Probe> probes;
+	json r = run ([&] {
+		Session s;
+		probes = takeProbes (s);
+		struct S { Node* p; Node* t; PartContent c; double a, b; };
+		std::vector<S> ss;
+		for (auto& id : ids)
+		{
+			Node* t = nullptr;
+			Node& p = midiPartNode (s, id.get<std::string> (), t);
+			auto tctx = s.context (t->po);
+			double a = Session::start (p.po, tctx), b = Session::end (p.po, tctx);
+			if (at <= a + 1e-9 || at >= b - 1e-9)
+				throw std::runtime_error ("the split point " + tm.format (at) + " is not inside '" + id.get<std::string> () +
+				                          "' (" + tm.format (a) + " .. " + tm.format (b) + ")");
+			ss.push_back ({&p, t, readContent (s, p, *t), a, b});
+		}
+		// two undo steps: the empty right parts, then the events move over and the left parts end at 'at'
+		std::vector<FUnknown*> right;
+		{
+			Edit e (s);
+			for (auto& x : ss)
+				right.push_back (newPart (s, e, *x.t, at, x.b));
+			e.commit ("MCP: Teilen");
+		}
+		int crossing = 0;
+		{
+			Edit e (s);
+			for (size_t i = 0; i < ss.size (); ++i)
+			{
+				auto& x = ss[i];
+				// events from the split point on move to the right part; notes that start before it stay left
+				auto pctx = partCtx (s, x.p->po, x.t);
+				for (auto ev : Session::children (x.p->po))
+				{
+					Ev t = evType (ev);
+					if (t == Ev::Note)
+					{
+						auto d = readNote (ev, pctx);
+						if (d.start >= at - 1e-9)
+							e.remove (pctx.ctx, ev);
+						else if (d.end > at + 1e-9)
+							++crossing;
+					}
+					else if (readCtl (ev, pctx).start >= at - 1e-9)
+						e.remove (pctx.ctx, ev);
+				}
+				fillPart (s, e, right[i], at, x.c, 0, [&] (double st) { return st >= at - 1e-9; });
+				e.setEnd (x.p->po, s.context (x.t->po), at);
+			}
+			e.commit ("MCP: Teilen (Inhalt)");
+		}
+		json out = json::array ();
+		for (size_t i = 0; i < ss.size (); ++i)
+		{
+			auto tctx = s.context (ss[i].t->po);
+			out.push_back ({{"left", {{"id", idOf ("prt_", ss[i].p->po)},
+			                          {"start", tm.format (Session::start (ss[i].p->po, tctx))},
+			                          {"end", tm.format (Session::end (ss[i].p->po, tctx))}}},
+			                {"right", {{"id", idOf ("prt_", right[i])},
+			                           {"start", tm.format (Session::start (right[i], tctx))},
+			                           {"end", tm.format (Session::end (right[i], tctx))}}}});
+		}
+		json r = {{"split", out}, {"undo_steps", 2}};
+		if (crossing)
+			r["notes_across_split"] = crossing; // they stay in the left part and are cut off at its end
+		return r;
+	});
+	settle (probes, r);
+	return r;
 }
 
 //------------------------------------------------------------------------
@@ -1500,7 +1841,7 @@ std::vector<NoteRef> notesInRange (Session& s, Node& t, const json& args, const 
 	std::vector<NoteRef> v;
 	for (auto p : midiParts (t))
 	{
-		auto pctx = s.context (p->po);
+		auto pctx = partCtx (s, p->po);
 		for (auto n : notesOf (p->po))
 		{
 			auto d = readNote (n, pctx);
@@ -1522,13 +1863,13 @@ json applyNoteChanges (Session& s, std::vector<NoteRef>& notes, const std::vecto
 		auto& b = changed[i];
 		if (std::fabs (a.start - b.start) < 1e-7 && std::fabs (a.end - b.end) < 1e-7 && a.velocity == b.velocity)
 			continue;
-		auto pctx = s.context (notes[i].part);
+		auto pctx = partCtx (s, notes[i].part);
 		if (std::fabs (a.start - b.start) < 1e-7 && std::fabs (a.end - b.end) < 1e-7)
-			e.setVelocity (qiNoRef (notes[i].note, kMidiEventIID), pctx, b.velocity);
+			e.setVelocity (qiNoRef (notes[i].note, kMidiEventIID), pctx.ctx, b.velocity);
 		else
 		{
-			e.remove (pctx, notes[i].note);
-			e.insert (pctx, makeNote (s, pctx, b));
+			e.remove (pctx.ctx, notes[i].note);
+			e.insert (pctx.ctx, makeNote (s, pctx, b));
 		}
 		++moved;
 	}
