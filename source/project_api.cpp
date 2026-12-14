@@ -4,6 +4,7 @@
 #include "introspect.h"
 #include "cubase_abi.h"
 #include "abi_resolver.h"
+#include "compat.h"
 
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -21,6 +22,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sqlite3.h>
+#include <filesystem>
+#include <fstream>
 
 using json = nlohmann::json;
 using namespace Steinberg;
@@ -2975,6 +2979,327 @@ json setInstrument (const json& args)
 		if (vcall<int32> (et, MixSlot::GetValue) != value)
 			throw std::runtime_error ("Cubase did not accept the instrument");
 		return json {{"track", Session::name (t->po)}, {"instrument", value ? json (valueString (et)) : json (nullptr)}};
+	});
+}
+
+//========================================================================
+// Presets: the MediaBay database lists them, Cubase's media applier loads them
+//========================================================================
+namespace {
+
+/** MediaBay database of the running Cubase (~/Library/Preferences/Cubase <major>/mediabay3.db). */
+/** The MediaBay index: the Steinberg MediaBay Server's (which current Cubase versions keep up to date) or
+ *  this Cubase version's own, whichever was written last. */
+std::string mediaBayPath ()
+{
+	const char* home = getenv ("HOME");
+	if (!home)
+		return {};
+	std::string v = Compat::build ().version;
+	std::string major = v.substr (0, v.find ('.'));
+	std::vector<std::string> candidates {std::string (home) + "/Library/Preferences/Steinberg MediaBay Server/mediabay3.db"};
+	if (!major.empty ())
+		candidates.push_back (std::string (home) + "/Library/Preferences/Cubase " + major + "/mediabay3.db");
+	std::string best;
+	std::filesystem::file_time_type newest {};
+	for (auto& c : candidates)
+	{
+		std::error_code ec;
+		auto t = std::filesystem::last_write_time (c, ec);
+		if (!ec && (best.empty () || t > newest))
+			best = c, newest = t;
+	}
+	return best;
+}
+
+struct Db
+{
+	sqlite3* db = nullptr;
+	explicit Db (const std::string& path)
+	{
+		if (sqlite3_open_v2 (path.c_str (), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+		{
+			std::string err = db ? sqlite3_errmsg (db) : "cannot open";
+			sqlite3_close (db);
+			db = nullptr;
+			throw std::runtime_error ("MediaBay database " + path + ": " + err);
+		}
+		sqlite3_busy_timeout (db, 2000);
+	}
+	~Db () { sqlite3_close (db); }
+};
+
+std::string col (sqlite3_stmt* st, int i)
+{
+	auto* t = sqlite3_column_text (st, i);
+	return t ? std::string ((const char*)t) : std::string ();
+}
+
+std::string stripExt (std::string n)
+{
+	auto d = n.rfind (".vstpreset");
+	return d == std::string::npos ? n : n.substr (0, d);
+}
+
+/** kind of a preset from its PlugInCategory: "Instrument..." -> instrument, "Fx..." -> effect */
+std::string presetKind (const std::string& category)
+{
+	if (category.rfind ("Instrument", 0) == 0)
+		return "instrument";
+	if (category.rfind ("Fx", 0) == 0 || category.find ("EQ") != std::string::npos)
+		return "effect";
+	return category.empty () ? "" : "other";
+}
+
+/** Plug-in name and category of a .vstpreset file from its Info chunk (MetaInfo XML). */
+std::pair<std::string, std::string> presetFileInfo (const std::string& path)
+{
+	std::ifstream f (path, std::ios::binary);
+	char head[48];
+	if (!f.read (head, 48) || memcmp (head, "VST3", 4))
+		return {};
+	int64_t listAt;
+	memcpy (&listAt, head + 40, 8);
+	f.seekg (listAt);
+	char lh[8];
+	if (!f.read (lh, 8) || memcmp (lh, "List", 4))
+		return {};
+	int32_t n;
+	memcpy (&n, lh + 4, 4);
+	for (int i = 0; i < n && i < 16; ++i)
+	{
+		char e[20];
+		if (!f.read (e, 20))
+			return {};
+		if (memcmp (e, "Info", 4))
+			continue;
+		int64_t at, size;
+		memcpy (&at, e + 4, 8);
+		memcpy (&size, e + 12, 8);
+		if (size <= 0 || size > 1 << 20)
+			return {};
+		std::string xml ((size_t)size, '\0');
+		f.seekg (at);
+		f.read (xml.data (), size);
+		auto attr = [&] (const char* id) {
+			std::string key = std::string ("id=\"") + id + "\"";
+			auto k = xml.find (key);
+			if (k == std::string::npos)
+				return std::string ();
+			auto v = xml.find ("value=\"", k);
+			auto end = v == std::string::npos ? v : xml.find ('"', v + 7);
+			return end == std::string::npos ? std::string () : xml.substr (v + 7, end - v - 7);
+		};
+		return {attr ("PlugInName"), attr ("PlugInCategory")};
+	}
+	return {};
+}
+
+/** .vstpreset files in the VST3 preset folders (user and system), which the MediaBay may not list */
+std::vector<json> presetFiles ()
+{
+	std::vector<json> out;
+	std::vector<std::string> roots = {"/Library/Audio/Presets"};
+	if (const char* home = getenv ("HOME"))
+		roots.insert (roots.begin (), std::string (home) + "/Library/Audio/Presets");
+	for (auto& r : roots)
+	{
+		std::error_code ec;
+		for (auto it = std::filesystem::recursive_directory_iterator (r, std::filesystem::directory_options::skip_permission_denied, ec);
+		     it != std::filesystem::recursive_directory_iterator (); it.increment (ec))
+		{
+			if (ec || !it->is_regular_file (ec) || it->path ().extension () != ".vstpreset")
+				continue;
+			auto [plugin, category] = presetFileInfo (it->path ().string ());
+			if (plugin.empty ())
+				plugin = it->path ().parent_path ().filename ().string ();
+			out.push_back ({{"name", stripExt (it->path ().filename ().string ())},
+			                {"plugin", plugin},
+			                {"kind", presetKind (category)},
+			                {"plugin_category", category},
+			                {"preset", it->path ().string ()}});
+		}
+	}
+	return out;
+}
+
+bool contains (const std::string& hay, const std::string& needle) { return lower (hay).find (lower (needle)) != std::string::npos; }
+
+void releaseObject (void* o) { ((void (*) (void*)) (*(void***)o)[2]) (o); }
+
+/** A VstPresetMedium for a preset URL / path (as a drop of that file creates it); the caller releases it.
+ *  kind: 0 instrument, 1 effect, 2 modulator, 3 not readable (or another category). */
+void* presetMedium (const std::string& preset, uint32_t& kind)
+{
+	using PathCtor = void* (*) (void* self, const char16_t* path, int64_t flag); // UTF-16 text
+	using MediumCtor = void* (*) (void* self, void* path);
+	using KindFn = uint32_t (*) (void* medium);
+	void* path = ::operator new (Abi::field ("FNPath::size"));
+	auto wide = utf16 (preset);
+	((PathCtor)Abi::function ("FNPath::FNPath")) (path, wide.c_str (), 0);
+	void* medium = ::operator new (Abi::field ("VstPresetMedium::size"));
+	((MediumCtor)Abi::function ("VstPresetMedium::VstPresetMedium")) (medium, path);
+	releaseObject (path); // the medium holds its own reference
+	kind = ((KindFn)Abi::function ("VstPresetMedium::kind")) (medium);
+	return medium;
+}
+
+/** whether Cubase can read the presets of a VST Sound container (the MediaBay also lists content that is no
+ *  longer installed); checked once per container with one of its presets */
+bool containerReadable (const std::string& guid, const std::string& sample)
+{
+	static std::map<std::string, bool> known;
+	auto it = known.find (guid);
+	if (it != known.end ())
+		return it->second;
+	bool ok = run ([&] {
+		uint32_t kind = 3;
+		void* m = presetMedium (sample, kind);
+		releaseObject (m);
+		return json (kind != 3);
+	}).get<bool> ();
+	known[guid] = ok;
+	return ok;
+}
+
+} // namespace
+
+json listPresets (const json& args)
+{
+	std::string query = args.value ("query", ""), plugin = args.value ("plugin", ""), category = args.value ("category", "");
+	std::string kind = args.value ("kind", "any");
+	int limit = std::clamp ((int)num (args.value ("limit", json (50)), 50), 1, 500);
+	if (kind != "any" && kind != "instrument" && kind != "effect")
+		throw std::runtime_error ("kind must be instrument, effect or any");
+	std::vector<json> all;
+	std::string path = mediaBayPath ();
+	if (!path.empty () && std::filesystem::exists (path))
+	{
+		Db db (path);
+		sqlite3_stmt* st = nullptr;
+		const char* sql =
+		    "SELECT FileName, PlugInName, PlugInCategory, MusicalCategory, MusicalSubStyle, MusicalCharacter, MusicalStyle, url "
+		    "FROM media WHERE MediaType = 'VstPreset' AND url LIKE 'vstsound://%' "
+		    "AND (?1 = '' OR FileName LIKE '%' || ?1 || '%' OR MusicalCharacter LIKE '%' || ?1 || '%' OR MusicalStyle LIKE '%' || ?1 || '%') "
+		    "AND (?2 = '' OR PlugInName LIKE '%' || ?2 || '%') "
+		    "AND (?3 = '' OR MusicalCategory LIKE '%' || ?3 || '%' OR MusicalSubStyle LIKE '%' || ?3 || '%') "
+		    "ORDER BY PlugInName, FileName";
+		if (sqlite3_prepare_v2 (db.db, sql, -1, &st, nullptr) != SQLITE_OK)
+			throw std::runtime_error (std::string ("MediaBay database: ") + sqlite3_errmsg (db.db));
+		sqlite3_bind_text (st, 1, query.c_str (), -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text (st, 2, plugin.c_str (), -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text (st, 3, category.c_str (), -1, SQLITE_TRANSIENT);
+		while (sqlite3_step (st) == SQLITE_ROW)
+		{
+			json j = {{"name", stripExt (col (st, 0))}, {"plugin", col (st, 1)}, {"kind", presetKind (col (st, 2))}};
+			if (auto c = col (st, 3); !c.empty ())
+				j["category"] = c;
+			if (auto c = col (st, 4); !c.empty ())
+				j["sub_category"] = c;
+			if (auto c = col (st, 5); !c.empty ())
+				j["character"] = c;
+			if (auto c = col (st, 6); !c.empty ())
+				j["style"] = c;
+			j["preset"] = col (st, 7);
+			all.push_back (std::move (j));
+		}
+		sqlite3_finalize (st);
+	}
+	if (category.empty ())
+		for (auto& j : presetFiles ())
+			if ((query.empty () || contains (j["name"], query)) && (plugin.empty () || contains (j["plugin"], plugin)))
+				all.push_back (std::move (j));
+	std::vector<json> hits;
+	std::map<std::string, int> plugins, categories;
+	for (auto& j : all)
+	{
+		if (kind != "any" && j.value ("kind", "") != kind)
+			continue;
+		std::string url = j["preset"];
+		if (url.rfind ("vstsound://", 0) == 0 && j.value ("kind", "") != "other" && j.value ("kind", "") != "")
+		{
+			std::string guid = url.substr (11, url.find ('/', 11) - 11);
+			if (!containerReadable (guid, url))
+				continue;
+		}
+		plugins[j["plugin"]]++;
+		if (j.contains ("category"))
+			categories[j["category"]]++;
+		hits.push_back (j);
+	}
+	auto top = [] (const std::map<std::string, int>& m) {
+		std::vector<std::pair<std::string, int>> v (m.begin (), m.end ());
+		std::sort (v.begin (), v.end (), [] (auto& a, auto& b) { return a.second > b.second; });
+		json o = json::object ();
+		for (size_t i = 0; i < v.size () && i < 25; ++i)
+			o[v[i].first] = v[i].second;
+		return o;
+	};
+	json list = json::array ();
+	for (size_t i = 0; i < hits.size () && (int)i < limit; ++i)
+		list.push_back (hits[i]);
+	return json {{"total", hits.size ()}, {"presets", list}, {"plugins", top (plugins)}, {"categories", top (categories)}};
+}
+
+json loadPreset (const json& args)
+{
+	std::string preset = args.value ("preset", "");
+	if (preset.empty ())
+		throw std::runtime_error ("preset: a 'preset' value from list_presets (vstsound:// URL or .vstpreset path)");
+	if (preset.rfind ("vstsound://", 0) != 0 && !std::filesystem::exists (preset))
+		throw std::runtime_error ("no preset file " + preset + " (use the 'preset' value from list_presets)");
+	return run ([&] {
+		Session s;
+		Node& t = s.track (args.value ("track", json ()));
+		using ListInit = void (*) (void* list, int32 a, int32 b);
+		using ListAdd = void (*) (void* list, void* obj);
+		using ListFree = void (*) (void* list);
+		using Instance = void* (*) ();
+		using Apply = uint64_t (*) (void* applier, void* medium, void* list, int32 flags);
+		uint32_t kind = 3;
+		void* medium = presetMedium (preset, kind);
+		struct Guard { void* m; ~Guard () { releaseObject (m); } } guard {medium};
+		if (kind == 3)
+			throw std::runtime_error ("Cubase cannot read the preset " + preset + " (its content may not be installed)");
+		if (kind != 0 && kind != 1)
+			throw std::runtime_error ("'" + preset + "' is neither an instrument nor an effect preset");
+		if (t.kind != Kind::Track || (kind == 0 && t.type != "instrument"))
+			throw std::runtime_error ("track '" + Session::name (t.po) + "' is not an instrument track");
+		void* track = objectTop (t.po);
+		if (Introspect::className (track).find ("Track") == std::string::npos)
+			throw std::runtime_error ("internal: unexpected track object");
+		if (kind == 1)
+		{
+			// as a drop on an insert slot does: the effect with the preset's state into the slot
+			using ChannelOf = void* (*) (void* track);
+			using FirstFree = int32 (*) (void* inserts);
+			using LoadInto = uint64_t (*) (void* inserts, int32 index, void* medium);
+			void* channel = ((ChannelOf)Abi::function ("VSTChannel::ofTrack")) (track);
+			void* inserts = channel ? *(void**)((char*)channel + Abi::field ("VSTChannel::inserts")) : nullptr;
+			if (!inserts)
+				throw std::runtime_error ("track '" + Session::name (t.po) + "' has no insert slots");
+			int32 index = args.contains ("slot") ? slotArg (args) - 1
+			                                     : ((FirstFree)Abi::function ("InsertSlots::firstFree")) (inserts);
+			if (index < 0)
+				throw std::runtime_error ("no free insert slot on '" + Session::name (t.po) + "' (give a slot to replace)");
+			if (!(((LoadInto)Abi::function ("InsertSlots::loadPreset")) (inserts, index, medium) & 1))
+				throw std::runtime_error ("Cubase did not load the preset into insert slot " + std::to_string (index + 1));
+			void* ctl = insertController (s, args);
+			return json {{"track", Session::name (t.po)},
+			             {"preset", stripExt (preset.substr (preset.rfind ('/') + 1))},
+			             {"slot", index + 1},
+			             {"loaded", true},
+			             {"inserts", insertsJson (ctl)}};
+		}
+		alignas (16) unsigned char list[64] = {0};
+		((ListInit)Abi::function ("ObjectList::init")) (list, 0, -1);
+		((ListAdd)Abi::function ("ObjectList::append")) (list, track);
+		void* applier = ((Instance)Abi::function ("MediaApplier::instance")) ();
+		uint64_t ok = ((Apply)Abi::function ("MediaApplier::apply")) (applier, medium, list, 0);
+		((ListFree)Abi::function ("ObjectList::destroy")) (list);
+		if (!(ok & 1))
+			throw std::runtime_error ("Cubase did not load the preset onto '" + Session::name (t.po) + "'");
+		return json {{"track", Session::name (t.po)}, {"preset", stripExt (preset.substr (preset.rfind ('/') + 1))}, {"loaded", true}};
 	});
 }
 

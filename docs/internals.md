@@ -421,6 +421,44 @@ name via vtable slot 26 (0xd0). The list contains instruments too: setting an in
 effect menu (IOptionMenu slot 5 → UMenu, filled by VstEffectTypeValue slot 106, flat items via UMenu slot 59,
 title via item slot 4) may be set.
 
+### Presets (MediaBay) — verified
+**Index.** The MediaBay index is an SQLite file. Current versions keep it in the Steinberg MediaBay Server
+(`~/Library/Preferences/Steinberg MediaBay Server/mediabay3.db`). `~/Library/Preferences/Cubase <major>/mediabay3.db` can
+be months old: on the test machine it did not know the Cubase 16 content container. list_presets uses whichever of the
+two was written last. Table `media`, `MediaType = 'VstPreset'`, with FileName, PlugInName, PlugInCategory,
+MusicalCategory/SubStyle/Character/Style and `url`. Factory presets are `vstsound://<container GUID>/<path>`. The index
+also lists containers that are no longer installed (e.g. HALion Sonic SE content after HALion Sonic replaced it).
+Cubase cannot open those, so list_presets checks one preset per container (a medium of kind 3 = unreadable) and leaves
+unreadable containers out. User presets come from scanning `~/Library/Audio/Presets` and `/Library/Audio/Presets`
+(the plug-in name and category from the file's Info chunk).
+
+**Medium.** A drop creates the medium:
+1. `FNPath(this, const char16_t* path, flag)` (0xe0 bytes). **The text is UTF-16.** Passed UTF-8, the path is garbage
+   and every preset reads as kind 3. vstsound:// URLs work as paths: the folder part is
+   `vstsound://GUID/VST3 Presets/.../`.
+2. `VstPresetMedium(this, FNPath*)` (0x48 bytes), which reads the preset's attributes.
+3. `VstPresetMedium::kind`: 0 instrument, 1 effect, 2 modulator, 3 unreadable.
+
+**Instrument preset.** As the inspector drop does (VstPresetDropTarget, 0x101750cbc):
+- ObjectList init(list, 0, -1) and append(track),
+- `MediaApplier::instance()->apply(medium, list, 0)`.
+
+The track's instrument is replaced by the preset's plug-in with that program.
+
+**Effect preset.** As the drop of an effect preset (0x1017401c8, args {track, slot -1, medium}) does:
+- `VSTChannel::ofTrack(track)` (0x1017ece48),
+- the channel's insert slots at +0x1558,
+- `InsertSlots::firstFree(inserts)` (index or -1),
+- `InsertSlots::loadPreset(inserts, index, medium)` (0x1003b5230). It puts the preset's plug-in with that state into the
+  slot, replacing what is there.
+
+The index is 0-based, so insert slot = index + 1. Verified on REV-X Plate "Female Vocal":
+- the parameters differ from a freshly inserted REV-X Plate in exactly the preset's values (Reverb Time 2.33 s vs
+  2.66 s, Initial Delay, Decay, HPF, LPF),
+- an explicit slot 4 lands in slot 4.
+
+Like set_insert, this is not an undo step.
+
 ## 6. Commands — verified
 
 `GCommandManager` (singleton, `*0x104b585d0 + 0x18`) returns `IActionManager2`:

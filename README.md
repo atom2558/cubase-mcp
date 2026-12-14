@@ -31,6 +31,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `add_track`, `update_track` | Add (MIDI, instrument, audio, folder, group or FX channel), rename, move into folders or delete tracks |
 | `get_mixer`, `set_mixer` | Volume, pan, mute, solo and output routing (to groups or buses) of tracks and groups, audible right away |
 | `list_plugins`, `get_inserts`, `set_insert`, `set_instrument` | Insert effects and instruments: load, bypass, remove |
+| `list_presets`, `load_preset` | Browse the MediaBay's instrument and effect presets (factory content and your own); load a sound onto an instrument track or an effect setting into an insert slot |
 | `get_plugin_params`, `set_plugin_params` | Read and set plug-in parameters (values or text such as `-12` dB or `On`) |
 | `get_sends`, `set_send` | Sends to group/FX channels: destination, level, pre/post, on/off |
 | `set_sidechain` | Feed a compressor's or gate's side-chain (insert or channel-strip module) from other tracks, e.g. kick ducks bass |

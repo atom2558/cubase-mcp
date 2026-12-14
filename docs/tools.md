@@ -35,6 +35,8 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`list_plugins`](#list_plugins) | List available effects or instruments | read-only, idempotent |
 | [`get_inserts`](#get_inserts) | Read a track's insert effects | read-only, idempotent |
 | [`set_insert`](#set_insert) | Put an effect into an insert slot | destructive, idempotent |
+| [`list_presets`](#list_presets) | Find sounds and effect presets | read-only, idempotent |
+| [`load_preset`](#load_preset) | Load an instrument sound or an effect preset |  |
 | [`set_instrument`](#set_instrument) | Load the instrument of an instrument track | destructive, idempotent |
 | [`get_plugin_params`](#get_plugin_params) | Read effect parameters | read-only, idempotent |
 | [`set_plugin_params`](#set_plugin_params) | Set effect parameters | idempotent |
@@ -319,6 +321,32 @@ Load an effect into insert slot 1-16 of a track ('plugin': name or "Category/Nam
 | `bypass` | boolean |  | Bypass the effect |
 | `plugin` | string or null |  | Effect name, or null to empty the slot |
 | `slot` | integer | yes | Insert slot 1-16 |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## list_presets
+
+**Find sounds and effect presets**
+
+Search Cubase's preset library (the MediaBay: factory and installed content) and the VST3 preset folders. query matches the name, character and style (e.g. 'warm', 'Rhodes'); plugin and category narrow it (categories such as Piano, Bass, Synth Pad, Drum&Perc, Strings). kind instrument finds sounds for instrument tracks, effect finds insert-effect presets. The answer also counts the matches per plug-in and category, to browse step by step. Pass a result's 'preset' to load_preset.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `category` | string |  | Instrument category, e.g. Piano, Bass, Synth Lead, Drum&Perc |
+| `kind` | `instrument` \| `effect` \| `any` |  | default any |
+| `limit` | integer |  | Default 50, at most 500 |
+| `plugin` | string |  | Plug-in name, e.g. HALion Sonic, Retrologue, Groove Agent SE |
+| `query` | string |  | Words in the name, character or style |
+
+## load_preset
+
+**Load an instrument sound or an effect preset**
+
+Load a preset from list_presets, as dropping it in Cubase does. An instrument preset replaces the instrument of an instrument track with the preset's plug-in and sound. An effect preset puts its plug-in with that setting into an insert slot of any track: the given slot (replacing what is there) or the first free one. Not an undo step: remove an insert with set_insert plugin null.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `preset` | string | yes | The 'preset' value from list_presets |
+| `slot` | integer |  | Effect presets: insert slot 1..16; default the first free slot |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
 ## set_instrument

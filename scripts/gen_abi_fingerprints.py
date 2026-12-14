@@ -137,6 +137,15 @@ FUNCTIONS = [
     ("PAudioStretchCommand::PAudioStretchCommand", 0x100146b90),
     # MAudioEvent's stretch factor ("StrF" attribute, 1.0 = original speed) -> double
     ("MAudioEvent::stretchFactor", 0x100120f58),
+    # Presets (MediaBay): FNPath(this, UTF-16 path or vstsound:// URL, flag), VstPresetMedium(this, FNPath*),
+    # its kind from the preset's PlugInCategory (0 instrument, 1 effect, 2 modulator, 3 other), and the
+    # inspector's "drop an instrument preset on a track" (builds a track list and hands it to the media applier)
+    ("FNPath::FNPath", 0x1032b38c0),
+    ("PathToVstPresetMedium::convert", 0x101e8a48c),  # FNPath -> new VstPresetMedium (path ends in .vstpreset)
+    ("VstPresetMedium::kind", 0x101e8b1f8),
+    ("VstPresetDropTarget::applyInstrument", 0x101750cbc),
+    # the drop of an effect preset onto a track: ({track, slot, medium}) -> first free insert slot of its channel
+    ("VstPresetDropTarget::applyEffect", 0x1017401c8),
 ]
 
 FUNCTION_VIAS = [
@@ -146,6 +155,15 @@ FUNCTION_VIAS = [
     ("GAction::setInt", "AddTrack FX Channel drop", 61, 3),         # (this, attribute, int64): add x0, #attrs; b set
     ("GAction::interpret", "AddTrack FX Channel drop", 107, 16),    # (action, 1): dispatch "Interpret"
     ("ProjectEdit::addCommand", "MAudioEvent::setVolume", 84, 16),  # (edit CmObject, MCommand)
+    ("VstPresetMedium::VstPresetMedium", "PathToVstPresetMedium::convert", 54, 16),  # (this, FNPath*)
+    ("ObjectList::init", "VstPresetDropTarget::applyInstrument", 11, 16),     # (list, 0, -1)
+    ("ObjectList::append", "VstPresetDropTarget::applyInstrument", 14, 12),   # (list, CmObject*)
+    ("MediaApplier::instance", "VstPresetDropTarget::applyInstrument", 15, 8),
+    ("MediaApplier::apply", "VstPresetDropTarget::applyInstrument", 19, 16),  # (applier, medium, list, 0)
+    ("ObjectList::destroy", "VstPresetDropTarget::applyInstrument", 21, 16),
+    ("VSTChannel::ofTrack", "VstPresetDropTarget::applyEffect", 16, 16),        # (MTrack*) -> VSTChannel* or null
+    ("InsertSlots::firstFree", "VstPresetDropTarget::applyEffect", 21, 16),     # (inserts) -> index or -1
+    ("InsertSlots::loadPreset", "VstPresetDropTarget::applyEffect", 29, 16),    # (inserts, index, medium) -> bool
 ]
 
 DATA_REFS = [
@@ -173,6 +191,11 @@ FIELDS = [
     ("PAudioPitchCommand::size", 0x10004b860, 0, 7, 0x38),
     # sizeof (PAudioStretchCommand), from "Sizing applies time stretch": mov w0, #0x38; bl new; ...; bl ctor
     ("PAudioStretchCommand::size", 0x1000f168c, 0, 12, 0x38),
+    # sizeof (FNPath) and sizeof (VstPresetMedium): mov w0, #size; bl new; ...; bl ctor
+    ("FNPath::size", 0x1032b6ce4, 0, 6, 0xe0),
+    ("VstPresetMedium::size", 0x101e8a554, 0, 5, 0x48),
+    # the channel's insert slots: ldr x19, [x0, #0x1558] right after VSTChannel::ofTrack in the effect drop
+    ("VSTChannel::inserts", 0x1017401c8, 18, 22, 0x1558),
     # sizeof (MMacroCommand): mov w0, #0x48; bl operator new; mov x19, x0; bl MMacroCommand::MMacroCommand.
     # Hundreds of places allocate it this way; all of them must agree on the size (consensus).
     ("MMacroCommand::size", 0x10006a134, 0, 4, 0x48),
@@ -184,6 +207,8 @@ FIELD_CALLS = [
     ("MMacroCommand::size", 3, "MMacroCommand::MMacroCommand"),
     ("PAudioPitchCommand::size", 6, "PAudioPitchCommand::PAudioPitchCommand"),
     ("PAudioStretchCommand::size", 11, "PAudioStretchCommand::PAudioStretchCommand"),
+    ("FNPath::size", 5, "FNPath::FNPath"),
+    ("VstPresetMedium::size", 4, "VstPresetMedium::VstPresetMedium"),
 ]
 CONSENSUS = {"MMacroCommand::size", "PAudioPitchCommand::size", "PAudioStretchCommand::size"}
 
@@ -479,7 +504,10 @@ def main(path):
         f = field_fp(img, start, at, length)
         refs = [(i, k, v) for p, i, k, v in prefs if p == pid]
         calls = [(w, c) for p, w, c in FIELD_CALLS if p == pid]
-        callee_fps = {c: img.fingerprint(dict((x[0], x[1]) for x in FUNCTIONS)[c], 64)[0] for _, c in calls}
+        fn_at = dict((x[0], x[1]) for x in FUNCTIONS)
+        for vid, vparent, vword, _ in FUNCTION_VIAS:  # callees found through a call in another pattern
+            fn_at[vid] = bl_target(img, fn_at[vparent] + 4 * vword)
+        callee_fps = {c: img.fingerprint(fn_at[c], 64)[0] for _, c in calls}
         if vias and vias[-1][0] == pid:
             vals = [imm_field(img.words(start + 4 * at, 1)[0])[1]]  # identity comes from the caller
         else:

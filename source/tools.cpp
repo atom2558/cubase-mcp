@@ -688,7 +688,35 @@ static std::vector<Tool> makeTools ()
 	              {false, true, true},
 	              [] (const json& a) { return checked (P::setInsert (a)); }});
 
-	t.push_back ({"set_instrument",
+t.push_back ({"list_presets",
+	              "Find sounds and effect presets",
+	              "Search Cubase's preset library (the MediaBay: factory and installed content) and the VST3 preset "
+	              "folders. query matches the name, character and style (e.g. 'warm', 'Rhodes'); plugin and category "
+	              "narrow it (categories such as Piano, Bass, Synth Pad, Drum&Perc, Strings). kind instrument finds "
+	              "sounds for instrument tracks, effect finds insert-effect presets. The answer also counts the matches "
+	              "per plug-in and category, to browse step by step. Pass a result's 'preset' to load_preset.",
+	              obj ({{"query", str ("Words in the name, character or style")},
+	                    {"plugin", str ("Plug-in name, e.g. HALion Sonic, Retrologue, Groove Agent SE")},
+	                    {"category", str ("Instrument category, e.g. Piano, Bass, Synth Lead, Drum&Perc")},
+	                    {"kind", oneOf ({"instrument", "effect", "any"}, "default any")},
+	                    {"limit", integer ("Default 50, at most 500")}}),
+	              {true, false, true},
+	              [] (const json& a) { return checked (P::listPresets (a)); }});
+
+	t.push_back ({"load_preset",
+	              "Load an instrument sound or an effect preset",
+	              "Load a preset from list_presets, as dropping it in Cubase does. An instrument preset replaces the "
+	              "instrument of an instrument track with the preset's plug-in and sound. An effect preset puts its "
+	              "plug-in with that setting into an insert slot of any track: the given slot (replacing what is "
+	              "there) or the first free one. Not an undo step: remove an insert with set_insert plugin null.",
+	              obj ({{"track", kTrack},
+	                    {"preset", str ("The 'preset' value from list_presets")},
+	                    {"slot", integer ("Effect presets: insert slot 1..16; default the first free slot")}},
+	                   {"track", "preset"}),
+	              {false, false, false},
+	              [] (const json& a) { return checked (P::loadPreset (a)); }});
+
+		t.push_back ({"set_instrument",
 	              "Load the instrument of an instrument track",
 	              "Load a VST instrument (name or \"Category/Name\" from list_plugins kind instrument) into an instrument "
 	              "track, or null to remove it (its settings are lost). Not an undo step.",

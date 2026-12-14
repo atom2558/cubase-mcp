@@ -613,6 +613,49 @@ def main():
             tool("locators", {"left": before["left"], "right": before["right"]})
     step("cursor", cursor)
 
+    # --- presets: MediaBay sounds and effect settings ----------------------------------------------
+    K = PREFIX + "Preset"
+
+    def presets():
+        lst = tool("list_presets", {"kind": "instrument", "category": "Piano", "limit": 50})
+        if not report(lst.get("total", 0) > 0, "list_presets instrument Piano", f"{lst.get('total')} {list(lst.get('plugins', {}))[:5]}"):
+            return
+        tool("add_track", {"type": "instrument", "name": K})
+        created.append(K)
+        p = lst["presets"][0]
+        r = tool("load_preset", {"track": K, "preset": p["preset"]})
+        ins = tool("get_inserts", {"track": K})
+        report(r.get("loaded") is True and str(ins.get("instrument") or "").startswith(p["plugin"].split(" ")[0]),
+               "load_preset instrument", f"{p['plugin']} / {p['name']} -> {ins.get('instrument')}")
+        tool("write_notes", {"track": K, "start": 1, "notes": [{"pitch": 60, "start": 0, "length": 8, "velocity": 100}]})
+        got = None
+        for _ in range(10):  # the sound's samples may still be loading
+            got, _ = lufs()
+            if got is not None:
+                break
+            time.sleep(2)
+        report(got is not None, "the preset's sound is audible", f"{got} LUFS")
+        tool("undo")  # the notes
+        fx = tool("list_presets", {"kind": "effect", "limit": 50})
+        if not report(fx.get("total", 0) > 0, "list_presets effect", f"{fx.get('total')} {list(fx.get('plugins', {}))[:5]}"):
+            return
+        f = fx["presets"][0]
+        r = tool("load_preset", {"track": K, "preset": f["preset"]})
+        report(r.get("slot") == 1 and [i["plugin"] for i in r.get("inserts", [])] == [f["plugin"]],
+               "load_preset effect into the first free slot", str(r.get("inserts")))
+        r = tool("load_preset", {"track": K, "preset": f["preset"], "slot": 3})
+        report([(i["slot"], i["plugin"]) for i in r.get("inserts", [])] == [(1, f["plugin"]), (3, f["plugin"])],
+               "load_preset effect into slot 3", str(r.get("inserts")))
+        try:
+            tool("load_preset", {"track": K, "preset": "/nonexistent/x.vstpreset"})
+            report(False, "load_preset refuses a missing file")
+        except ToolError:
+            report(True, "load_preset refuses a missing file")
+        for slot in (1, 3):
+            tool("set_insert", {"track": K, "slot": slot, "plugin": None})
+        report(tool("get_inserts", {"track": K}).get("inserts") == [], "inserts removed again")
+    step("presets", presets)
+
     # --- commands ---------------------------------------------------------------------------------
     def commands():
         r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})

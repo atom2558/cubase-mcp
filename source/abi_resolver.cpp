@@ -563,7 +563,7 @@ bool refsHold (const CodePattern& p, const uint32_t* at)
 		if (!cp || !isCode (t))
 			return false;
 		FpRef want {kFpData + cp->first + 1, kFpData[cp->first]};
-		auto f = normalize (t, kFunctionFpLen);
+		auto f = normalize (t, (int)want.len); // the stored length: functions found through a call keep fewer words
 		if (!equal (f, want))
 			return false;
 	}
