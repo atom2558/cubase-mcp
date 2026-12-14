@@ -76,7 +76,7 @@ this very build. Nothing is switched on or off by it. Bug reports name the build
 
 | Feature | Primary path | Alternative (to build) |
 |---|---|---|
-| Group channel | FolderGroup createTrack (non-virtual functions) | projectplugin JSON service `CreateTracks`, if it accepts group tracks |
+| Group channel | FolderGroup createTrack (non-virtual functions) | none official: `CreateTracks` accepts only audio tracks, and `IProject4::createTrack("group")` makes a group whose channel the engine never processes (checked) |
 | Plug-in parameter names | the plug-in's own VST3 `IEditController::getParameterInfo` (controller confirmed with `queryInterface`) | Cubase's copy of the same ParameterInfo, VstParamValue +0x90/+0xa8 (plausibility-checked); `cubase_status.parameter_names` counts which route was used |
 | Volume dB ↔ position | VSTVolumeValue 120/121 | own conversion from the measured fader curve (25856 = 0 dB …) |
 | Undo label | AddTrack resource string | any located `String`, or no label |
@@ -114,5 +114,5 @@ constructors) count as one function.
 
 | Next | Content |
 |---|---|
-| Alternatives | the remaining routes of §5, starting with groups via `CreateTracks` |
+| Alternatives | the remaining routes of §5 (volume curve, undo label, setters via IValue2) |
 | — | Ask Steinberg for official access to the Project Plugin / project APIs |

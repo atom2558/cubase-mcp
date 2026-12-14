@@ -50,7 +50,7 @@ commands `response_action`. All times are **seconds**.
 
 | `command` | Working request | Answer and notes (verified) |
 |---|---|---|
-| `CreateTracks` | `{"tracks":[{"type":"Audio","name":"X","clips":[{"type":"Audio","file_path":"/abs.wav","start_time":8.0,"length":1.0,"name":"Sine"}]}]}` | Creates tracks without a dialog. Track `type` is `Audio`, `folder` or `folderGroup` (`MIDI` silently makes an audio track). Clips need `"type":"Audio"`, a numeric `start_time` and a `length` (otherwise the event has length 0); `auto_convert` makes the request fail. |
+| `CreateTracks` | `{"tracks":[{"type":"Audio","name":"X","clips":[{"type":"Audio","file_path":"/abs.wav","start_time":8.0,"length":1.0,"name":"Sine"}]}]}` | Creates tracks without a dialog. Track `type` is `Audio` only (`MIDI` silently makes an audio track; `folderGroup` is refused: projectplugin uses "folder"/"folderGroup" only to search folders for the chord track). Clips need `"type":"Audio"`, a numeric `start_time` and a `length` (otherwise the event has length 0); `auto_convert` makes the request fail. |
 | `ExportMix` | `{"file_type":"WAV","range":{"mode":"Seconds","start_time":7,"duration":3}}` | Renders the mix to `<project>/MixDown/audiopreview.wav` (then `-01`, `-02` …); answer has `file_path`, `file_type`, `file_length`. `file_type` is `WAV` or `AIFF`. `range.mode` is `Seconds` or `Locators`. A `file_path` in the request is ignored. |
 | `Locators` | `{"action":"Get"}`, `{"action":"Set","left_locator_time":7,"right_locator_time":10}` | `action` is required. The answer to `Set` shows the old values; read with `Get` afterwards. |
 | `Transport` | `{"action":"Start","state":true}` | `action`: `Start`, `Stop`, `Record`, `Cycle`; `state` (bool) is required. |
