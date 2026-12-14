@@ -260,6 +260,7 @@ struct Tool
 	Hints hints;
 	std::function<json (const json&)> run;
 	bool debug = false;
+	bool rangeRequired = false; // from/to (left/right) or a section must be given
 };
 
 //------------------------------------------------------------------------
@@ -1502,7 +1503,21 @@ t.push_back ({"list_presets",
 			continue;
 		auto& pr = x.input["properties"];
 		if ((pr.contains ("from") && pr.contains ("to")) || (pr.contains ("left") && pr.contains ("right")))
+		{
 			pr["section"] = kSection;
+			// a section stands for the range: the range ends are no longer required by the schema
+			// (checkArgs asks for one of the two)
+			if (x.input.contains ("required"))
+			{
+				json req = json::array ();
+				for (auto& r : x.input["required"])
+					if (r != "from" && r != "to" && r != "left" && r != "right")
+						req.push_back (r);
+					else
+						x.rangeRequired = true;
+				x.input["required"] = req;
+			}
+		}
 	}
 	return t;
 }
@@ -1565,6 +1580,14 @@ static void checkArgs (const Tool& t, const json& a)
 	for (auto& r : t.input.value ("required", json::array ()))
 		if (!a.contains (r.get<std::string> ()))
 			throw std::runtime_error ("missing required argument '" + r.get<std::string> () + "'");
+	if (t.rangeRequired && !a.contains ("section"))
+	{
+		bool lr = props.contains ("left");
+		const char* x = lr ? "left" : "from";
+		const char* y = lr ? "right" : "to";
+		if (!a.contains (x) || !a.contains (y))
+			throw std::runtime_error (std::string ("give '") + x + "' and '" + y + "', or 'section' (a cycle marker's name)");
+	}
 }
 
 static json withMarkers (const Tool& t, json a)

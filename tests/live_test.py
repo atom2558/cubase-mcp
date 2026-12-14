@@ -700,6 +700,34 @@ def main():
         report([h["shift_ms"] for h in again["hits"]] == shifts, "undo of quantize_audio")
     step("quantize_audio", quantize_audio)
 
+    # --- edit_time: insert, delete, clear a range that does not start at the project start ------------
+    T = PREFIX + "Time"
+
+    def edit_time():
+        tool("add_track", {"type": "instrument", "name": T})
+        created.append(T)
+        tool("write_notes", {"track": T, "start": 21, "notes": [{"pitch": 60 + b, "start": b * 4, "length": 1} for b in range(8)]})
+
+        def bars():
+            return [(int(n["pos"].split(".")[0]), n["pitch"]) for p in tool("get_notes", {"track": T})["parts"] for n in p["notes"]]
+        base = bars()
+        tool("edit_time", {"action": "insert", "from": 23, "to": 25})
+        got = bars()
+        want = [(b if b < 23 else b + 2, p) for b, p in base]
+        report(got == want, "edit_time insert of 2 bars at bar 23 moves the rest by 2 bars", str(got[:5]))
+        tool("undo")
+        tool("edit_time", {"action": "delete", "from": 23, "to": 25})
+        got = bars()
+        want = [(b if b < 23 else b - 2, p) for b, p in base if not 23 <= b < 25]
+        report(got == want, "edit_time delete of bars 23-24 closes the gap", str(got[:5]))
+        tool("undo")
+        tool("edit_time", {"action": "clear", "from": 23, "to": 25})
+        got = bars()
+        report(got == [(b, p) for b, p in base if not 23 <= b < 25], "edit_time clear keeps the gap", str(got[:5]))
+        tool("undo")
+        report(bars() == base, "undo of edit_time")
+    step("edit_time", edit_time)
+
     # --- commands ---------------------------------------------------------------------------------
     def commands():
         r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})

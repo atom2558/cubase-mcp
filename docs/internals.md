@@ -166,7 +166,7 @@ times, because it resets the length.
 | 5 | `insert(ctx, event)`: tracks, parts, notes | verified |
 | 6 | `remove(ctx, event)`: notes, parts; tracks need a context whose container is the track list | verified |
 | 8 | insert track into a track list | static |
-| 11 | `insertTime(project, from, to)`: moves everything after `from` back | verified |
+| 11 | `insertTime(project, at, length)`: moves everything after `at` back by `length` (not from/to: an insert at bar 3 of "to = bar 5" moved by 4 bars; found by the agent evaluation) | verified |
 | 12 | `deleteTime(project, int flag, from, to)`: flag 1 cuts and closes the gap (`MDeleteTimeAction`), flag 0 clears the range and splits crossing parts (`MDeleteRangeAction`) | verified |
 | 13 | `addStep(IEditStep*)` | static |
 
@@ -184,7 +184,7 @@ times, because it resets the length.
 | Delete notes | `edit.remove(ctx(part), note)` → commit |
 | Change velocity | `IMidiEvent.setVelocity(ctx(part), v, edit)` → commit |
 | Change pitch or timing | remove the note and insert a changed copy in the same edit |
-| Insert / delete / clear time | `edit.insertTime(project, a, b)` or `edit.deleteTime(project, 1 or 0, a, b)` → commit |
+| Insert / delete / clear time | `edit.insertTime(project, a, b - a)` or `edit.deleteTime(project, 1 or 0, a, b)` → commit |
 | Move a part / audio event | `IProjectObject2.setStart(ctx(track), t, edit)` → commit; the length and the content move with it |
 | Delete a part / audio event | `edit.remove(ctx(track), part)` → commit |
 | Copy a MIDI part | edit 1: new part at the target → commit; edit 2: every note and controller rebuilt into `ctx(new part)` → commit (a part's content context exists only once the part is inserted) |

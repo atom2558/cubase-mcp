@@ -640,7 +640,8 @@ struct Edit
 	{
 		check (vcall<int32> (so, MusicSlot::SetSignature, ctx, (int32)num, (int32)den, e), "time signature");
 	}
-	void insertTime (double from, double to) { vcall<int32> (e, Slot::InsertTime, s.project, from, to); ++changes; }
+	/** Cubase's insertTime takes the position and the LENGTH of the inserted time (deleteTime takes from, to) */
+	void insertTime (double from, double to) { vcall<int32> (e, Slot::InsertTime, s.project, from, to - from); ++changes; }
 	void deleteTime (double from, double to, bool shift) { vcall<int32> (e, Slot::DeleteTime, s.project, (int32)(shift ? 1 : 0), from, to); ++changes; }
 	void commit (const std::string& label)
 	{

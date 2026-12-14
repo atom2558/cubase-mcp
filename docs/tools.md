@@ -576,9 +576,9 @@ Arrange sections across all tracks in one undo step. insert: insert empty time i
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `action` | `insert` \| `delete` \| `clear` | yes | What to do |
-| `from` | number or string | yes | Position (format: see instructions) |
+| `from` | number or string |  | Position (format: see instructions) |
 | `section` | string |  | Cycle marker name: its range instead of from/to |
-| `to` | number or string | yes | Position (format: see instructions) |
+| `to` | number or string |  | Position (format: see instructions) |
 
 ## edit_arrangement
 
