@@ -6,6 +6,7 @@
 #include "pluginterfaces/base/funknown.h"
 
 #include <algorithm>
+#include <mach-o/dyld.h>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -396,7 +397,7 @@ struct Session
 		if (ends ("MMidiTrackEvent")) { type = "midi"; return Kind::Track; }
 		if (ends ("MInstrumentTrackEvent")) { type = "instrument"; return Kind::Track; }
 		if (ends ("MAudioTrackEvent")) { type = "audio"; return Kind::Track; }
-		if (ends ("MDeviceTrackEvent")) { type = "device"; return Kind::Other; }
+		if (ends ("MDeviceTrackEvent")) { type = "device"; return Kind::Track; } // refined in build ()
 		if (ends ("TrackEvent") || ends ("Track")) { type = cls.substr (cls.rfind (':') + 1); return Kind::Track; }
 		if (ends ("MMidiPartEvent")) return Kind::MidiPart;
 		if (ends ("MAudioEvent") || ends ("MAudioPartEvent")) return Kind::AudioPart;
@@ -422,6 +423,25 @@ struct Session
 		return out;
 	}
 
+	/** Mixer channel tracks (MDeviceTrackEvent): "group", "fx", "vca" ... from the channel class. */
+	static std::string deviceType (FUnknown* po)
+	{
+		void* itrack = Introspect::subobject (po, "Steinberg::ITrack");
+		void* ch = itrack ? vcall<void*> (itrack, 7) : nullptr;
+		std::string cls = ch ? Introspect::className (ch) : "";
+		if (cls.find ("GroupChannel") != std::string::npos)
+			return "group";
+		if (cls.find ("FxChannel") != std::string::npos)
+			return "fx";
+		if (cls.find ("VCA") != std::string::npos || cls.find ("Vca") != std::string::npos)
+			return "vca";
+		if (cls.find ("Output") != std::string::npos)
+			return "output";
+		if (cls.find ("Input") != std::string::npos)
+			return "input";
+		return "channel";
+	}
+
 	void build (Node& n, int depth)
 	{
 		if (depth > 6)
@@ -432,6 +452,8 @@ struct Session
 			k.po = c;
 			k.cls = Introspect::className (c);
 			k.kind = kindOf (k.cls, k.type);
+			if (k.type == "device")
+				k.type = deviceType (c);
 			k.parent = &n;
 			n.kids.push_back (std::move (k));
 		}
@@ -945,11 +967,141 @@ json editNotes (const json& args, const TimeMap& tm)
 	});
 }
 
+//------------------------------------------------------------------------
+// Group channels: created the way Cubase's own folder-group service does it
+//------------------------------------------------------------------------
+namespace {
+
+/** A non-virtual Cubase 16 function, called only if its first 32 bytes match the build it
+ *  was analysed in (docs/internals.md, "Group channels"). Another build is refused, never guessed. */
+struct InternalFn
+{
+	uint64_t addr; // static address in the Cubase executable
+	const char* sig;
+};
+constexpr InternalFn kMacroCtor {0x1008686b0, "f44fbea9fd7b01a9fd430091f30300aa628b9094340080521438007908b801b0"};
+constexpr InternalFn kFolderCreateTrack {0x100a5fa40, "fc6fbba9f85f01a9f65702a9f44f03a9fd7b04a9fd030191ffc308d1f40303aa"};
+constexpr InternalFn kRegisterCommand {0x100866d70, "f657bda9f44f01a9fd7b02a9fd830091f40302aaf50301aaf60300aa00188052"};
+constexpr InternalFn kProjectOfTrack {0x1008a7f14, "f44fbea9fd7b01a9fd430091f30300aa080040f9082d41f900013fd6680240f9"};
+constexpr InternalFn kResourceString {0x103212ebc, "f44fbea9fd7b01a9fd430091f30300aa000440f9800000b4fd7b41a9f44fc2a8"};
+constexpr uint64_t kAddTrackUndoName = 0x104b46f60; // string resource the Add Track dialog names its undo step with
+
+uint64_t cubaseSlide ()
+{
+	const char* name = _dyld_get_image_name (0);
+	if (!name || !strstr (name, "Cubase"))
+		throw std::runtime_error ("internal: main image is not Cubase");
+	return (uint64_t)_dyld_get_image_vmaddr_slide (0);
+}
+
+void* internalFn (const InternalFn& f)
+{
+	void* p = (void*)(f.addr + cubaseSlide ());
+	unsigned char got[32];
+	if (!Introspect::readSafe (p, got, sizeof (got)))
+		throw std::runtime_error ("internal: Cubase code not readable");
+	for (int i = 0; i < 32; ++i)
+		if (got[i] != (unsigned char)strtoul (std::string (f.sig + 2 * i, 2).c_str (), nullptr, 16))
+			throw std::runtime_error ("this Cubase build differs from the one cubase-mcp was built against; "
+			                          "group channels cannot be created safely here");
+	return p;
+}
+
+/** Most derived object of a Steinberg interface pointer (RTTI offset-to-top). */
+void* objectTop (FUnknown* iface)
+{
+	void** vptr = *(void***)iface;
+	int64_t offsetToTop = 0;
+	if (!Introspect::readSafe (vptr - 2, &offsetToTop, sizeof (offsetToTop)))
+		throw std::runtime_error ("internal: unreadable vtable");
+	return (char*)iface + offsetToTop;
+}
+
+bool isGroupTrack (const Node& n)
+{
+	return n.kind == Kind::Track && n.type == "group";
+}
+
+/** Create a group channel track in folder (MFolderTrack, most derived) as one undo step.
+ *  Mirrors FolderGroup::Services::createTrack's caller: new MMacroCommand, createTrack(group,
+ *  folder, default configuration, macro), register the macro with the project's command manager.
+ *  The configuration comes from the folder: output = the folder's group channel or the default
+ *  output, channel format of that output. Returns the new MTrackEvent (most derived) or nullptr. */
+void* createGroupIn (void* folderTop, const std::function<void (void* track)>& beforeRegister)
+{
+	using MacroCtor = void* (*) (void*);
+	using CreateTrack = void* (*) (uint64_t, void*, void*, void*);
+	using ProjectOf = void* (*) (void*);
+	using ResString = void* (*) (void*);
+	using Register = uint64_t (*) (void*, void*, void*);
+	auto ctor = (MacroCtor)internalFn (kMacroCtor);
+	auto create = (CreateTrack)internalFn (kFolderCreateTrack);
+	auto projectOf = (ProjectOf)internalFn (kProjectOfTrack);
+	auto resString = (ResString)internalFn (kResourceString);
+	auto reg = (Register)internalFn (kRegisterCommand);
+
+	void* macro = ::operator new (0x48);
+	ctor (macro);
+	void* track = create (1, folderTop, nullptr, macro); // performs the macro's commands
+	if (track)
+		beforeRegister (track);
+	void* project = projectOf (folderTop);
+	void* undoName = resString ((void*)(kAddTrackUndoName + cubaseSlide ()));
+	reg (macro, undoName, project); // registers the executed macro as one undo step
+	((FUnknown*)macro)->release ();
+	return track;
+}
+
+} // namespace
+
 json addTrack (const json& args)
 {
 	return run ([&] {
 		Session s;
 		std::string type = args.value ("type", "midi");
+		if (type == "group")
+		{
+			// createTrack("group") + insert gives a channel the audio engine never processes:
+			// use Cubase's own creation path, inside the folder that already holds group channels.
+			Node* folder = nullptr;
+			for (auto& k : s.root.kids)
+				if (k.kind == Kind::Folder)
+					for (auto& c : k.kids)
+						if (!folder && isGroupTrack (c))
+							folder = &k;
+			int steps = 1;
+			FUnknown* folderPo = folder ? folder->po : nullptr;
+			FUnknown* rctx = s.context (nullptr);
+			if (!folderPo)
+			{
+				// no group channel yet: a new folder "Gruppen" holds it (and later ones)
+				FUnknown* f = vcall<FUnknown*> (s.project, Slot::CreateTrack, "folder");
+				if (!f)
+					throw std::runtime_error ("Cubase could not create a folder track");
+				folderPo = qiNoRef (f, kProjectObject2IID);
+				auto u = utf16 ("Gruppen");
+				vcall<int32> (folderPo, Slot::SetName, rctx, u.c_str (), (FUnknown*)nullptr);
+				Edit e (s);
+				e.insert (rctx, f);
+				e.commit ("MCP: Spur anlegen");
+				++steps;
+			}
+			std::string name = args.value ("name", "");
+			FUnknown* po = nullptr;
+			void* trackTop = createGroupIn (objectTop (folderPo), [&] (void* top) {
+				po = (FUnknown*)Introspect::subobject (top, "Steinberg::IProjectObject2");
+				if (po && !name.empty ()) // named before the undo step is registered: part of it
+				{
+					auto u = utf16 (name);
+					vcall<int32> (po, Slot::SetName, rctx, u.c_str (), (FUnknown*)nullptr);
+				}
+			});
+			if (!trackTop || !po)
+				throw std::runtime_error ("Cubase did not create the group channel");
+			json out = {{"id", idOf ("trk_", po)}, {"type", type}, {"name", Session::name (po)},
+			            {"folder", Session::name (folderPo)}, {"undo_steps", steps}};
+			return out;
+		}
 		static const std::map<std::string, const char*> cls = {
 		    {"midi", "midi"}, {"audio", "audio"}, {"folder", "folder"}, {"instrument", "instrument"}, {"group", "group"}};
 		if (!cls.count (type))

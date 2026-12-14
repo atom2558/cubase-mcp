@@ -220,6 +220,43 @@ Names come from a table of global `const char*` (around static 0x104220150): `vo
 * Pan (VstParamValue `panner/PanPosCenterX`): normalized 0..1, 0.5 = centre.
 * Mixer changes are not undo steps.
 
+### Binding::Value edit protocol — verified (the key to audible changes)
+The setters above (29, 37, 118) only change the model: the button lights up, the audio does not change.
+A UI control drives a value with **51 beginEdit, set, 50 performEdit, 52 endEdit(false)**. performEdit notifies the
+global edit observer and the owner (`*(value+0x28)` slot 18, paramChanged), which hands the value to the audio
+engine, the plug-in or the automation state. cubase-mcp wraps this as `editValue()` and uses it for volume, pan,
+mute, solo, insert bypass, plug-in parameters and sends. Verified by rendering: mute → silence, −6 dB → −26 LUFS
+(from −20), pan −100 → empty right channel, DJ-Eq gain cuts audible.
+
+IValue2 (subobject at +16): slot 3 getString, 5 getValue, 6 setInt (= 29 + 50), 18 fromString (model only, no
+performEdit). Plug-in text values are therefore parsed with fromString, the normalized result is read back, the old
+value restored and the result applied with the edit protocol.
+
+### Automation playback — verified
+`IAutomation` slot 9/10 (setRead/isRead) is a node flag only (bit 0x800 at node+0x50); it neither lights the R button
+nor connects playback. The R button is the channel value `readEnable` (IController lookup); setting it with the edit
+protocol makes written curves audible. write_automation adds an anchor point at 0 with the current channel value when
+it writes the first points of an empty lane after the start (otherwise Cubase plays the first value from 0).
+
+### Group channels — verified
+`IProject::createTrack("group")` + IProjectEdit insert gives a group track whose channel the audio engine never
+processes (sends and outputs into it are silent; its track memory lacks the channel configuration the Add Track
+dialog sets: +0x188 channel count 1 instead of 3, no meter scale). Cubase itself creates groups only through
+AddTrack with a configuration. The dialog-free path is `FolderGroup::Services::createTrack` (static 0x100a5fa40,
+`(bool group, MFolderTrack&, AddTrack::Configuration* = default from folder, MMacroCommand&)`):
+
+1. `operator new(0x48)` + MMacroCommand ctor 0x1008686b0
+2. 0x100a5fa40(1, folder, nullptr, macro) → new MDeviceTrackEvent (group)
+3. register the macro as one undo step: 0x100866d70(macro, resourceString(0x104b46f60), projectOf(folder) 0x1008a7f14)
+   — the same sequence as the folder context menu (0x100a61de4)
+
+These functions are not virtual: cubase-mcp calls them only if the first 32 bytes match this build and refuses
+otherwise. The folder is an existing folder that already holds group channels, otherwise a new folder "Gruppen". The name is set
+directly (no undo step of its own) before the macro is registered, so a group is one undo step (two with a new folder).
+Cubase names a folder group after its folder by default.
+Group/FX channel tracks (MDeviceTrackEvent) appear in the track list with type `group` / `fx` (from the channel
+class).
+
 ### Insert slots — partly verified
 The channel's `ASlotFolder` objects sit at +0x1510.. of the IController subobject (inserts at +0x1518). Their slot 73
 is a lookup too: `slot<n>:effectType` → `VstEffectTypeValue` (UMenuValue/IntValue; IValue2 at +16, IOptionMenu at +72).

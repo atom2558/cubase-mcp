@@ -428,7 +428,10 @@ static std::vector<Tool> makeTools ()
 
 	t.push_back ({"add_track",
 	              "Add a track",
-	              "Add an empty track at the end of the track list (one undo step).",
+	              "Add an empty track at the end of the track list (one undo step). A group channel is created the way "
+	              "Cubase does it, in the folder that holds the other group channels (a new folder 'Gruppen' if there is none), "
+	              "and can be used as send destination right away. The result says how many undo steps it took (undo_steps: "
+	              "2 when the folder had to be created).",
 	              obj ({{"type", oneOf ({"midi", "instrument", "audio", "folder", "group"}, "default midi")},
 	                    {"name", str ("Track name")}}),
 	              {false, false, false},

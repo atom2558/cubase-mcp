@@ -23,8 +23,26 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`get_chords_and_keys`](#get_chords_and_keys) | Read chord and key tracks | read-only, idempotent |
 | [`write_notes`](#write_notes) | Write MIDI notes | destructive |
 | [`edit_notes`](#edit_notes) | Edit or delete MIDI notes | destructive |
+| [`get_controllers`](#get_controllers) | Read MIDI controllers | read-only, idempotent |
+| [`write_controllers`](#write_controllers) | Write MIDI controllers | destructive |
+| [`quantize_notes`](#quantize_notes) | Quantize notes | idempotent |
+| [`humanize_notes`](#humanize_notes) | Humanize notes |  |
 | [`add_track`](#add_track) | Add a track |  |
 | [`update_track`](#update_track) | Rename or delete a track | destructive |
+| [`get_mixer`](#get_mixer) | Read the mixer | read-only, idempotent |
+| [`set_mixer`](#set_mixer) | Set volume, pan, mute, solo | idempotent |
+| [`list_plugins`](#list_plugins) | List available effects or instruments | read-only, idempotent |
+| [`get_inserts`](#get_inserts) | Read a track's insert effects | read-only, idempotent |
+| [`set_insert`](#set_insert) | Put an effect into an insert slot | destructive, idempotent |
+| [`set_instrument`](#set_instrument) | Load the instrument of an instrument track | destructive, idempotent |
+| [`get_plugin_params`](#get_plugin_params) | Read effect parameters | read-only, idempotent |
+| [`set_plugin_params`](#set_plugin_params) | Set effect parameters | idempotent |
+| [`get_sends`](#get_sends) | Read a track's sends | read-only, idempotent |
+| [`set_send`](#set_send) | Route and level a send | idempotent |
+| [`get_automation`](#get_automation) | Read automation | read-only, idempotent |
+| [`write_automation`](#write_automation) | Write automation | destructive |
+| [`get_markers`](#get_markers) | List markers and sections | read-only, idempotent |
+| [`write_markers`](#write_markers) | Add, change or delete markers | destructive |
 | [`edit_time`](#edit_time) | Insert, delete or clear time | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
@@ -54,8 +72,9 @@ MIDI notes of a track, optionally only those starting in [from, to). Per note: i
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
-| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
 ## get_chords_and_keys
@@ -66,8 +85,9 @@ Events of the chord track and the key signature track, optionally in [from, to).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
-| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 
 ## write_notes
 
@@ -83,10 +103,10 @@ Write notes onto a MIDI or instrument track. Note start is given in beats after 
 | `notes[].channel` | integer |  | 1-16 (default 1) |
 | `notes[].length` | number |  | Beats (default 1) |
 | `notes[].pitch` | integer or string | yes | MIDI note number or name: 60 = "C3", "F#2", "Bb4" |
-| `notes[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `notes[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `notes[].start` | number |  | Beats after the range start (default 0) |
 | `notes[].velocity` | integer |  | 1-127 (default 100) |
-| `start` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `start` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
 ## edit_notes
@@ -102,16 +122,103 @@ Change or delete existing notes by id (from get_notes) in one undo step. Per cha
 | `changes[].length` | number |  | Beats |
 | `changes[].move` | number |  | Beats, +/- |
 | `changes[].pitch` | integer or string |  | MIDI note number or name: 60 = "C3", "F#2", "Bb4" |
-| `changes[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `changes[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `changes[].transpose` | integer |  | Semitones, +/- |
 | `changes[].velocity` | integer |  | 1-127 |
 | `delete` | array of string |  | Ids of notes to delete |
+
+## get_controllers
+
+**Read MIDI controllers**
+
+Controller events of a track, optionally only those in [from, to) and of one type/controller: CC (controller 0-127, value 0-127), pitchbend (value -8192..8191, 0 = centre), aftertouch, poly_pressure (controller = pitch), program. Per event: id, type, pos, start (beats after 'from'), value, channel. 'lanes' counts the events per type and controller.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `controller` | integer or string |  | Only this CC: number or name (modulation, volume, pan, expression, sustain, cutoff, ...) |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+| `type` | `cc` \| `pitchbend` \| `aftertouch` \| `poly_pressure` \| `program` |  | Only this type |
+
+## write_controllers
+
+**Write MIDI controllers**
+
+Write controller data onto a MIDI or instrument track: single events (CC, pitch bend, aftertouch, poly pressure, program change) and ramps (e.g. a filter sweep or a volume swell, as points every 'resolution' beats). Positions are beats after 'start' or absolute 'pos'. mode 'replace' first removes the existing events of the written lanes (and of the lanes in 'clear') in [start, start + length); replace with only 'clear' deletes. Uses the part under 'start' or creates one, like write_notes. One undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `clear` | array of objects |  | Lanes to clear in replace mode |
+| `clear[].controller` | integer or string |  | CC number or name (default: all CCs) |
+| `clear[].type` | `cc` \| `pitchbend` \| `aftertouch` \| `poly_pressure` \| `program` |  | default cc |
+| `events` | array of objects |  |  |
+| `events[].channel` | integer |  | 1-16 (default 1) |
+| `events[].controller` | integer or string |  | CC number 0-127 or name: modulation (1), volume (7), pan (10), expression (11), sustain (64), cutoff (74) ... |
+| `events[].pitch` | integer or string |  | MIDI note number or name: 60 = "C3", "F#2", "Bb4" |
+| `events[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `events[].start` | number |  | Beats after the range start (default 0) |
+| `events[].type` | `cc` \| `pitchbend` \| `aftertouch` \| `poly_pressure` \| `program` |  | default cc |
+| `events[].value` | number | yes | CC/aftertouch/program 0-127; pitchbend -8192..8191 (0 = centre) |
+| `length` | number |  | Length of the range in beats (default: up to the last event) |
+| `mode` | `add` \| `replace` |  | add (default) or replace |
+| `ramps` | array of objects |  |  |
+| `ramps[].channel` | integer |  | 1-16 (default 1) |
+| `ramps[].controller` | integer or string |  | CC number or name |
+| `ramps[].curve` | `linear` \| `exponential` \| `logarithmic` \| `sine` |  | default linear |
+| `ramps[].from_value` | number | yes | Value at the start |
+| `ramps[].length` | number |  | Beats (default 4) |
+| `ramps[].pitch` | integer or string |  | MIDI note number or name: 60 = "C3", "F#2", "Bb4" |
+| `ramps[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `ramps[].resolution` | number |  | Beats between points (default 0.25) |
+| `ramps[].start` | number |  | Beats after the range start (default 0) |
+| `ramps[].to_value` | number | yes | Value at the end |
+| `ramps[].type` | `cc` \| `pitchbend` \| `aftertouch` \| `poly_pressure` |  | default cc |
+| `start` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## quantize_notes
+
+**Quantize notes**
+
+Move note starts of a track (optionally only in [from, to) and only some pitches) towards a grid. grid: "1/4", "1/8", "1/16", "1/32", triplets "1/8T", dotted "1/8." or beats. strength 0-1 (default 1 = exactly on the grid), swing 0-1 delays every second grid step (1 = triplet feel), ends: also quantize note lengths. Note ids change for moved notes. One undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `ends` | boolean |  | Also quantize lengths (default false) |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `grid` | string or number |  | default "1/16" |
+| `pitches` | array of ['integer', 'string'] |  | Only these pitches (e.g. the hi-hat) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `strength` | number |  | 0-1, default 1 |
+| `swing` | number |  | 0-1, default 0 |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## humanize_notes
+
+**Humanize notes**
+
+Add small random variations to notes of a track (optionally only in [from, to) and some pitches): timing by up to timing_ms (default 10 ms), velocity by up to 'velocity' (default 8), length by up to length_pct percent (default 0). The same seed gives the same result. Note ids change for moved notes. One undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `length_pct` | number |  | Maximum length change in percent (default 0) |
+| `pitches` | array of ['integer', 'string'] |  |  |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `seed` | integer |  | Random seed (default 1) |
+| `timing_ms` | number |  | Maximum timing offset in milliseconds (default 10) |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+| `velocity` | number |  | Maximum velocity change (default 8) |
 
 ## add_track
 
 **Add a track**
 
-Add an empty track at the end of the track list (one undo step).
+Add an empty track at the end of the track list (one undo step). A group channel is created the way Cubase does it, in the folder that holds the other group channels (a new folder 'Gruppen' if there is none), and can be used as send destination right away. The result says how many undo steps it took (undo_steps: 2 when the folder had to be created).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -130,6 +237,199 @@ Rename a track, or delete it together with all its parts (delete: true). One und
 | `name` | string |  | New name |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
+## get_mixer
+
+**Read the mixer**
+
+Channel settings of audio, instrument and group tracks (all, or one 'track'): volume_db (fader, 0 = unity, "-inf" = silent), pan (-100 = left, 0 = centre, 100 = right), mute, solo. MIDI-only tracks have no audio channel; they are listed under no_audio_channel.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `track` | string or integer |  | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_mixer
+
+**Set volume, pan, mute, solo**
+
+Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most +6; "-inf" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false. Mixer changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns the new values.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `mute` | boolean |  | Mute |
+| `pan` | number |  | -100 (left) .. 100 (right) |
+| `solo` | boolean |  | Solo |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+| `volume_db` | number or string |  | dB, e.g. -6.5; "-inf" for silence |
+
+## list_plugins
+
+**List available effects or instruments**
+
+kind effect (default): plug-ins that can be put into an insert slot, as "Category/Name" (e.g. "Delay/StereoDelay"), exactly as Cubase offers them in the insert menu (instruments are not inserts). Optional 'filter' (substring, case-insensitive) such as "reverb", "comp" or "EQ". kind instrument: VST instruments for set_instrument.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `filter` | string |  | Substring of category or name |
+| `kind` | `effect` \| `instrument` |  | default effect |
+| `track` | string or integer |  | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## get_inserts
+
+**Read a track's insert effects**
+
+Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass; for instrument tracks also the loaded instrument.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_insert
+
+**Put an effect into an insert slot**
+
+Load an effect into insert slot 1-16 of a track ('plugin': name or "Category/Name" from list_plugins; null or "" empties the slot, replacing a plug-in discards its settings), and/or switch its bypass. Not an undo step: use set_insert with plugin null to remove it again.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `bypass` | boolean |  | Bypass the effect |
+| `plugin` | string or null |  | Effect name, or null to empty the slot |
+| `slot` | integer | yes | Insert slot 1-16 |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_instrument
+
+**Load the instrument of an instrument track**
+
+Load a VST instrument (name or "Category/Name" from list_plugins kind instrument) into an instrument track, or null to remove it (its settings are lost). Not an undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `plugin` | string or null | yes | Instrument name, or null |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## get_plugin_params
+
+**Read effect parameters**
+
+Parameters of the effect in an insert slot: index, name, value as Cubase shows it (with unit, e.g. "150.0 ms", "On", "-6.0 dB") and normalized 0..1. Optional name filter.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `filter` | string |  | Substring of the parameter name |
+| `slot` | integer | yes | Insert slot 1-16 |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_plugin_params
+
+**Set effect parameters**
+
+Set parameters of the effect in an insert slot, by name or index, either as a value in the plug-in's own units (text, parsed by the plug-in) or normalized 0..1. Returns the resulting values. Not an undo step: read the old values with get_plugin_params first.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `params` | array of objects | yes |  |
+| `params[].index` | integer |  | Parameter index (when names repeat) |
+| `params[].name` | string |  | Parameter name from get_plugin_params |
+| `params[].normalized` | number |  | 0..1 |
+| `params[].value` | string or number |  | Value as text in the plug-in's units, e.g. "300 ms", 300, "On", "-3 dB" |
+| `slot` | integer | yes | Insert slot 1-16 |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## get_sends
+
+**Read a track's sends**
+
+Used sends of a track's channel: slot, destination (FX channel or group), on, volume_db, pre_fader.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## set_send
+
+**Route and level a send**
+
+Set send 1-8 of a track: destination (name of an FX channel or group track, null to clear), volume_db, on, pre_fader. Only the given fields change; new sends start switched off, so pass on: true. Not an undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `destination` | string or null |  | FX channel or group track name |
+| `on` | boolean |  | Send active |
+| `pre_fader` | boolean |  | Pre-fader send |
+| `slot` | integer | yes | Send 1-8 |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+| `volume_db` | number or string |  | Send level in dB (at most +6) |
+
+## get_automation
+
+**Read automation**
+
+Automation points of a track's volume (dB), pan (-100..100) or mute (true/false), optionally in [from, to), and whether automation read is on.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `param` | `volume` \| `pan` \| `mute` |  | default volume |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## write_automation
+
+**Write automation**
+
+Write automation points and ramps (fades, swells, pan sweeps) for a track's volume, pan or mute, in one undo step. Positions: 'pos', or 'start' beats after the top-level 'start'. mode 'replace' first removes the existing points between the first and last written point, or in [from, to) (from alone: to the end). On an empty lane the channel's current value is anchored at the project start, so the shape only takes effect from its first point. Switches the track's automation read (R) on so playback and export follow it (read: false switches it off).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `mode` | `add` \| `replace` |  | default add |
+| `param` | `volume` \| `pan` \| `mute` |  | default volume |
+| `points` | array of objects |  |  |
+| `points[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `points[].start` | number |  | Beats after 'start' |
+| `points[].value` | number or string or boolean | yes | volume: dB ("-inf"), pan: -100..100, mute: true/false |
+| `ramps` | array of objects |  |  |
+| `ramps[].curve` | `linear` \| `exponential` \| `logarithmic` \| `sine` |  | default linear |
+| `ramps[].from_value` | number or string | yes |  |
+| `ramps[].length` | number |  | Beats (default 4) |
+| `ramps[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `ramps[].resolution` | number |  | Beats between points (default 0.25) |
+| `ramps[].start` | number |  | Beats after 'start' |
+| `ramps[].to_value` | number or string | yes |  |
+| `read` | boolean |  | Track automation read (R): on by default |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `start` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
+
+## get_markers
+
+**List markers and sections**
+
+Markers of the project, sorted by position: position markers (a point) and cycle markers (a range, used as song sections such as Verse or Chorus). Their names work as positions elsewhere ("marker:Chorus", "marker:Chorus@end") and cycle markers as 'section' in tools with from/to.
+
+No parameters.
+
+## write_markers
+
+**Add, change or delete markers**
+
+Add markers (with 'end': a cycle marker = section), move/rename/resize existing ones by id, or delete them, in one undo step. Moving a cycle marker without 'end' keeps its length. Creates the marker track (own undo step) when the project has none.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `add` | array of objects |  |  |
+| `add[].end` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `add[].name` | string |  | Marker name, e.g. "Chorus 1" |
+| `add[].pos` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `delete` | array of string |  |  |
+| `update` | array of objects |  |  |
+| `update[].end` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `update[].id` | string | yes | Marker id from get_markers |
+| `update[].name` | string |  | New name |
+| `update[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+
 ## edit_time
 
 **Insert, delete or clear time**
@@ -139,8 +439,9 @@ Arrange sections across all tracks in one undo step. insert: insert empty time i
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `action` | `insert` \| `delete` \| `clear` | yes | What to do |
-| `from` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
-| `to` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `from` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string | yes | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 
 ## import_audio
 
@@ -153,7 +454,7 @@ Create a new audio track with audio files (WAV/AIFF) placed at project positions
 | `files` | array of objects | yes |  |
 | `files[].name` | string |  | Event name |
 | `files[].path` | string | yes | Absolute path of a WAV or AIFF file |
-| `files[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `files[].pos` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `track_name` | string |  | Name of the new audio track |
 
 ## undo
@@ -176,8 +477,9 @@ Render the project mix of [from, to) (default: between the locators) to an audio
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `format` | `wav` \| `aiff` |  | default wav |
-| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
-| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 
 ## analyze_audio
 
@@ -189,9 +491,10 @@ Measure a rendered section so changes can be judged by numbers: loudness (integr
 |---|---|---|---|
 | `compare_to` | string |  | Earlier render (file path) to compare with, e.g. the 'file' of a previous analyze_audio |
 | `file` | string |  | Audio file to measure (WAV or AIFF). Default: render the mix of [from, to) now |
-| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 | `timeline` | `bars` \| `even` \| `none` |  | Loudness timeline per bar (default when the project range is known), in even pieces, or none |
-| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 
 ## locators
 
@@ -201,8 +504,9 @@ Get the left and right locators, or set them when both 'left' and 'right' are gi
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `left` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
-| `right` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), or seconds such as "12.5s" |
+| `left` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `right` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 
 ## transport
 
@@ -250,18 +554,20 @@ No parameters.
 
 **Inspect host objects (debug)**
 
-Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | adopt(address) | read(address, size). Roots: context, host, plugin, handler. call args: numbers, '#N', 'str:..', 'str16:..', 'buf:N', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes but can corrupt Cubase's state.
+Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). Roots: context, host, plugin, handler. call args: numbers, '#N', 'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0'; ret: u64|i32|double|obj|void. Calls are guarded against crashes but can corrupt Cubase's state.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `action` | `describe` \| `qi` \| `vtable` \| `call` \| `adopt` \| `read` | yes |  |
+| `action` | `describe` \| `qi` \| `vtable` \| `call` \| `adopt` \| `read` \| `write` \| `create` \| `project` \| `children` | yes |  |
 | `address` | string |  |  |
 | `args` | array |  |  |
+| `cid` | string |  |  |
 | `count` | integer |  |  |
 | `first` | integer |  |  |
 | `force` | boolean |  | Allow release/destructor slots |
 | `function` | string |  | Static (unslid) code address in the Cubase executable; this = handle (or 'none') |
 | `handle` | string |  |  |
+| `hex` | string |  |  |
 | `iids` | array of string |  |  |
 | `ret` | string |  |  |
 | `size` | integer |  |  |

@@ -23,7 +23,15 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `get_notes` | Notes of a track, optionally in a range: pitch, position, length, velocity |
 | `write_notes` | Write notes; `replace` rewrites a section; creates or extends parts as needed |
 | `edit_notes` | Change pitch, velocity, position or length of notes; delete notes |
-| `add_track`, `update_track` | Add, rename or delete tracks |
+| `get_controllers`, `write_controllers` | MIDI CC, pitchbend and aftertouch of a track |
+| `quantize_notes`, `humanize_notes` | Quantize (with strength and swing) or humanize notes in a range |
+| `add_track`, `update_track` | Add (MIDI, instrument, audio, folder, group channel), rename or delete tracks |
+| `get_mixer`, `set_mixer` | Volume, pan, mute, solo of tracks and groups, audible right away |
+| `list_plugins`, `get_inserts`, `set_insert`, `set_instrument` | Insert effects and instruments: load, bypass, remove |
+| `get_plugin_params`, `set_plugin_params` | Read and set plug-in parameters (values or text such as `-12` dB or `On`) |
+| `get_sends`, `set_send` | Sends to group/FX channels: destination, level, pre/post, on/off |
+| `get_automation`, `write_automation` | Read and write volume, pan and mute automation (read switched on) |
+| `get_markers`, `write_markers` | Markers and cycle markers (song sections) |
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |
 | `export_mix` | Render a range of the mix to a file to listen to |
