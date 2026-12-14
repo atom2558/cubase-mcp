@@ -242,6 +242,11 @@ static const json kPos = {
                     "\"marker:Chorus@end\" (end of a cycle marker)"}};
 static const json kTrack = {{"type", {"string", "integer"}},
                             {"description", "Track id from project_overview (\"trk_...\"), 1-based index, or exact track name"}};
+static const json kTracks = {
+    {"type", "array"},
+    {"items", kTrack},
+    {"description", "Render only these tracks (as they sound in the mix, with their effects, groups and sends), not the whole "
+                    "mix. Cubase solos them for the render and restores the solo buttons after"}};
 static const json kPitch = {{"type", {"integer", "string"}}, {"description", "MIDI note number or name: 60 = \"C3\", \"F#2\", \"Bb4\""}};
 
 struct Hints
@@ -265,6 +270,7 @@ struct Render
 {
 	std::string file, format;
 	double from = 0, to = 0; // project seconds
+	nlohmann::json tracks;   // the tracks heard, when not the whole mix
 };
 
 /** Cubase always renders into the project's MixDown folder (a path in the request is ignored). Renders are
@@ -334,10 +340,28 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	// a render that starts right after an edit can play the old state. One pass takes well under 50 ms.
 	std::this_thread::sleep_for (std::chrono::milliseconds (150));
 	std::string fmt = format == "aiff" ? "AIFF" : "WAV";
-	auto resp = cubase ({{"command", "ExportMix"},
-	                     {"file_type", fmt},
-	                     {"range", {{"mode", "Seconds"}, {"start_time", r.from}, {"duration", r.to - r.from}}}},
-	                    600.0);
+	json solo; // with 'tracks': only those are audible during the render, the solo state is restored after
+	if (a.contains ("tracks"))
+		solo = P::soloOnly (a["tracks"]);
+	json resp;
+	try
+	{
+		resp = cubase ({{"command", "ExportMix"},
+		                {"file_type", fmt},
+		                {"range", {{"mode", "Seconds"}, {"start_time", r.from}, {"duration", r.to - r.from}}}},
+		               600.0);
+	}
+	catch (...)
+	{
+		if (!solo.is_null ())
+			P::restoreSolo (solo);
+		throw;
+	}
+	if (!solo.is_null ())
+	{
+		P::restoreSolo (solo);
+		r.tracks = solo["tracks"];
+	}
 	r.file = resp.value ("file_path", "");
 	r.format = resp.value ("file_type", fmt);
 	if (r.file.empty ())
@@ -943,12 +967,15 @@ static std::vector<Tool> makeTools ()
 	              "Render audio to listen",
 	              "Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, "
 	              "so the result can be listened to. The file is kept in ~/Library/Caches/cubase-mcp/renders (the newest 50 "
-	              "renders), not in the project folder.",
-	              obj ({{"from", kPos}, {"to", kPos}, {"format", oneOf ({"wav", "aiff"}, "default wav")}}),
+	              "renders), not in the project folder. With 'tracks' only those tracks are rendered (a stem).",
+	              obj ({{"from", kPos}, {"to", kPos}, {"tracks", kTracks}, {"format", oneOf ({"wav", "aiff"}, "default wav")}}),
 	              {false, false, false},
 	              [] (const json& a) {
 		              auto r = renderMix (a, timeMap (), a.value ("format", "wav"));
-		              return json {{"file", r.file}, {"format", r.format}, {"length_s", std::round ((r.to - r.from) * 1000.0) / 1000.0}};
+		              json out = {{"file", r.file}, {"format", r.format}, {"length_s", std::round ((r.to - r.from) * 1000.0) / 1000.0}};
+		              if (!r.tracks.is_null ())
+			              out["tracks"] = r.tracks;
+		              return out;
 	              }});
 
 	t.push_back ({"analyze_audio",
@@ -957,13 +984,14 @@ static std::vector<Tool> makeTools ()
 	              "momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation, "
 	              "width and RMS per channel, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness "
 	              "timeline per bar, plus plain-language notes (silence, clipping, phase problems). Without 'file' it first "
-	              "renders [from, to) of the mix (default: between the locators), like export_mix. With 'compare_to' (an "
+	              "renders [from, to) of the mix (default: between the locators), like export_mix; with 'tracks' only those tracks. With 'compare_to' (an "
 	              "earlier render of the same range) it adds the changes: loudness, peaks, bands, stereo, per-bar change_lu, "
 	              "and difference_db, the level of what changed relative to the earlier render (identical: true if nothing "
 	              "did). Typical loop: analyze_audio -> edit -> analyze_audio with compare_to = the previous file.",
 	              obj ({{"file", str ("Audio file to measure (WAV or AIFF). Default: render the mix of [from, to) now")},
 	                    {"from", kPos},
 	                    {"to", kPos},
+	                    {"tracks", kTracks},
 	                    {"compare_to", str ("Earlier render (file path) to compare with, e.g. the 'file' of a previous analyze_audio")},
 	                    {"timeline", oneOf ({"bars", "even", "none"}, "Loudness timeline per bar (default when the project range is known), in even pieces, or none")}}),
 	              {false, false, false},
@@ -990,6 +1018,8 @@ static std::vector<Tool> makeTools ()
 			              auto r = renderMix (a, tm, "wav");
 			              buf = Audio::read (r.file);
 			              out["file"] = r.file;
+			              if (!r.tracks.is_null ())
+				              out["tracks"] = r.tracks;
 			              out["from"] = tm.format (r.from);
 			              out["to"] = tm.format (r.to);
 			              if (mode != "even" && mode != "none")
@@ -1009,6 +1039,121 @@ static std::vector<Tool> makeTools ()
 		              }
 		              out.update (res);
 		              return out;
+	              }});
+
+	t.push_back ({"compare_tracks",
+	              "Compare tracks by frequency",
+	              "Render each of the given tracks on its own over [from, to) (default: between the locators) and compare "
+	              "them: loudness and level per frequency band of each track, which track leads each band (bands more than 40 dB "
+	              "below the loudest band are left out), and conflicts, "
+	              "the bands where two or more tracks are both strong and close in level, so one may mask the other (a "
+	              "starting point for EQ cuts, panning or arrangement changes). Each track sounds as in the mix (with its "
+	              "effects, groups and sends); the solo buttons are restored after. One render per track.",
+	              obj ({{"tracks", {{"type", "array"}, {"items", kTrack}, {"minItems", 2}, {"maxItems", 12},
+	                                {"description", "2 to 12 tracks (names, ids or indexes)"}}},
+	                    {"from", kPos},
+	                    {"to", kPos}},
+	                   {"tracks"}),
+	              {false, false, true},
+	              [] (const json& a) {
+		              auto tm = timeMap ();
+		              json perTrack = json::array ();
+		              json hz = json::object ();
+		              std::vector<std::string> bandOrder;
+		              std::string from, to;
+		              for (auto& id : a["tracks"])
+		              {
+			              json one = a;
+			              one["tracks"] = json::array ({id});
+			              auto r = renderMix (one, tm, "wav");
+			              from = tm.format (r.from);
+			              to = tm.format (r.to);
+			              json res = Audio::analyze (Audio::read (r.file));
+			              json bands = json::object ();
+			              for (auto& b : res["spectrum"]["bands"])
+			              {
+				              std::string n = b["band"];
+				              bands[n] = b["level_db"];
+				              if (!hz.contains (n))
+				              {
+					              hz[n] = b["hz"];
+					              bandOrder.push_back (n);
+				              }
+			              }
+			              perTrack.push_back ({{"track", r.tracks.empty () ? id : r.tracks[0]},
+			                                   {"file", r.file},
+			                                   {"integrated_lufs", res["loudness"]["integrated_lufs"]},
+			                                   {"peak_dbfs", res["level"]["peak_dbfs"]},
+			                                   {"silent", res.value ("silent", false)},
+			                                   {"bands", bands}});
+		              }
+		              // a band is one of a track's main bands when it is within 10 dB of the track's strongest band
+		              constexpr double kMain = 10.0, kClose = 6.0;
+		              auto level = [] (const json& v) { return v.is_number () ? v.get<double> () : -INFINITY; };
+		              json leaders = json::object ();
+		              json conflicts = json::array ();
+		              for (auto& tr : perTrack)
+		              {
+			              double top = -INFINITY;
+			              for (auto& [n, v] : tr["bands"].items ())
+				              top = std::max (top, level (v));
+			              json main = json::array ();
+			              for (auto& n : bandOrder)
+				              if (std::isfinite (top) && level (tr["bands"][n]) >= top - kMain)
+					              main.push_back (n);
+			              tr["main_bands"] = main;
+		              }
+		              double loudest = -INFINITY; // bands far below the loudest band of all tracks are left out
+		              for (auto& tr : perTrack)
+			              for (auto& [n, v] : tr["bands"].items ())
+				              loudest = std::max (loudest, level (v));
+		              constexpr double kAudible = 40.0;
+		              for (auto& n : bandOrder)
+		              {
+			              std::vector<std::pair<double, std::string>> lv;
+			              for (auto& tr : perTrack)
+				              if (std::isfinite (level (tr["bands"][n])))
+					              lv.push_back ({level (tr["bands"][n]), tr["track"].get<std::string> ()});
+			              std::sort (lv.rbegin (), lv.rend ());
+			              if (lv.empty () || lv[0].first < loudest - kAudible)
+				              continue;
+			              json lead = {{"track", lv[0].second}, {"level_db", std::round (lv[0].first * 10) / 10}};
+			              if (lv.size () > 1)
+				              lead["ahead_db"] = std::round ((lv[0].first - lv[1].first) * 10) / 10;
+			              leaders[n] = lead;
+			              // competing: tracks for which the band is a main band, within kClose dB of the loudest of them
+			              json comp = json::object ();
+			              double best = -INFINITY;
+			              for (auto& tr : perTrack)
+			              {
+				              bool isMain = false;
+				              for (auto& m : tr["main_bands"])
+					              isMain = isMain || m == n;
+				              if (isMain)
+					              best = std::max (best, level (tr["bands"][n]));
+			              }
+			              for (auto& tr : perTrack)
+			              {
+				              bool isMain = false;
+				              for (auto& m : tr["main_bands"])
+					              isMain = isMain || m == n;
+				              double l = level (tr["bands"][n]);
+				              if (isMain && l >= best - kClose)
+					              comp[tr["track"].get<std::string> ()] = std::round (l * 10) / 10;
+			              }
+			              if (comp.size () >= 2)
+			              {
+				              std::string names;
+				              for (auto& [k, v] : comp.items ())
+					              names += (names.empty () ? "" : ", ") + k;
+				              conflicts.push_back ({{"band", n},
+				                                    {"hz", hz[n]},
+				                                    {"levels_db", comp},
+				                                    {"note", names + ": all strong in " + n + " and within " +
+				                                                 std::to_string ((int)kClose) + " dB of each other; one may mask the other"}});
+			              }
+		              }
+		              return json {{"from", from}, {"to", to}, {"tracks", perTrack}, {"band_hz", hz}, {"band_leaders", leaders}, {"conflicts", conflicts}};
 	              }});
 
 	t.push_back ({"locators",

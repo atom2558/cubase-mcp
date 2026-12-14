@@ -2266,6 +2266,66 @@ json setMixer (const json& args)
 	});
 }
 
+json soloOnly (const json& tracks)
+{
+	return run ([&] {
+		Session s;
+		if (!tracks.is_array () || tracks.empty ())
+			throw std::runtime_error ("tracks: a list of track names or ids");
+		std::set<void*> want;
+		json names = json::array ();
+		for (auto& id : tracks)
+		{
+			Node& t = s.track (id);
+			if (t.type == "output" || t.type == "input")
+				throw std::runtime_error ("'" + Session::name (t.po) + "' is an output or input bus: leave out 'tracks' to hear the whole mix");
+			Strip st;
+			if (!stripOf (t, st) || !st.solo)
+				throw std::runtime_error ("track '" + Session::name (t.po) + "' has no audio mixer channel to listen to");
+			want.insert (t.po);
+			names.push_back (Session::name (t.po));
+		}
+		json before = json::object ();
+		for (auto t : s.tracks ())
+		{
+			// output and input buses show solo while anything feeding them is soloed; soloing one explicitly
+			// makes everything routed to it audible, so they are never switched here
+			if (t->type == "output" || t->type == "input")
+				continue;
+			Strip st;
+			if (!stripOf (*t, st) || !st.solo)
+				continue;
+			bool on = vcall<int32> (st.solo, MixSlot::GetValue) != 0;
+			before[idOf ("trk_", t->po)] = on;
+			bool should = want.count (t->po) != 0;
+			if (on != should)
+				editValue (st.solo, MixSlot::SetValue, (int32)(should ? 1 : 0));
+		}
+		return json {{"before", before}, {"tracks", names}};
+	});
+}
+
+void restoreSolo (const json& previous)
+{
+	run ([&] {
+		Session s;
+		for (auto& [id, on] : previous["before"].items ())
+		{
+			try
+			{
+				Node& t = s.track (json (id));
+				Strip st;
+				if (stripOf (t, st) && st.solo && (vcall<int32> (st.solo, MixSlot::GetValue) != 0) != on.get<bool> ())
+					editValue (st.solo, MixSlot::SetValue, (int32)(on.get<bool> () ? 1 : 0));
+			}
+			catch (const std::exception&) // track gone meanwhile
+			{
+			}
+		}
+		return json ();
+	});
+}
+
 //------------------------------------------------------------------------
 // Insert effects and their parameters
 //------------------------------------------------------------------------

@@ -55,6 +55,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
 | [`analyze_audio`](#analyze_audio) | Measure how it sounds |  |
+| [`compare_tracks`](#compare_tracks) | Compare tracks by frequency | idempotent |
 | [`locators`](#locators) | Get or set the locators | idempotent |
 | [`transport`](#transport) | Transport |  |
 | [`run_command`](#run_command) | Run a Cubase command | destructive |
@@ -581,7 +582,7 @@ Undo the last edit steps in Cubase (or redo them with redo: true), e.g. to go ba
 
 **Render audio to listen**
 
-Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, so the result can be listened to. The file is kept in ~/Library/Caches/cubase-mcp/renders (the newest 50 renders), not in the project folder.
+Render the project mix of [from, to) (default: between the locators) to an audio file and return its path, so the result can be listened to. The file is kept in ~/Library/Caches/cubase-mcp/renders (the newest 50 renders), not in the project folder. With 'tracks' only those tracks are rendered (a stem).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -589,12 +590,13 @@ Render the project mix of [from, to) (default: between the locators) to an audio
 | `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `tracks` | array of ['string', 'integer'] |  | Render only these tracks (as they sound in the mix, with their effects, groups and sends), not the whole mix. Cubase solos them for the render and restores the solo buttons after |
 
 ## analyze_audio
 
 **Measure how it sounds**
 
-Measure a rendered section so changes can be judged by numbers: loudness (integrated LUFS, short-term and momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation, width and RMS per channel, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness timeline per bar, plus plain-language notes (silence, clipping, phase problems). Without 'file' it first renders [from, to) of the mix (default: between the locators), like export_mix. With 'compare_to' (an earlier render of the same range) it adds the changes: loudness, peaks, bands, stereo, per-bar change_lu, and difference_db, the level of what changed relative to the earlier render (identical: true if nothing did). Typical loop: analyze_audio -> edit -> analyze_audio with compare_to = the previous file.
+Measure a rendered section so changes can be judged by numbers: loudness (integrated LUFS, short-term and momentary maximum, loudness range), peak and true peak, RMS, crest factor, clipping, stereo correlation, width and RMS per channel, level per frequency band (sub, bass, low_mid, mid, high_mid, presence, brilliance) and a loudness timeline per bar, plus plain-language notes (silence, clipping, phase problems). Without 'file' it first renders [from, to) of the mix (default: between the locators), like export_mix; with 'tracks' only those tracks. With 'compare_to' (an earlier render of the same range) it adds the changes: loudness, peaks, bands, stereo, per-bar change_lu, and difference_db, the level of what changed relative to the earlier render (identical: true if nothing did). Typical loop: analyze_audio -> edit -> analyze_audio with compare_to = the previous file.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -604,6 +606,20 @@ Measure a rendered section so changes can be judged by numbers: loudness (integr
 | `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
 | `timeline` | `bars` \| `even` \| `none` |  | Loudness timeline per bar (default when the project range is known), in even pieces, or none |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `tracks` | array of ['string', 'integer'] |  | Render only these tracks (as they sound in the mix, with their effects, groups and sends), not the whole mix. Cubase solos them for the render and restores the solo buttons after |
+
+## compare_tracks
+
+**Compare tracks by frequency**
+
+Render each of the given tracks on its own over [from, to) (default: between the locators) and compare them: loudness and level per frequency band of each track, which track leads each band (bands more than 40 dB below the loudest band are left out), and conflicts, the bands where two or more tracks are both strong and close in level, so one may mask the other (a starting point for EQ cuts, panning or arrangement changes). Each track sounds as in the mix (with its effects, groups and sends); the solo buttons are restored after. One render per track.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `from` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `section` | string |  | Name of a cycle marker (see get_markers): use its range instead of from/to |
+| `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+| `tracks` | array of ['string', 'integer'] | yes | 2 to 12 tracks (names, ids or indexes) |
 
 ## locators
 

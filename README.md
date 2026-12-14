@@ -41,8 +41,9 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `set_tempo`, `set_time_signature` | Tempo of the song or a section; time signature changes |
 | `get_channel_strip`, `set_channel_eq`, `set_channel_strip` | Channel EQ, gate, compressor, saturation, limiter |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |
-| `export_mix` | Render a range of the mix to a file to listen to |
+| `export_mix` | Render a range of the mix (or of some tracks: a stem) to a file to listen to |
 | `analyze_audio` | Render and measure a range: loudness (LUFS, range), true peak, RMS, frequency bands, stereo image, per-bar timeline; A/B comparison with an earlier render |
+| `compare_tracks` | Render each of several tracks alone and compare them per frequency band: who leads which band, where tracks mask each other |
 | `locators`, `transport` | Locators, play/stop/record/cycle |
 | `get_chords_and_keys` | Chord track and key signature events |
 | `undo` | Undo or redo edit steps |

@@ -289,6 +289,10 @@ Names come from a table of global `const char*` (around static 0x104220150): `vo
   Fader position 0..32767, 25856 = 0 dB.
 * Pan (VstParamValue `panner/PanPosCenterX`): normalized 0..1, 0.5 = centre.
 * Mixer changes are not undo steps.
+* `solo` reads 1 also on output (and input) buses while anything routed to them is soloed (implicit solo). Switching
+  a bus's solo explicitly makes everything feeding it audible, so renders of single tracks (`tracks` in
+  `export_mix`/`analyze_audio`, `compare_tracks`) solo only track channels, never buses, and put every solo button
+  back afterwards. A soloed track is heard with its inserts, the groups it is routed to and its sends' FX returns.
 
 ### Binding::Value edit protocol — verified (the key to audible changes)
 The setters above (29, 37, 118) only change the model: the button lights up, the audio does not change.

@@ -164,6 +164,39 @@ def main():
     m = tool("get_mixer", {"track": A})
     report(isinstance(m, dict) and "volume_db" in json.dumps(m), "get_mixer reads the channel")
 
+    # --- per-track analysis -----------------------------------------------------------------------
+    def track_analysis():
+        d = os.path.dirname(wav)
+        low, mid2 = os.path.join(d, "sine-100.wav"), os.path.join(d, "sine-1k-quiet.wav")
+        sine_wav(low, freq=100.0)
+        sine_wav(mid2, amp=0.07)  # 1 kHz, about -23 LUFS
+        B, C = PREFIX + "Bass", PREFIX + "Mid2"
+        tool("import_audio", {"track_name": B, "files": [{"path": low, "pos": 1}]})
+        created.append(B)
+        tool("import_audio", {"track_name": C, "files": [{"path": mid2, "pos": 1}]})
+        created.append(C)
+        tool("set_mixer", {"track": C, "solo": True})  # a solo the renders must leave as it was
+        r = tool("analyze_audio", {"from": 1, "to": 3, "tracks": [A], "timeline": "none"})
+        got = r["loudness"]["integrated_lufs"]
+        report(got is not None and abs(got + 20) <= 0.6, "analyze_audio tracks: only the given track", f"{got} LUFS {r.get('tracks')}")
+        solos = {c["track"]: c.get("solo") for c in tool("get_mixer")["channels"]}
+        report(solos.get(C) is True and solos.get(A) is False and solos.get(B) is False,
+               "analyze_audio tracks: solo buttons restored", str({k: v for k, v in solos.items() if k.startswith(PREFIX)}))
+        tool("set_mixer", {"track": C, "solo": False})
+        cmp = tool("compare_tracks", {"tracks": [A, B, C], "from": 1, "to": 3})
+        lead = cmp["band_leaders"]
+        report(lead.get("mid", {}).get("track") == A and lead.get("bass", {}).get("track") == B,
+               "compare_tracks: band leaders", json.dumps({k: v["track"] for k, v in lead.items()}))
+        conf = {c["band"]: sorted(c["levels_db"]) for c in cmp["conflicts"]}
+        report(conf.get("mid") == sorted([A, C]) and "bass" not in conf, "compare_tracks: conflict A/Mid2 in mid only", json.dumps(conf))
+        solos = [c["track"] for c in tool("get_mixer")["channels"] if c.get("solo")]
+        report(not solos, "compare_tracks: no solo left", str(solos))
+        for t in (C, B):
+            tool("update_track", {"track": t, "delete": True})
+            created.remove(t)
+        expect_lufs("tracks removed again", -20)
+    step("per-track analysis", track_analysis)
+
     # --- inserts and plug-in parameters -----------------------------------------------------------
     def inserts():
         tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})

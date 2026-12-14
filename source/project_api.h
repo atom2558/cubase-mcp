@@ -70,6 +70,10 @@ nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json humanizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getMixer (const nlohmann::json& args);
 nlohmann::json setMixer (const nlohmann::json& args);
+/** Make exactly these tracks audible (solo them, release every other solo) for a render of their part of the mix.
+ *  Returns the solo state before, for restoreSolo. Throws for tracks without an audio channel. */
+nlohmann::json soloOnly (const nlohmann::json& tracks);
+void restoreSolo (const nlohmann::json& previous);
 /** Where plug-in parameter names came from so far (cubase_status): the plug-in via VST3, Cubase's copy, none. */
 nlohmann::json parameterNameSources ();
 nlohmann::json listPlugins (const nlohmann::json& args);
