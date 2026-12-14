@@ -10,6 +10,7 @@
 
 #include <sys/stat.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -260,6 +261,37 @@ struct Tool
 	std::function<json (const json&)> run;
 	bool debug = false;
 };
+
+//------------------------------------------------------------------------
+// Instruments load their samples in the background after load_preset / set_instrument (Groove Agent kits:
+// about 15 s); a render before that is silent. Results say so, so an agent waits instead of giving up.
+//------------------------------------------------------------------------
+static std::atomic<int64_t> gInstrumentLoadedAt {0}; // steady clock, ms
+static constexpr int64_t kSampleLoadMs = 30000;
+
+static int64_t nowMs ()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+}
+
+static json noteInstrumentLoad (json r)
+{
+	if (r.contains ("slot")) // an effect preset into an insert slot: nothing to load in the background
+		return r;
+	gInstrumentLoadedAt = nowMs ();
+	r["note"] = "The instrument loads its samples in the background (drum kits about 15 s): a render right away can be "
+	            "silent. Wait about 20 s before export_mix / analyze_audio.";
+	return r;
+}
+
+/** for a silent render: a hint when an instrument was loaded moments ago */
+static void hintIfLoading (json& out)
+{
+	int64_t since = nowMs () - gInstrumentLoadedAt.load ();
+	if (gInstrumentLoadedAt.load () != 0 && since < kSampleLoadMs)
+		out["hint"] = "Silent, but an instrument was loaded " + std::to_string (since / 1000) +
+		              " s ago and may still be loading its samples: wait a few seconds and render again.";
+}
 
 //------------------------------------------------------------------------
 // Rendering and analysis
@@ -751,7 +783,7 @@ t.push_back ({"list_presets",
 	                    {"slot", integer ("Effect presets: insert slot 1..16; default the first free slot")}},
 	                   {"track", "preset"}),
 	              {false, true, false},
-	              [] (const json& a) { return checked (P::loadPreset (a)); }});
+	              [] (const json& a) { return noteInstrumentLoad (checked (P::loadPreset (a))); }});
 
 		t.push_back ({"set_instrument",
 	              "Load the instrument of an instrument track",
@@ -760,7 +792,7 @@ t.push_back ({"list_presets",
 	              obj ({{"track", kTrack}, {"plugin", {{"type", {"string", "null"}}, {"description", "Instrument name, or null"}}}},
 	                   {"track", "plugin"}),
 	              {false, true, true},
-	              [] (const json& a) { return checked (P::setInstrument (a)); }});
+	              [] (const json& a) { return noteInstrumentLoad (checked (P::setInstrument (a))); }});
 
 	t.push_back ({"get_plugin_params",
 	              "Read effect parameters",
@@ -1163,6 +1195,8 @@ t.push_back ({"list_presets",
 			              res["compare"] = cmp;
 		              }
 		              out.update (res);
+		              if (res.value ("silent", false))
+			              hintIfLoading (out);
 		              return out;
 	              }});
 
@@ -1278,7 +1312,14 @@ t.push_back ({"list_presets",
 				                                                 std::to_string ((int)kClose) + " dB of each other; one may mask the other"}});
 			              }
 		              }
-		              return json {{"from", from}, {"to", to}, {"tracks", perTrack}, {"band_hz", hz}, {"band_leaders", leaders}, {"conflicts", conflicts}};
+		              json out = {{"from", from}, {"to", to}, {"tracks", perTrack}, {"band_hz", hz}, {"band_leaders", leaders}, {"conflicts", conflicts}};
+		              for (auto& t : perTrack)
+			              if (t.value ("silent", false))
+			              {
+				              hintIfLoading (out);
+				              break;
+			              }
+		              return out;
 	              }});
 
 	t.push_back ({"locators",

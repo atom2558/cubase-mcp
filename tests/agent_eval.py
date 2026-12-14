@@ -216,7 +216,7 @@ def t_delete_high():
     def check(_):
         ps = [n["pitch"] for n in notes_of(P + "Chords")]
         return sorted(ps) == [48, 55, 60, 64], f"pitches {ps}"
-    return Task("delete_high", "Lösch auf 'EV Chords' alle Noten oberhalb von C4 (C3 = 60).", setup, check)
+    return Task("delete_high", "Lösch auf 'EV Chords' alle Noten ab C4 aufwärts, C4 eingeschlossen (C3 = 60).", setup, check)
 
 
 def t_quantize_audio():

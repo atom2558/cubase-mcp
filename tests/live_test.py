@@ -627,6 +627,7 @@ def main():
         ins = tool("get_inserts", {"track": K})
         report(r.get("loaded") is True and str(ins.get("instrument") or "").startswith(p["plugin"].split(" ")[0]),
                "load_preset instrument", f"{p['plugin']} / {p['name']} -> {ins.get('instrument')}")
+        report("background" in r.get("note", ""), "load_preset instrument says the samples load in the background")
         tool("write_notes", {"track": K, "start": 1, "notes": [{"pitch": 60, "start": 0, "length": 8, "velocity": 100}]})
         got = None
         for _ in range(10):  # the sound's samples may still be loading
