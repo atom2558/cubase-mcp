@@ -1234,8 +1234,34 @@ json updateTrack (const json& args)
 		}
 		if (args.contains ("name"))
 			e.setName (t.po, s.context (nullptr), args["name"].get<std::string> ());
+		json out = {{"id", idOf ("trk_", t.po)}, {"was", before}};
+		if (args.contains ("folder"))
+		{
+			// a move is a remove and an insert of the same track object in one edit (one undo step): the
+			// track keeps its parts and its channel (settings, inserts, routing)
+			if (t.type == "output" || t.type == "input")
+				throw std::runtime_error ("input and output buses stay in their folder");
+			Node* dest = nullptr;
+			if (!args["folder"].is_null ())
+			{
+				dest = &s.track (args["folder"]);
+				if (dest->kind != Kind::Folder)
+					throw std::runtime_error ("'" + Session::name (dest->po) + "' is not a folder track");
+				for (Node* p = dest; p; p = p->parent)
+					if (p == &t)
+						throw std::runtime_error ("a folder cannot go into itself");
+			}
+			Node* from = (t.parent && t.parent != &s.root) ? t.parent : nullptr;
+			if (from != dest)
+			{
+				e.remove (from ? s.context (from->po) : s.context (nullptr), t.po);
+				e.insert (dest ? s.context (dest->po) : s.context (nullptr), t.po);
+			}
+			out["folder"] = dest ? json (Session::name (dest->po)) : json (nullptr);
+		}
 		e.commit ("MCP: Spur ändern");
-		return json {{"id", idOf ("trk_", t.po)}, {"name", Session::name (t.po)}, {"was", before}};
+		out["name"] = Session::name (t.po);
+		return out;
 	});
 }
 
@@ -1924,9 +1950,33 @@ json updateEvents (const json& changes, const TimeMap& tm)
 			auto& c = *u.c;
 			auto tctx = s.context (u.t->po);
 			double a = Session::start (u.p->po, tctx), b = Session::end (u.p->po, tctx);
+			auto ae = qiNoRef (u.p->po, kAudioEvent2IID);
+			// trim: new start and/or end; the audio stays where it is in the project (the clip offset follows)
+			if (c.contains ("start") || c.contains ("end"))
+			{
+				std::string id = c.value ("id", "");
+				double na = c.contains ("start") ? tm.parsePosition (c["start"]) : a;
+				double nb = c.contains ("end") ? tm.parsePosition (c["end"]) : b;
+				if (c.contains ("start") && !ae)
+					throw std::runtime_error ("start applies to audio events; to move the MIDI part '" + id + "' use edit_arrangement");
+				if (nb <= na + 1e-3)
+					throw std::runtime_error ("'" + id + "': the end must be after the start");
+				if (std::fabs (na - a) > 1e-9)
+				{
+					double off = vcall<double> (u.p->po, Slot::Offset, tctx);
+					if (off + (na - a) < -1e-6)
+						throw std::runtime_error ("'" + id + "' cannot start before " + tm.format (a - off) +
+						                          ": its audio begins there");
+					e.setStart (u.p->po, tctx, na); // moves the event as a whole ...
+					e.setEnd (u.p->po, tctx, nb);   // ... so the end and the offset are set after it
+					e.setOffset (u.p->po, tctx, std::max (0.0, off + (na - a)));
+				}
+				else if (std::fabs (nb - b) > 1e-9)
+					e.setEnd (u.p->po, tctx, nb);
+				a = na, b = nb;
+			}
 			if (c.contains ("muted"))
 				e.setMuted (u.p->po, tctx, c["muted"].get<bool> ());
-			auto ae = qiNoRef (u.p->po, kAudioEvent2IID);
 			if (c.contains ("volume_db"))
 			{
 				double db = c["volume_db"].is_null () ? -1e9 : c["volume_db"].get<double> ();
@@ -2189,6 +2239,9 @@ bool stripOf (Node& t, Strip& out)
 	return out.volume != nullptr;
 }
 
+std::string valueString (void* value);
+void chooseBus (void* bus, const json& dest, const std::string& what);
+
 double gainToDb (double g) { return g <= 1e-6 ? -INFINITY : 20.0 * std::log10 (g); }
 double round1 (double v) { return std::round (v * 10.0) / 10.0; }
 
@@ -2203,6 +2256,9 @@ json stripJson (Node& t, const Strip& st)
 		j["mute"] = vcall<int32> (st.mute, MixSlot::GetValue) != 0;
 	if (st.solo)
 		j["solo"] = vcall<int32> (st.solo, MixSlot::GetValue) != 0;
+	if (void* ctl = channelController (t))
+		if (void* out = lookupValue (ctl, "outputBus", "VSTBusValue"))
+			j["output"] = vcall<int32> (out, MixSlot::GetValue) != 0 ? json (valueString (out)) : json (nullptr);
 	return j;
 }
 
@@ -2262,6 +2318,13 @@ json setMixer (const json& args)
 			editValue (st.mute, MixSlot::SetValue, (int32)(args["mute"].get<bool> () ? 1 : 0));
 		if (args.contains ("solo") && st.solo)
 			editValue (st.solo, MixSlot::SetValue, (int32)(args["solo"].get<bool> () ? 1 : 0));
+		if (args.contains ("output"))
+		{
+			void* out = lookupValue (channelController (t), "outputBus", "VSTBusValue");
+			if (!out)
+				throw std::runtime_error ("this channel has no output routing");
+			chooseBus (out, args["output"], "output");
+		}
 		return stripJson (t, st);
 	});
 }
@@ -3144,6 +3207,36 @@ constexpr int kMaxSends = 8;
 
 std::string sendName (int slot, const char* what) { return "sends:slot" + std::to_string (slot) + ":" + what; }
 
+/** Route a bus value (send destination, channel output) to the menu entry named 'dest' (null or "": none).
+ *  Names match the entry, its menu path, or the part after "Group - " / "FX - "; Cubase offers only routings
+ *  without feedback. */
+void chooseBus (void* bus, const json& dest, const std::string& what)
+{
+	int value = 0;
+	if (!dest.is_null () && dest != "")
+	{
+		std::string want = lower (dest.get<std::string> ());
+		std::vector<MenuEntry> hits;
+		std::string offered;
+		for (auto& e : menuEntries (bus))
+		{
+			std::string n = lower (e.name);
+			size_t dash = n.find (" - ");
+			if (n == want || lower (e.path) == want || (dash != std::string::npos && n.substr (dash + 3) == want))
+				hits.push_back (e);
+			offered += (offered.empty () ? "" : ", ") + e.path;
+		}
+		if (hits.empty ())
+			throw std::runtime_error ("no " + what + " '" + dest.get<std::string> () + "'; offered: " + offered);
+		if (hits.size () > 1)
+			throw std::runtime_error (what + " '" + dest.get<std::string> () + "' is ambiguous");
+		value = hits[0].tag;
+	}
+	vcall<void> (iface (bus, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
+	if (vcall<int32> (bus, MixSlot::GetValue) != value)
+		throw std::runtime_error ("Cubase did not accept the " + what);
+}
+
 json sendJson (void* ctl, int slot, void* bus)
 {
 	json j = {{"slot", slot}, {"destination", vcall<int32> (bus, MixSlot::GetValue) != 0 ? json (valueString (bus)) : json (nullptr)}};
@@ -3194,29 +3287,7 @@ json setSend (const json& args)
 			throw std::runtime_error ("this channel has no send " + std::to_string (slot));
 		if (args.contains ("destination"))
 		{
-			int value = 0;
-			if (!args["destination"].is_null () && args["destination"] != "")
-			{
-				std::string want = lower (args["destination"].get<std::string> ());
-				std::vector<MenuEntry> hits;
-				std::string offered;
-				for (auto& e : menuEntries (bus))
-				{
-					std::string n = lower (e.name);
-					size_t dash = n.find (" - ");
-					if (n == want || lower (e.path) == want || (dash != std::string::npos && n.substr (dash + 3) == want))
-						hits.push_back (e);
-					offered += (offered.empty () ? "" : ", ") + e.path;
-				}
-				if (hits.empty ())
-					throw std::runtime_error ("no destination '" + args["destination"].get<std::string> () + "'; offered: " + offered);
-				if (hits.size () > 1)
-					throw std::runtime_error ("destination '" + args["destination"].get<std::string> () + "' is ambiguous");
-				value = hits[0].tag;
-			}
-			vcall<void> (iface (bus, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
-			if (vcall<int32> (bus, MixSlot::GetValue) != value)
-				throw std::runtime_error ("Cubase did not accept the destination");
+			chooseBus (bus, args["destination"], "destination");
 		}
 		if (args.contains ("volume_db"))
 		{

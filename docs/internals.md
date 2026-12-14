@@ -192,6 +192,8 @@ times, because it resets the length.
 | Copy an audio event | `MAudioEvent` primary vtable slot 26 `clone(0)` (copy constructor: same clip, offset, volume, fades, name) → `setStart(ctx(track), t, null)` on the copy → `edit.insert(ctx(track), copy)` → commit |
 | Split an audio event | clone → `setStart`/`setEnd`/clip offset (old offset + distance to the split point)/fade-in 0 directly on the copy → insert; `setFadeOut(0)` and `setEnd(at)` on the original through the edit → commit (one undo step) |
 | Volume / fades / mute | `IAudioEvent2` setters and `setMuted` with the edit → commit |
+| Trim an audio event | new start: `setStart(ctx(track), t, edit)` (moves the event as a whole), then `setEnd` back to the wanted end and `setOffset(old offset + (new start - old start))`, all in one edit; new end only: `setEnd` → commit. Cubase keeps the offset ≥ 0, so a start before the clip's beginning is refused up front |
+| Move a track into a folder | `edit.remove(ctx(old folder or null), track)` + `edit.insert(ctx(new folder or null), track)` of the same object in one edit → commit: the track keeps its parts and its channel (settings, inserts, routing); one undo step |
 | Undo | command `Edit/Undo` |
 
 **Part contexts follow the part lazily.** Event times through `ctx(part)` are project seconds: the `MEditContext`
@@ -289,6 +291,11 @@ Names come from a table of global `const char*` (around static 0x104220150): `vo
   Fader position 0..32767, 25856 = 0 dB.
 * Pan (VstParamValue `panner/PanPosCenterX`): normalized 0..1, 0.5 = centre.
 * Mixer changes are not undo steps.
+* Channel output: `outputBus` (`VSTBusValue`, a `UMenuValue` like a send's destination): the entries of its menu
+  (`Stereo Out`, `Left`, `Right`, `Gruppe - <name>` …; only routings without feedback are offered) are chosen
+  with `IValue2::setInt(tag)`, 0 = not connected. `outputGroupBus`, `outputFxBus`, `outputMixBus` and
+  `outputSideChainBus` are filtered views of the same menu (`VSTBusFilteredValue`); side-chain inputs appear only
+  once a plug-in's side-chain input is activated (not done by cubase-mcp).
 * `solo` reads 1 also on output (and input) buses while anything routed to them is soloed (implicit solo). Switching
   a bus's solo explicitly makes everything feeding it audible, so renders of single tracks (`tracks` in
   `export_mix`/`analyze_audio`, `compare_tracks`) solo only track channels, never buses, and put every solo button

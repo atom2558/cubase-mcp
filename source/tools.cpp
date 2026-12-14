@@ -601,9 +601,15 @@ static std::vector<Tool> makeTools ()
 	              [] (const json& a) { return checked (P::addTrack (a)); }});
 
 	t.push_back ({"update_track",
-	              "Rename or delete a track",
-	              "Rename a track, or delete it together with all its parts (delete: true). One undo step.",
-	              obj ({{"track", kTrack}, {"name", str ("New name")}, {"delete", boolean ("Delete the track")}}, {"track"}),
+	              "Rename, move into a folder, or delete a track",
+	              "Rename a track, move it into a folder track (folder: the folder's name or id; null = out of any "
+	              "folder, to the top level; it goes to the end of the folder and keeps its parts and its channel), or "
+	              "delete it together with all its parts (delete: true). One undo step.",
+	              obj ({{"track", kTrack},
+	                    {"name", str ("New name")},
+	                    {"folder", {{"type", {"string", "integer", "null"}}, {"description", "Folder track to move into; null = top level"}}},
+	                    {"delete", boolean ("Delete the track")}},
+	                   {"track"}),
 	              {false, true, false},
 	              [] (const json& a) { return checked (P::updateTrack (a)); }});
 
@@ -611,23 +617,27 @@ static std::vector<Tool> makeTools ()
 	t.push_back ({"get_mixer",
 	              "Read the mixer",
 	              "Channel settings of audio, instrument and group tracks (all, or one 'track'): volume_db (fader, 0 = unity, "
-	              "\"-inf\" = silent), pan (-100 = left, 0 = centre, 100 = right), mute, solo. MIDI-only tracks have no audio "
+	              "\"-inf\" = silent), pan (-100 = left, 0 = centre, 100 = right), mute, solo (buses show solo while a channel "
+	              "feeding them is soloed), output (the group or bus the channel feeds). MIDI-only tracks have no audio "
 	              "channel; they are listed under no_audio_channel.",
 	              obj ({{"track", kTrack}}),
 	              {true, false, true},
 	              [] (const json& a) { return checked (P::getMixer (a)); }});
 
 	t.push_back ({"set_mixer",
-	              "Set volume, pan, mute, solo",
+	              "Set volume, pan, mute, solo, output",
 	              "Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most "
-	              "+6; \"-inf\" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false. Mixer "
+	              "+6; \"-inf\" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false, output: "
+	              "where the channel goes (a group track's name, an output bus such as \"Stereo Out\", null = not "
+	              "connected; Cubase offers only routings without feedback, an error lists them). Mixer "
 	              "changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns "
 	              "the new values.",
 	              obj ({{"track", kTrack},
 	                    {"volume_db", {{"type", {"number", "string"}}, {"description", "dB, e.g. -6.5; \"-inf\" for silence"}}},
 	                    {"pan", number ("-100 (left) .. 100 (right)")},
 	                    {"mute", boolean ("Mute")},
-	                    {"solo", boolean ("Solo")}},
+	                    {"solo", boolean ("Solo")},
+	                    {"output", {{"type", {"string", "null"}}, {"description", "Output: group track or output bus name; null = not connected"}}}},
 	                   {"track"}),
 	              {false, false, true},
 	              [] (const json& a) { return checked (P::setMixer (a)); }});
@@ -891,14 +901,18 @@ static std::vector<Tool> makeTools ()
 	              [] (const json& a) { return withTimeline (checked (P::setTimeSignature (a, timeMap ()))); }});
 
 	t.push_back ({"update_events",
-	              "Mute, volume and fades of parts and audio events",
-	              "Change parts and audio events (ids from project_overview, which also shows these values): muted "
+	              "Trim, mute, volume and fades of parts and audio events",
+	              "Change parts and audio events (ids from project_overview, which also shows these values): start and "
+	              "end trim them (audio events: start and end, the audio stays where it is in the project, so a later "
+	              "start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted "
 	              "(parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio "
 	              "events; length in beats, or seconds as \"1.5s\", 0 removes the fade). All changes are one undo step.",
 	              obj ({{"changes",
 	                     {{"type", "array"},
 	                      {"items",
 	                       obj ({{"id", str ("Part / audio event id")},
+	                             {"start", kPos},
+	                             {"end", kPos},
 	                             {"muted", boolean ("Mute or unmute")},
 	                             {"volume_db", {{"type", {"number", "null"}}, {"description", "Event volume in dB (0 = unchanged level)"}}},
 	                             {"fade_in", {{"type", {"number", "string"}}, {"description", "Fade-in length: beats, or \"1.5s\""}}},

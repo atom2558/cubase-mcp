@@ -197,6 +197,43 @@ def main():
         expect_lufs("tracks removed again", -20)
     step("per-track analysis", track_analysis)
 
+    # --- routing: output to a group, folders ------------------------------------------------------
+    def routing():
+        G, F = PREFIX + "Route", PREFIX + "Folder"
+        tool("add_track", {"name": G, "type": "group"})
+        created.append(G)
+        tool("add_track", {"name": F, "type": "folder"})
+        created.append(F)
+        out = tool("set_mixer", {"track": A, "output": G})
+        report(out.get("output") == G, "set_mixer output to a group", str(out.get("output")))
+        tool("set_mixer", {"track": G, "volume_db": -6})
+        expect_lufs("output through the group: group fader -6 dB", -26)
+        tool("set_mixer", {"track": G, "volume_db": 0})
+        try:
+            tool("set_mixer", {"track": G, "output": A})
+            report(False, "set_mixer refuses a feedback routing")
+        except ToolError as e:
+            report("offered" in str(e), "set_mixer refuses a feedback routing", str(e)[:120])
+        tool("update_track", {"track": A, "folder": F})
+        where = {t["name"]: t.get("folder") for t in tool("project_overview")["tracks"]}
+        mix = tool("get_mixer", {"track": A})["channels"][0]
+        report(where.get(A) == F and mix.get("output") == G, "update_track folder: moved, keeps its routing", f"{where.get(A)} {mix.get('output')}")
+        expect_lufs("moved track still sounds", -20)
+        tool("undo")
+        where = {t["name"]: t.get("folder") for t in tool("project_overview")["tracks"]}
+        report(where.get(A) is None, "undo of the folder move", str(where.get(A)))
+        tool("update_track", {"track": A, "folder": F})
+        tool("update_track", {"track": A, "folder": None})
+        where = {t["name"]: t.get("folder") for t in tool("project_overview")["tracks"]}
+        report(where.get(A) is None, "update_track folder null: top level", str(where.get(A)))
+        out = tool("set_mixer", {"track": A, "output": "Stereo Out"})
+        report(out.get("output") == "Stereo Out", "set_mixer output back to Stereo Out", str(out.get("output")))
+        expect_lufs("routing restored", -20)
+        for t in (F, G):
+            tool("update_track", {"track": t, "delete": True})
+            created.remove(t)
+    step("routing", routing)
+
     # --- inserts and plug-in parameters -----------------------------------------------------------
     def inserts():
         tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})
@@ -390,6 +427,26 @@ def main():
         expect_lufs("edit_arrangement copy audio event: audible at the copy", -20, 20, 21)
         tool("undo", {"steps": c.get("undo_steps", 1)})
         report(len(ev()) == 1, "undo restores the audio event")
+        # trim: the sine runs bars 1-9 (16 s at 120 bpm); a later start cuts bar 1 off, the audio stays in place
+        t = tool("update_events", {"changes": [{"id": e, "start": 2}]})["events"][0]
+        report(t["start"] == "2.1.1.0" and abs(t["clip_offset_s"] - 2.0) < 1e-3, "update_events start trims the event",
+               f"{t['start']} offset {t['clip_offset_s']}")
+        expect_lufs("trimmed start: bar 1 silent", None, 1, 2)
+        expect_lufs("... the rest still in place", -20, 3, 4)
+        t = tool("update_events", {"changes": [{"id": e, "start": 1}]})["events"][0]
+        report(t["start"] == "1.1.1.0" and abs(t["clip_offset_s"]) < 1e-3, "update_events start back: the cut audio returns", str(t["clip_offset_s"]))
+        expect_lufs("bar 1 audible again", -20, 1, 2)
+        try:
+            tool("update_events", {"changes": [{"id": e, "start": "-1s"}]})
+            report(False, "update_events refuses a start before the audio")
+        except ToolError as x:
+            report("cannot start before 1.1.1.0" in str(x), "update_events refuses a start before the audio", str(x)[:100])
+        t = tool("update_events", {"changes": [{"id": e, "end": 2}]})["events"][0]
+        report(t["end"] == "2.1.1.0", "update_events end trims the event", t["end"])
+        expect_lufs("trimmed end: bar 3 silent", None, 3, 4)
+        tool("undo", {"steps": 3})
+        t = ev()[0]
+        report(t["start"] == "1.1.1.0" and t["end"] == "9.1.1.0" and abs(t["clip_offset_s"]) < 1e-3, "undo of the trims", f"{t['start']}-{t['end']}")
     step("audio events", audio_events)
 
     # --- tempo and time signature -----------------------------------------------------------------

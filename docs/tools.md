@@ -28,9 +28,9 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`quantize_notes`](#quantize_notes) | Quantize notes | idempotent |
 | [`humanize_notes`](#humanize_notes) | Humanize notes |  |
 | [`add_track`](#add_track) | Add a track |  |
-| [`update_track`](#update_track) | Rename or delete a track | destructive |
+| [`update_track`](#update_track) | Rename, move into a folder, or delete a track | destructive |
 | [`get_mixer`](#get_mixer) | Read the mixer | read-only, idempotent |
-| [`set_mixer`](#set_mixer) | Set volume, pan, mute, solo | idempotent |
+| [`set_mixer`](#set_mixer) | Set volume, pan, mute, solo, output | idempotent |
 | [`list_plugins`](#list_plugins) | List available effects or instruments | read-only, idempotent |
 | [`get_inserts`](#get_inserts) | Read a track's insert effects | read-only, idempotent |
 | [`set_insert`](#set_insert) | Put an effect into an insert slot | destructive, idempotent |
@@ -50,7 +50,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`edit_arrangement`](#edit_arrangement) | Move, copy, split or delete parts and audio events | destructive |
 | [`set_tempo`](#set_tempo) | Set the tempo of the song or a section | destructive |
 | [`set_time_signature`](#set_time_signature) | Set or remove a time signature change | destructive |
-| [`update_events`](#update_events) | Mute, volume and fades of parts and audio events | destructive |
+| [`update_events`](#update_events) | Trim, mute, volume and fades of parts and audio events | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
@@ -235,13 +235,14 @@ Add an empty track at the end of the track list (one undo step). A group channel
 
 ## update_track
 
-**Rename or delete a track**
+**Rename, move into a folder, or delete a track**
 
-Rename a track, or delete it together with all its parts (delete: true). One undo step.
+Rename a track, move it into a folder track (folder: the folder's name or id; null = out of any folder, to the top level; it goes to the end of the folder and keeps its parts and its channel), or delete it together with all its parts (delete: true). One undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `delete` | boolean |  | Delete the track |
+| `folder` | string or integer or null |  | Folder track to move into; null = top level |
 | `name` | string |  | New name |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
@@ -249,7 +250,7 @@ Rename a track, or delete it together with all its parts (delete: true). One und
 
 **Read the mixer**
 
-Channel settings of audio, instrument and group tracks (all, or one 'track'): volume_db (fader, 0 = unity, "-inf" = silent), pan (-100 = left, 0 = centre, 100 = right), mute, solo. MIDI-only tracks have no audio channel; they are listed under no_audio_channel.
+Channel settings of audio, instrument and group tracks (all, or one 'track'): volume_db (fader, 0 = unity, "-inf" = silent), pan (-100 = left, 0 = centre, 100 = right), mute, solo (buses show solo while a channel feeding them is soloed), output (the group or bus the channel feeds). MIDI-only tracks have no audio channel; they are listed under no_audio_channel.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -257,13 +258,14 @@ Channel settings of audio, instrument and group tracks (all, or one 'track'): vo
 
 ## set_mixer
 
-**Set volume, pan, mute, solo**
+**Set volume, pan, mute, solo, output**
 
-Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most +6; "-inf" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false. Mixer changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns the new values.
+Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most +6; "-inf" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false, output: where the channel goes (a group track's name, an output bus such as "Stereo Out", null = not connected; Cubase offers only routings without feedback, an error lists them). Mixer changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns the new values.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `mute` | boolean |  | Mute |
+| `output` | string or null |  | Output: group track or output bus name; null = not connected |
 | `pan` | number |  | -100 (left) .. 100 (right) |
 | `solo` | boolean |  | Solo |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
@@ -540,17 +542,19 @@ Time signature from the bar 'at' (default 1) on, until the next change: numerato
 
 ## update_events
 
-**Mute, volume and fades of parts and audio events**
+**Trim, mute, volume and fades of parts and audio events**
 
-Change parts and audio events (ids from project_overview, which also shows these values): muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade). All changes are one undo step.
+Change parts and audio events (ids from project_overview, which also shows these values): start and end trim them (audio events: start and end, the audio stays where it is in the project, so a later start cuts the beginning off and an earlier one brings back audio cut before; MIDI parts: end); muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade). All changes are one undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `changes` | array of objects | yes |  |
+| `changes[].end` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `changes[].fade_in` | number or string |  | Fade-in length: beats, or "1.5s" |
 | `changes[].fade_out` | number or string |  | Fade-out length: beats, or "1.5s" |
 | `changes[].id` | string | yes | Part / audio event id |
 | `changes[].muted` | boolean |  | Mute or unmute |
+| `changes[].start` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
 | `changes[].volume_db` | number or null |  | Event volume in dB (0 = unchanged level) |
 
 ## import_audio
