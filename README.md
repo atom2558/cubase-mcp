@@ -150,6 +150,20 @@ In Cubase, with an empty scratch project open, the live suite checks every editi
 python3 tests/live_test.py
 ```
 
+The agent evaluation measures how well a model gets musicians' requests done with the tools: 16 tasks
+(quantize, transpose, write a beat, mix, effects, markers, automation, presets, audio quantize, loudness ...),
+each set up in the scratch project, handed to Claude Code in print mode with only the cubase-mcp tools, and
+checked in Cubase. It reports success, tool calls, tool errors, tokens and cost per task; use it before changing
+tool descriptions or merging tools. It needs a signed-in Claude Code CLI and spends model usage:
+
+```bash
+python3 tests/agent_eval.py --list
+```
+
+```bash
+python3 tests/agent_eval.py --model sonnet --out eval.json
+```
+
 The protocol test also runs against the real extension (`http://127.0.0.1:7720/mcp`). After changing tools,
 regenerate the reference:
 
