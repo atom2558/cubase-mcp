@@ -127,6 +127,63 @@ check("foreign Host -> 403", st == 403, st)
 st, _ = rpc("ping", headers={"Origin": f"http://localhost:{u.port}"})
 check("local Origin allowed", st == 200, st)
 
+# --- 2026-07-28: stateless requests (no initialize, version in _meta, standard headers) -------
+V = "2026-07-28"
+META = {"io.modelcontextprotocol/protocolVersion": V,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "protocol_test", "version": "1"}}
+
+
+def modern(method, params=None, name=None, id=1, headers=None):
+    p = dict(params or {})
+    p["_meta"] = META
+    h = {"MCP-Protocol-Version": V, "Mcp-Method": method}
+    if name is not None:
+        h["Mcp-Name"] = name
+    h.update(headers or {})
+    return rpc(method, p, id=id, headers=h)
+
+
+st, r = modern("server/discover")
+res = r.get("result", {}) if isinstance(r, dict) else {}
+check("2026: server/discover", st == 200 and res.get("resultType") == "complete" and V in res.get("supportedVersions", [])
+      and "2025-11-25" in res.get("supportedVersions", []) and "tools" in res.get("capabilities", {}), r)
+check("2026: discover has instructions, serverInfo and cache hints",
+      bool(res.get("instructions")) and res.get("_meta", {}).get("io.modelcontextprotocol/serverInfo", {}).get("name") == "cubase-mcp"
+      and isinstance(res.get("ttlMs"), int) and res.get("cacheScope") in ("public", "private"), res)
+st, r = modern("tools/list")
+res = r.get("result", {})
+names2 = [t["name"] for t in res.get("tools", [])]
+check("2026: tools/list without initialize", st == 200 and res.get("resultType") == "complete" and "cubase_status" in names2
+      and isinstance(res.get("ttlMs"), int) and "cacheScope" in res, (st, list(res)))
+st2, r2 = modern("tools/list")
+check("2026: deterministic tool order", [t["name"] for t in r2["result"]["tools"]] == names2)
+st, r = modern("tools/call", {"name": "cubase_status", "arguments": {}}, name="cubase_status")
+res = r.get("result", {})
+check("2026: tools/call", st == 200 and res.get("resultType") == "complete" and isinstance(res.get("structuredContent"), dict), r)
+st, r = modern("tools/call", {"name": "cubase_status", "arguments": {}}, name="other")
+check("2026: Mcp-Name mismatch -> 400 / -32020", st == 400 and r.get("error", {}).get("code") == -32020, (st, r))
+st, r = modern("tools/call", {"name": "cubase_status", "arguments": {}})
+check("2026: missing Mcp-Name -> 400 / -32020", st == 400 and r.get("error", {}).get("code") == -32020, (st, r))
+st, r = modern("tools/list", headers={"Mcp-Method": "tools/call"})
+check("2026: Mcp-Method mismatch -> 400 / -32020", st == 400 and r.get("error", {}).get("code") == -32020, (st, r))
+st, r = modern("tools/call", {"name": "cubase_status", "arguments": {}}, name="=?base64?Y3ViYXNlX3N0YXR1cw==?=")
+check("2026: base64-encoded header value", st == 200, (st, r))
+st, r = modern("tools/list", headers={"MCP-Protocol-Version": "2025-11-25"})
+check("2026: header version != _meta version -> 400 / -32020", st == 400 and r.get("error", {}).get("code") == -32020, (st, r))
+st, r = rpc("tools/list", {"_meta": dict(META, **{"io.modelcontextprotocol/protocolVersion": "1900-01-01"})},
+            headers={"MCP-Protocol-Version": "1900-01-01", "Mcp-Method": "tools/list"})
+err = r.get("error", {}) if isinstance(r, dict) else {}
+check("2026: unsupported version -> 400 / -32022 with the supported list",
+      st == 400 and err.get("code") == -32022 and V in err.get("data", {}).get("supported", []), (st, r))
+st, r = modern("ping")
+check("2026: removed method (ping) -> 404 / -32601", st == 404 and r.get("error", {}).get("code") == -32601, (st, r))
+st, r = request("POST", {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"_meta": META}},
+                headers={"MCP-Protocol-Version": V, "Mcp-Method": "notifications/cancelled"})
+check("2026: notification -> 202", st == 202, st)
+st, r = modern("tools/list", headers={"Mcp-Session-Id": "abc"})
+check("2026: a session id is ignored", st == 200, st)
+
 # --- chunked request body --------------------------------------------------------
 c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
 body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode()

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 // MCP server: Streamable HTTP transport (JSON responses, no SSE) on 127.0.0.1, JSON-RPC 2.0 dispatch.
+// Serves both protocol eras on one endpoint, as the 2026-07-28 revision allows: stateless requests that carry
+// their version in _meta (2026-07-28: server/discover, Mcp-Method / Mcp-Name headers, resultType, cache hints),
+// and the initialize handshake of 2025-11-25 and earlier.
 #include "mcp_server.h"
 #include "host_bridge.h"
 #include "tools.h"
@@ -26,8 +29,13 @@ using json = nlohmann::json;
 
 namespace CubaseMcp {
 
-// newest first; the first entry is offered when the client asks for a version we do not know
+// stateless revisions (no initialize, version per request)
+static const char* kModernVersions[] = {"2026-07-28"};
+// handshake revisions, newest first; the first entry is offered when the client asks for a version we do not know
 static const char* kProtocolVersions[] = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"};
+static constexpr const char* kMetaVersion = "io.modelcontextprotocol/protocolVersion";
+static constexpr int kHeaderMismatch = -32020, kUnsupportedVersion = -32022;
+static constexpr long long kListTtlMs = 300000; // the tool list changes only with a new build or the debug flag
 static constexpr size_t kMaxBody = 16u << 20;
 
 static int gPort = kDefaultPort;
@@ -36,6 +44,20 @@ static bool supportedVersion (const std::string& v)
 {
 	return std::any_of (std::begin (kProtocolVersions), std::end (kProtocolVersions), [&] (const char* s) { return v == s; });
 }
+static bool modernVersion (const std::string& v)
+{
+	return std::any_of (std::begin (kModernVersions), std::end (kModernVersions), [&] (const char* s) { return v == s; });
+}
+static json allVersions ()
+{
+	json v = json::array ();
+	for (auto s : kModernVersions)
+		v.push_back (s);
+	for (auto s : kProtocolVersions)
+		v.push_back (s);
+	return v;
+}
+static json serverInfo () { return {{"name", "cubase-mcp"}, {"title", "Cubase MCP"}, {"version", CUBASE_MCP_VERSION_STR}}; }
 
 //------------------------------------------------------------------------
 // JSON-RPC
@@ -44,6 +66,46 @@ static json rpcResult (const json& id, json result) { return {{"jsonrpc", "2.0"}
 static json rpcError (const json& id, int code, const std::string& msg)
 {
 	return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", code}, {"message", msg}}}};
+}
+
+/** A stateless (2026-07-28) request: its version is in params._meta. Answers with an HTTP status: 200, or 404
+ *  for an unknown method. Returns null for notifications. */
+static json handleModern (const json& msg, int& status)
+{
+	status = 200;
+	const json id = msg.contains ("id") ? msg["id"] : json ();
+	const std::string method = msg["method"];
+	const json params = msg.contains ("params") && msg["params"].is_object () ? msg["params"] : json::object ();
+	if (!msg.contains ("id"))
+		return nullptr;
+	auto complete = [&] (json result) {
+		result["resultType"] = "complete";
+		result["_meta"] = {{"io.modelcontextprotocol/serverInfo", serverInfo ()}};
+		return rpcResult (id, std::move (result));
+	};
+	if (method == "server/discover")
+		return complete ({{"supportedVersions", allVersions ()},
+		                  {"capabilities", {{"tools", {{"listChanged", false}}}}},
+		                  {"instructions", Tools::instructions ()},
+		                  {"ttlMs", kListTtlMs},
+		                  {"cacheScope", "public"}});
+	if (method == "tools/list")
+		return complete ({{"tools", Tools::list ()}, {"ttlMs", kListTtlMs}, {"cacheScope", "public"}});
+	if (method == "tools/call")
+	{
+		if (!params.contains ("name") || !params["name"].is_string ())
+			return rpcError (id, -32602, "missing tool name");
+		std::string name = params["name"];
+		auto r = Tools::call (name, params.value ("arguments", json::object ()));
+		if (!r.known)
+			return rpcError (id, -32602, "unknown tool: " + name);
+		json result = {{"content", json::array ({{{"type", "text"}, {"text", r.text}}})}, {"isError", r.isError}};
+		if (!r.isError)
+			result["structuredContent"] = r.structured;
+		return complete (std::move (result));
+	}
+	status = 404;
+	return rpcError (id, -32601, "method not found: " + method);
 }
 
 /** returns null for notifications and responses (nothing to send back) */
@@ -68,7 +130,7 @@ static json handleMessage (const json& msg)
 		log ("initialize from %s %s, protocol %s", client.value ("name", "?").c_str (), client.value ("version", "").c_str (), asked.c_str ());
 		return rpcResult (id, {{"protocolVersion", supportedVersion (asked) ? asked : kProtocolVersions[0]},
 		                       {"capabilities", {{"tools", {{"listChanged", false}}}}},
-		                       {"serverInfo", {{"name", "cubase-mcp"}, {"title", "Cubase MCP"}, {"version", CUBASE_MCP_VERSION_STR}}},
+		                       {"serverInfo", serverInfo ()},
 		                       {"instructions", Tools::instructions ()}});
 	}
 	if (method == "ping")
@@ -240,6 +302,28 @@ static std::string hostOf (std::string s)
 	return s.substr (0, s.find (':'));
 }
 
+/** a header value as sent: plain, or "=?base64?...?=" for values that are not plain ASCII */
+static std::string decodeHeaderValue (const std::string& v)
+{
+	const std::string pre = "=?base64?", post = "?=";
+	if (v.size () < pre.size () + post.size () || v.compare (0, pre.size (), pre) != 0 ||
+	    v.compare (v.size () - post.size (), post.size (), post) != 0)
+		return v;
+	std::string in = v.substr (pre.size (), v.size () - pre.size () - post.size ()), out;
+	int val = 0, bits = -8;
+	for (unsigned char c : in)
+	{
+		int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+		        : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+		if (d < 0)
+			continue; // padding
+		val = (val << 6) + d, bits += 6;
+		if (bits >= 0)
+			out += (char)((val >> bits) & 0xFF), bits -= 8;
+	}
+	return out;
+}
+
 static bool isLocalHost (const std::string& h) { return h == "127.0.0.1" || h == "localhost" || h == "[::1]"; }
 
 static void handleConnection (int fd)
@@ -268,15 +352,56 @@ static void handleConnection (int fd)
 		sendResponse (fd, 404, "text/plain", "not found; the MCP endpoint is /mcp");
 	else if (req.method != "POST")
 		sendResponse (fd, 405, "text/plain", "this server answers POST requests with JSON (no SSE stream, no sessions)", "Allow: POST\r\n");
-	else if (!req.header ("mcp-protocol-version").empty () && !supportedVersion (req.header ("mcp-protocol-version")))
-		sendJsonError (fd, 400, -32600, "unsupported MCP-Protocol-Version " + req.header ("mcp-protocol-version"));
 	else if (req.header ("content-type").find ("application/json") == std::string::npos)
 		sendJsonError (fd, 415, -32700, "Content-Type must be application/json");
 	else
 	{
 		auto msg = json::parse (req.body, nullptr, false);
+		std::string headerVersion = req.header ("mcp-protocol-version");
+		std::string metaVersion;
+		if (msg.is_object () && msg.contains ("params") && msg["params"].is_object () && msg["params"].contains ("_meta") &&
+		    msg["params"]["_meta"].is_object () && msg["params"]["_meta"].contains (kMetaVersion) &&
+		    msg["params"]["_meta"][kMetaVersion].is_string ())
+			metaVersion = msg["params"]["_meta"][kMetaVersion].get<std::string> ();
+		std::string asked = !metaVersion.empty () ? metaVersion : headerVersion;
+		bool modern = !metaVersion.empty () || modernVersion (headerVersion);
 		if (msg.is_discarded ())
 			sendJsonError (fd, 400, -32700, "parse error");
+		else if (!asked.empty () && !modernVersion (asked) && !(supportedVersion (asked) && metaVersion.empty ()))
+			sendResponse (fd, 400, "application/json",
+			              json ({{"jsonrpc", "2.0"},
+			                     {"id", msg.is_object () && msg.contains ("id") ? msg["id"] : json ()},
+			                     {"error", {{"code", kUnsupportedVersion},
+			                                {"message", "Unsupported protocol version"},
+			                                {"data", {{"supported", allVersions ()}, {"requested", asked}}}}}})
+			                  .dump ());
+		else if (modern)
+		{
+			// the standard headers must name what the body says
+			auto decoded = [] (std::string v) { return decodeHeaderValue (v); };
+			std::string why;
+			if (!msg.is_object () || !msg.contains ("method") || !msg["method"].is_string ())
+				why = "a 2026-07-28 request is one JSON-RPC request object";
+			else if (headerVersion != metaVersion)
+				why = "MCP-Protocol-Version header '" + headerVersion + "' does not match _meta " + kMetaVersion + " '" + metaVersion + "'";
+			else if (decoded (req.header ("mcp-method")) != msg["method"].get<std::string> ())
+				why = "Mcp-Method header '" + req.header ("mcp-method") + "' does not match the method";
+			else if (msg["method"] == "tools/call" &&
+			         decoded (req.header ("mcp-name")) != msg["params"].value ("name", std::string ()))
+				why = "Mcp-Name header '" + req.header ("mcp-name") + "' does not match params.name";
+			if (!why.empty ())
+				sendResponse (fd, 400, "application/json",
+				              rpcError (msg.is_object () && msg.contains ("id") ? msg["id"] : json (), kHeaderMismatch, why).dump ());
+			else
+			{
+				int status = 200;
+				auto r = handleModern (msg, status);
+				if (r.is_null ())
+					sendResponse (fd, 202);
+				else
+					sendResponse (fd, status, "application/json", r.dump ());
+			}
+		}
 		else if (msg.is_array ()) // JSON-RPC batch (protocol versions before 2025-06-18)
 		{
 			json out = json::array ();

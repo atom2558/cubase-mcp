@@ -237,11 +237,9 @@ static json oneOf (std::vector<std::string> values, const std::string& d) { retu
 
 static const json kPos = {
     {"type", {"number", "string"}},
-    {"description", "Project position: bar number (1 = project start, 9.5 = middle of bar 9), \"bar.beat.sixteenth.tick\" such as "
-                    "\"5.3.1.0\" (120 ticks per sixteenth), seconds such as \"12.5s\", or a marker: \"marker:Chorus\" (its start), "
-                    "\"marker:Chorus@end\" (end of a cycle marker)"}};
+    {"description", "Position (format: see instructions)"}};
 static const json kTrack = {{"type", {"string", "integer"}},
-                            {"description", "Track id from project_overview (\"trk_...\"), 1-based index, or exact track name"}};
+                            {"description", "Track id, index or name"}};
 static const json kTracks = {
     {"type", "array"},
     {"items", kTrack},
@@ -578,7 +576,7 @@ static std::vector<Tool> makeTools ()
 	                    {"ends", boolean ("Also quantize lengths (default false)")},
 	                    {"pitches", {{"type", "array"}, {"items", kPitch}, {"description", "Only these pitches (e.g. the hi-hat)"}}}},
 	                   {"track"}),
-	              {false, false, true},
+	              {false, true, false},
 	              [] (const json& a) { return checked (P::quantizeNotes (a, timeMap ())); }});
 
 	t.push_back ({"quantize_audio",
@@ -602,7 +600,7 @@ static std::vector<Tool> makeTools ()
 	                    {"gaps", oneOf ({"stretch", "silent"}, "Close gaps by stretching the slices (default) or leave them")},
 	                    {"dry_run", boolean ("Only find the attacks and show the moves (default false)")}},
 	                   {"track"}),
-	              {false, false, false},
+	              {false, true, false},
 	              [] (const json& a) {
 		              auto tm = timeMap ();
 		              json span = checked (P::audioSpan (a, tm));
@@ -634,7 +632,7 @@ static std::vector<Tool> makeTools ()
 	                    {"seed", integer ("Random seed (default 1)")},
 	                    {"pitches", {{"type", "array"}, {"items", kPitch}}}},
 	                   {"track"}),
-	              {false, false, false},
+	              {false, true, false},
 	              [] (const json& a) { return checked (P::humanizeNotes (a, timeMap ())); }});
 
 	t.push_back ({"add_track",
@@ -689,7 +687,7 @@ static std::vector<Tool> makeTools ()
 	                    {"solo", boolean ("Solo")},
 	                    {"output", {{"type", {"string", "null"}}, {"description", "Output: group track or output bus name; null = not connected"}}}},
 	                   {"track"}),
-	              {false, false, true},
+	              {false, true, true},
 	              [] (const json& a) { return checked (P::setMixer (a)); }});
 
 	// --- insert effects ---------------------------------------------------
@@ -752,7 +750,7 @@ t.push_back ({"list_presets",
 	                    {"preset", str ("The 'preset' value from list_presets")},
 	                    {"slot", integer ("Effect presets: insert slot 1..16; default the first free slot")}},
 	                   {"track", "preset"}),
-	              {false, false, false},
+	              {false, true, false},
 	              [] (const json& a) { return checked (P::loadPreset (a)); }});
 
 		t.push_back ({"set_instrument",
@@ -785,7 +783,7 @@ t.push_back ({"list_presets",
 		              "step: read the old values with get_plugin_params first.",
 		              obj ({{"track", kTrack}, {"slot", integer ("Insert slot 1-16")}, {"params", {{"type", "array"}, {"items", change}}}},
 		                   {"track", "slot", "params"}),
-		              {false, false, true},
+		              {false, true, true},
 		              [] (const json& a) { return checked (P::setPluginParams (a)); }});
 	}
 
@@ -815,7 +813,7 @@ t.push_back ({"list_presets",
 		              "step: read the old values with get_channel_strip first. Returns the EQ.",
 		              obj ({{"track", kTrack}, {"bands", {{"type", "array"}, {"items", band}}}, {"bypass", boolean ("Bypass the EQ")}},
 		                   {"track"}),
-		              {false, false, true},
+		              {false, true, true},
 		              [] (const json& a) { return checked (P::setChannelEq (a)); }});
 	}
 	{
@@ -836,7 +834,7 @@ t.push_back ({"list_presets",
 		                    {"bypass", boolean ("Bypass the module (all modules without 'module')")},
 		                    {"params", {{"type", "array"}, {"items", change}}}},
 		                   {"track"}),
-		              {false, false, true},
+		              {false, true, true},
 		              [] (const json& a) { return checked (P::setChannelStrip (a)); }});
 	}
 
@@ -858,7 +856,7 @@ t.push_back ({"list_presets",
 	                    {"on", boolean ("Send active")},
 	                    {"pre_fader", boolean ("Pre-fader send")}},
 	                   {"track", "slot"}),
-	              {false, false, true},
+	              {false, true, true},
 	              [] (const json& a) { return checked (P::setSend (a)); }});
 
 	t.push_back ({"set_sidechain",
@@ -879,7 +877,7 @@ t.push_back ({"list_presets",
 	                    {"level_db", number ("Send level of the sources in dB (default 0, at most +6)")},
 	                    {"pre_fader", boolean ("Feed before the source's fader (the source's volume and mute do not change the side-chain level)")}},
 	                   {"track"}),
-	              {false, false, true},
+	              {false, true, true},
 	              [] (const json& a) {
 		              if (a.contains ("slot") == a.contains ("module"))
 			              throw std::runtime_error ("give either 'slot' (insert) or 'module' (channel strip)");
@@ -1076,7 +1074,7 @@ t.push_back ({"list_presets",
 	              "Undo or redo",
 	              "Undo the last edit steps in Cubase (or redo them with redo: true), e.g. to go back after listening.",
 	              obj ({{"steps", integer ("Number of steps, default 1")}, {"redo", boolean ("Redo instead of undo")}}),
-	              {false, false, false},
+	              {false, true, false},
 	              [] (const json& a) {
 		              int steps = std::clamp ((int)num (a.value ("steps", json (1)), 1), 1, 50);
 		              bool redo = a.value ("redo", false);
@@ -1287,7 +1285,7 @@ t.push_back ({"list_presets",
 	              "Get or set the locators",
 	              "Get the left and right locators, or set them when both 'left' and 'right' are given.",
 	              obj ({{"left", kPos}, {"right", kPos}}),
-	              {false, false, true},
+	              {false, true, true},
 	              [] (const json& a) {
 		              auto tm = timeMap ();
 		              if (a.contains ("left") || a.contains ("right"))
@@ -1456,7 +1454,7 @@ t.push_back ({"list_presets",
 	              [] (const json& a) { return cubase (a.value ("payload", json::object ()), num (a.value ("timeout_s", json (60)), 60)); },
 	              true});
 	static const json kSection = {{"type", "string"},
-	                              {"description", "Name of a cycle marker (see get_markers): use its range instead of from/to"}};
+	                              {"description", "Cycle marker name: its range instead of from/to"}};
 	for (auto& x : t)
 	{
 		if (x.debug || !x.input.contains ("properties"))
@@ -1573,8 +1571,7 @@ json list ()
 		                {"description", t.description},
 		                {"inputSchema", t.input},
 		                {"annotations",
-		                 {{"title", t.title},
-		                  {"readOnlyHint", t.hints.readOnly},
+		                 {{"readOnlyHint", t.hints.readOnly},
 		                  {"destructiveHint", t.hints.destructive},
 		                  {"idempotentHint", t.hints.idempotent},
 		                  {"openWorldHint", false}}}});
@@ -1617,11 +1614,13 @@ Result call (const std::string& name, const json& args)
 const char* instructions ()
 {
 	return "cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes "
-	       "-> change with write_notes / edit_notes / edit_time -> export_mix the section and listen -> undo if it is "
-	       "worse. Positions are bars (1 = project start), \"bar.beat.sixteenth.tick\" strings or \"<seconds>s\"; note "
-	       "starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Every edit "
-	       "is one named undo step in Cubase. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after "
-	       "undo.";
+	       "-> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> undo if it is "
+	       "worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "
+	       "\"bar.beat.sixteenth.tick\" (\"5.3.1.0\", 120 ticks per sixteenth), seconds (\"12.5s\") or a marker "
+	       "(\"marker:Chorus\" = its start, \"marker:Chorus@end\" = the end of a cycle marker). A track is its id from "
+	       "project_overview (\"trk_...\"), its 1-based index or its exact name. Note starts and lengths are in beats "
+	       "(quarter notes); pitches are MIDI numbers or names with C3 = 60. Every edit is one named undo step in Cubase. "
+	       "Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo.";
 }
 
 } // namespace CubaseMcp::Tools

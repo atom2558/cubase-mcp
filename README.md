@@ -112,8 +112,9 @@ Versions before 0.6.0 were installed as `FlowMCPBridge.vst3`. Delete that bundle
 
 ## Connect a client
 
-The endpoint speaks MCP's Streamable HTTP transport (protocol versions 2024-11-05 to 2025-11-25). With
-Claude Code:
+The endpoint speaks MCP's Streamable HTTP transport in both protocol eras: the stateless revision 2026-07-28
+(`server/discover`, version and standard headers per request) and the `initialize` handshake of 2024-11-05 to
+2025-11-25. With Claude Code:
 
 ```bash
 claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp

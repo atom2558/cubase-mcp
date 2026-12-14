@@ -54,7 +54,7 @@ out = ["# Tool reference", "",
        "- **Durations** of notes and ranges are in beats (quarter notes).",
        "- **Pitches** are MIDI numbers or names, C3 = 60 (Cubase convention).",
        "- **Results** come as `structuredContent` and as JSON text. Failures are tool results with `isError: true`.",
-       "- **Hints**: `read-only` tools change nothing; `destructive` tools can remove material (always undoable in Cubase).",
+       "- **Hints**: `read-only` tools change nothing; `destructive` tools overwrite or remove existing material (always undoable in Cubase).",
        "", "## Overview", "", "| Tool | Title | Hints |", "|---|---|---|"]
 for t in tools:
     a = t.get("annotations", {})
