@@ -34,6 +34,10 @@ constexpr Abi::Method Length {"IProjectObject2::length", 22};
 constexpr Abi::Method End {"IProjectObject2::end", 24};
 constexpr Abi::Method SetEnd {"IProjectObject2::setEnd", 25};
 constexpr Abi::Method Children {"IProjectObject2::children", 28};
+constexpr Abi::Method IsMuted {"IProjectObject2::isMuted", 14};     // () -> bool
+constexpr Abi::Method SetMuted {"IProjectObject2::setMuted", 15};   // (ctx, bool, edit): MMuteCommand when edit is given
+constexpr Abi::Method Offset {"IProjectObject2::offset", 26};       // (ctx) -> seconds into the clip (audio events)
+constexpr Abi::Method SetOffset {"IProjectObject2::setOffset", 27}; // (ctx, seconds, edit); audible only through an edit
 // IProjectIterator
 constexpr Abi::Method Next {"IProjectIterator::next", 3};
 constexpr Abi::Method First {"IProjectIterator::first", 5};
@@ -53,6 +57,17 @@ constexpr Abi::Method SetVelocity {"IMidiEvent::setVelocity", 9};
 // IMidiPart
 constexpr Abi::Method InitContent {"IMidiPart::initContent", 7};
 } // namespace Slot
+
+/** IAudioEvent2 of MAudioEvent (+64) and the event's own copy */
+namespace AudioSlot {
+constexpr Abi::Method Volume {"IAudioEvent2::volume", 7};          // () -> float, linear gain
+constexpr Abi::Method SetVolume {"IAudioEvent2::setVolume", 8};    // (ctx, float, edit)
+constexpr Abi::Method FadeIn {"IAudioEvent2::fadeIn", 9};          // (ctx) -> seconds
+constexpr Abi::Method SetFadeIn {"IAudioEvent2::setFadeIn", 10};   // (ctx, seconds, edit)
+constexpr Abi::Method FadeOut {"IAudioEvent2::fadeOut", 11};       // (ctx) -> seconds
+constexpr Abi::Method SetFadeOut {"IAudioEvent2::setFadeOut", 12}; // (ctx, seconds, edit)
+constexpr Abi::Method Clone {"MAudioEvent::clone", 26};            // (int mode 0) -> new MAudioEvent, same clip, not inserted
+} // namespace AudioSlot
 
 namespace AutoSlot {
 constexpr Abi::Method Automation {"ITrack::automation", 6};      // -> IAutomation

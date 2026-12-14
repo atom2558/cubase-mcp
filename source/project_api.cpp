@@ -270,6 +270,15 @@ struct IHostClassesRaw : FUnknown
 	virtual tresult PLUGIN_API createInstance (const TUID cid, FUnknown** obj) = 0;
 };
 
+const TUID kAudioEvent2IID = INLINE_UID (0x21FFE452, 0xD83240D6, 0xAE8B6DB6, 0xAE400165); // IAudioEvent2 (MAudioEvent +64)
+
+/** the complete object of an interface pointer (Itanium C++ ABI: offset-to-top sits before the vtable) */
+void* topOf (const void* obj)
+{
+	auto vt = *(const std::ptrdiff_t* const*)obj;
+	return (char*)obj + vt[-2];
+}
+
 /** interface pointer without keeping an extra reference (the object is owned elsewhere) */
 FUnknown* qiNoRef (FUnknown* o, const TUID iid)
 {
@@ -567,6 +576,17 @@ struct Edit
 	void setStart (FUnknown* po, FUnknown* ctx, double t) { vcall<int32> (po, Slot::SetStart, ctx, t, e); ++changes; }
 	void setEnd (FUnknown* po, FUnknown* ctx, double t) { vcall<int32> (po, Slot::SetEnd, ctx, t, e); ++changes; }
 	void setVelocity (FUnknown* me, FUnknown* ctx, int v) { vcall<int32> (me, Slot::SetVelocity, ctx, (int32)v, e); ++changes; }
+	void setMuted (FUnknown* po, FUnknown* ctx, bool m) { check (vcall<int32> (po, Slot::SetMuted, ctx, (int32)m, e), "mute"); }
+	void setOffset (FUnknown* po, FUnknown* ctx, double t) { check (vcall<int32> (po, Slot::SetOffset, ctx, t, e), "offset"); }
+	void setVolume (FUnknown* ae, FUnknown* ctx, float g) { check (vcall<int32> (ae, AudioSlot::SetVolume, ctx, g, e), "volume"); }
+	void setFadeIn (FUnknown* ae, FUnknown* ctx, double t) { check (vcall<int32> (ae, AudioSlot::SetFadeIn, ctx, t, e), "fade-in"); }
+	void setFadeOut (FUnknown* ae, FUnknown* ctx, double t) { check (vcall<int32> (ae, AudioSlot::SetFadeOut, ctx, t, e), "fade-out"); }
+	void check (int32 r, const char* what)
+	{
+		if (r != 0)
+			throw std::runtime_error (std::string ("Cubase refused to change the ") + what);
+		++changes;
+	}
 	void setName (FUnknown* po, FUnknown* ctx, const std::string& n)
 	{
 		auto u = utf16 (n);
@@ -684,6 +704,16 @@ json partJson (Session& s, Node& p, FUnknown* trackCtx, const TimeMap& tm)
 		j["notes"] = notes;
 		if (other)
 			j["controller_events"] = other;
+	}
+	j["muted"] = (vcall<int32> (p.po, Slot::IsMuted) & 1) != 0;
+	if (auto ae = qiNoRef (p.po, kAudioEvent2IID))
+	{
+		auto r3 = [] (double x) { return std::round (x * 1000) / 1000; };
+		float g = vcall<float> (ae, AudioSlot::Volume);
+		j["volume_db"] = g > 0 ? json (r3 (20.0 * std::log10 (g))) : json (nullptr);
+		j["fade_in_s"] = r3 (vcall<double> (ae, AudioSlot::FadeIn, trackCtx));
+		j["fade_out_s"] = r3 (vcall<double> (ae, AudioSlot::FadeOut, trackCtx));
+		j["clip_offset_s"] = r3 (std::max (0.0, vcall<double> (p.po, Slot::Offset, trackCtx)));
 	}
 	(void)s;
 	return j;
@@ -1644,14 +1674,27 @@ size_t fillPart (Session& s, Edit& e, FUnknown* part, double a, const PartConten
 	return n;
 }
 
-Node& midiPartNode (Session& s, const std::string& id, Node*& track)
+Node& eventNode (Session& s, const std::string& id, Node*& track)
 {
 	Node* p = findPart (s, id, &track);
 	if (!p)
 		throw std::runtime_error ("no part or audio event '" + id + "' (see project_overview)");
-	if (p->kind != Kind::MidiPart)
-		throw std::runtime_error ("'" + id + "' is an audio event: copy and split work on MIDI parts so far");
+	if (p->kind != Kind::MidiPart && !qiNoRef (p->po, kAudioEvent2IID))
+		throw std::runtime_error ("'" + id + "' is an audio part (a container of audio events): not supported");
 	return *p;
+}
+
+/** a copy of an audio event (same clip, offset, volume, fades), not inserted yet */
+FUnknown* cloneAudioEvent (FUnknown* po)
+{
+	void* top = topOf (po);
+	if (!Abi::plausibleObject (top, 30))
+		throw std::runtime_error ("internal: audio event object not recognized");
+	void* c = vcall<void*> (top, AudioSlot::Clone, (int32)0);
+	FUnknown* cpo = c ? qiNoRef ((FUnknown*)c, kProjectObject2IID) : nullptr;
+	if (!cpo || !qiNoRef (cpo, kAudioEvent2IID))
+		throw std::runtime_error ("Cubase did not copy the audio event");
+	return cpo;
 }
 
 } // namespace
@@ -1662,46 +1705,64 @@ json copyParts (const json& copies, const TimeMap& tm)
 	json r = run ([&] {
 		Session s;
 		probes = takeProbes (s);
-		struct C { Node* p; Node* t; PartContent c; double a, b, to; };
+		struct C { Node* p; Node* t; bool midi; PartContent c; double a, b, to; FUnknown* made = nullptr; size_t events = 0; };
 		std::vector<C> cs;
+		bool anyMidi = false;
 		for (auto& c : copies)
 		{
 			Node* t = nullptr;
-			Node& p = midiPartNode (s, c.value ("id", ""), t);
+			Node& p = eventNode (s, c.value ("id", ""), t);
 			auto tctx = s.context (t->po);
-			cs.push_back ({&p, t, readContent (s, p, *t), Session::start (p.po, tctx), Session::end (p.po, tctx),
-			               tm.parsePosition (c.value ("to", json ()))});
+			bool midi = p.kind == Kind::MidiPart;
+			anyMidi |= midi;
+			cs.push_back ({&p, t, midi, midi ? readContent (s, p, *t) : PartContent {}, Session::start (p.po, tctx),
+			               Session::end (p.po, tctx), tm.parsePosition (c.value ("to", json ()))});
 		}
-		// two undo steps: the empty parts, then their content (a part's content context exists once it is inserted)
-		std::vector<std::pair<FUnknown*, size_t>> made;
+		// MIDI: the empty parts, then their content (a part's content context exists once it is inserted);
+		// audio events are copied as a whole by Cubase (same clip, offset, volume and fades)
 		{
 			Edit e (s);
 			for (auto& c : cs)
-				made.push_back ({newPart (s, e, *c.t, c.to, c.to + (c.b - c.a)), 0});
+			{
+				auto tctx = s.context (c.t->po);
+				if (c.midi)
+					c.made = newPart (s, e, *c.t, c.to, c.to + (c.b - c.a));
+				else
+				{
+					c.made = cloneAudioEvent (c.p->po);
+					vcall<int32> (c.made, Slot::SetStart, tctx, c.to, (FUnknown*)nullptr);
+					e.insert (tctx, c.made);
+				}
+			}
 			e.commit ("MCP: Kopieren");
 		}
+		if (anyMidi)
 		{
 			Edit e (s);
-			for (size_t i = 0; i < cs.size (); ++i)
-				made[i].second = fillPart (s, e, made[i].first, cs[i].to, cs[i].c, cs[i].to - cs[i].a, [] (double) { return true; });
+			for (auto& c : cs)
+				if (c.midi)
+					c.events = fillPart (s, e, c.made, c.to, c.c, c.to - c.a, [] (double) { return true; });
 			e.commit ("MCP: Kopieren (Inhalt)");
 		}
 		json out = json::array ();
-		for (size_t i = 0; i < cs.size (); ++i)
+		for (auto& c : cs)
 		{
-			auto np = made[i].first;
-			auto tctx = s.context (cs[i].t->po);
-			size_t have = Session::children (np).size ();
-			if (have != made[i].second)
-				throw std::runtime_error ("the copy of '" + idOf ("prt_", cs[i].p->po) + "' holds " + std::to_string (have) +
-				                          " events instead of " + std::to_string (made[i].second) + " (undo to restore)");
-			out.push_back ({{"source", idOf ("prt_", cs[i].p->po)},
-			                {"id", idOf ("prt_", np)},
-			                {"start", tm.format (Session::start (np, tctx))},
-			                {"end", tm.format (Session::end (np, tctx))},
-			                {"events", have}});
+			auto tctx = s.context (c.t->po);
+			double a = Session::start (c.made, tctx), b = Session::end (c.made, tctx);
+			if (std::fabs (a - c.to) > 1e-6 || std::fabs ((b - a) - (c.b - c.a)) > 1e-6)
+				throw std::runtime_error ("the copy of '" + idOf ("prt_", c.p->po) + "' is not where it belongs (undo to restore)");
+			json o = {{"source", idOf ("prt_", c.p->po)}, {"id", idOf ("prt_", c.made)}, {"start", tm.format (a)}, {"end", tm.format (b)}};
+			if (c.midi)
+			{
+				size_t have = Session::children (c.made).size ();
+				if (have != c.events)
+					throw std::runtime_error ("the copy of '" + idOf ("prt_", c.p->po) + "' holds " + std::to_string (have) +
+					                          " events instead of " + std::to_string (c.events) + " (undo to restore)");
+				o["events"] = have;
+			}
+			out.push_back (o);
 		}
-		return json {{"copies", out}, {"undo_steps", 2}};
+		return json {{"copies", out}, {"undo_steps", anyMidi ? 2 : 1}};
 	});
 	settle (probes, r);
 	return r;
@@ -1713,33 +1774,57 @@ json splitParts (const json& ids, double at, const TimeMap& tm)
 	json r = run ([&] {
 		Session s;
 		probes = takeProbes (s);
-		struct S { Node* p; Node* t; PartContent c; double a, b; };
+		struct S { Node* p; Node* t; bool midi; PartContent c; double a, b; FUnknown* right = nullptr; };
 		std::vector<S> ss;
+		bool anyMidi = false;
 		for (auto& id : ids)
 		{
 			Node* t = nullptr;
-			Node& p = midiPartNode (s, id.get<std::string> (), t);
+			Node& p = eventNode (s, id.get<std::string> (), t);
 			auto tctx = s.context (t->po);
 			double a = Session::start (p.po, tctx), b = Session::end (p.po, tctx);
 			if (at <= a + 1e-9 || at >= b - 1e-9)
 				throw std::runtime_error ("the split point " + tm.format (at) + " is not inside '" + id.get<std::string> () +
 				                          "' (" + tm.format (a) + " .. " + tm.format (b) + ")");
-			ss.push_back ({&p, t, readContent (s, p, *t), a, b});
+			bool midi = p.kind == Kind::MidiPart;
+			anyMidi |= midi;
+			ss.push_back ({&p, t, midi, midi ? readContent (s, p, *t) : PartContent {}, a, b});
 		}
-		// two undo steps: the empty right parts, then the events move over and the left parts end at 'at'
-		std::vector<FUnknown*> right;
+		// MIDI: an empty right part, then the events move over; audio: Cubase's copy of the event plays on from
+		// 'at' (clip offset moved by the same distance), the original ends at 'at'; the fades stay at the outer ends
 		{
 			Edit e (s);
 			for (auto& x : ss)
-				right.push_back (newPart (s, e, *x.t, at, x.b));
+			{
+				auto tctx = s.context (x.t->po);
+				if (x.midi)
+					x.right = newPart (s, e, *x.t, at, x.b);
+				else
+				{
+					double off = std::max (0.0, vcall<double> (x.p->po, Slot::Offset, tctx));
+					x.right = cloneAudioEvent (x.p->po);
+					auto rae = qiNoRef (x.right, kAudioEvent2IID);
+					vcall<int32> (x.right, Slot::SetStart, tctx, at, (FUnknown*)nullptr);
+					vcall<int32> (x.right, Slot::SetEnd, tctx, x.b, (FUnknown*)nullptr);
+					vcall<int32> (x.right, Slot::SetOffset, tctx, off + (at - x.a), (FUnknown*)nullptr);
+					vcall<int32> (rae, AudioSlot::SetFadeIn, tctx, 0.0, (FUnknown*)nullptr);
+					e.insert (tctx, x.right);
+					auto ae = qiNoRef (x.p->po, kAudioEvent2IID);
+					if (vcall<double> (ae, AudioSlot::FadeOut, tctx) > 0)
+						e.setFadeOut (ae, tctx, 0.0);
+					e.setEnd (x.p->po, tctx, at);
+				}
+			}
 			e.commit ("MCP: Teilen");
 		}
 		int crossing = 0;
+		if (anyMidi)
 		{
 			Edit e (s);
-			for (size_t i = 0; i < ss.size (); ++i)
+			for (auto& x : ss)
 			{
-				auto& x = ss[i];
+				if (!x.midi)
+					continue;
 				// events from the split point on move to the right part; notes that start before it stay left
 				auto pctx = partCtx (s, x.p->po, x.t);
 				for (auto ev : Session::children (x.p->po))
@@ -1756,28 +1841,86 @@ json splitParts (const json& ids, double at, const TimeMap& tm)
 					else if (readCtl (ev, pctx).start >= at - 1e-9)
 						e.remove (pctx.ctx, ev);
 				}
-				fillPart (s, e, right[i], at, x.c, 0, [&] (double st) { return st >= at - 1e-9; });
+				fillPart (s, e, x.right, at, x.c, 0, [&] (double st) { return st >= at - 1e-9; });
 				e.setEnd (x.p->po, s.context (x.t->po), at);
 			}
 			e.commit ("MCP: Teilen (Inhalt)");
 		}
 		json out = json::array ();
-		for (size_t i = 0; i < ss.size (); ++i)
+		for (auto& x : ss)
 		{
-			auto tctx = s.context (ss[i].t->po);
-			out.push_back ({{"left", {{"id", idOf ("prt_", ss[i].p->po)},
-			                          {"start", tm.format (Session::start (ss[i].p->po, tctx))},
-			                          {"end", tm.format (Session::end (ss[i].p->po, tctx))}}},
-			                {"right", {{"id", idOf ("prt_", right[i])},
-			                           {"start", tm.format (Session::start (right[i], tctx))},
-			                           {"end", tm.format (Session::end (right[i], tctx))}}}});
+			auto tctx = s.context (x.t->po);
+			double la = Session::start (x.p->po, tctx), lb = Session::end (x.p->po, tctx);
+			double ra = Session::start (x.right, tctx), rb = Session::end (x.right, tctx);
+			if (std::fabs (lb - at) > 1e-6 || std::fabs (ra - at) > 1e-6 || std::fabs (rb - x.b) > 1e-6 || std::fabs (la - x.a) > 1e-6)
+				throw std::runtime_error ("Cubase did not split '" + idOf ("prt_", x.p->po) + "' as asked (undo to restore)");
+			out.push_back ({{"left", {{"id", idOf ("prt_", x.p->po)}, {"start", tm.format (la)}, {"end", tm.format (lb)}}},
+			                {"right", {{"id", idOf ("prt_", x.right)}, {"start", tm.format (ra)}, {"end", tm.format (rb)}}}});
 		}
-		json r = {{"split", out}, {"undo_steps", 2}};
+		json r = {{"split", out}, {"undo_steps", anyMidi ? 2 : 1}};
 		if (crossing)
 			r["notes_across_split"] = crossing; // they stay in the left part and are cut off at its end
 		return r;
 	});
 	settle (probes, r);
+	return r;
+}
+
+json updateEvents (const json& changes, const TimeMap& tm)
+{
+	json r = run ([&] {
+		Session s;
+		struct U { Node* p; Node* t; const json* c; };
+		std::vector<U> us;
+		for (auto& c : changes)
+		{
+			Node* t = nullptr;
+			Node& p = eventNode (s, c.value ("id", ""), t);
+			bool audio = qiNoRef (p.po, kAudioEvent2IID) != nullptr;
+			for (auto k : {"volume_db", "fade_in", "fade_out"})
+				if (c.contains (k) && !audio)
+					throw std::runtime_error (std::string (k) + " applies to audio events; '" + c.value ("id", "") + "' is a MIDI part");
+			us.push_back ({&p, t, &c});
+		}
+		// fade lengths: beats (number) at the event's tempo, or seconds as "1.5s"
+		auto len = [&] (const json& v, double at) {
+			if (v.is_string () && !v.get<std::string> ().empty () && v.get<std::string> ().back () == 's')
+				return std::stod (v.get<std::string> ());
+			double b = v.get<double> ();
+			double ab = tm.secondsToBeats (at);
+			return tm.beatsToSeconds (ab + b) - at;
+		};
+		Edit e (s);
+		for (auto& u : us)
+		{
+			auto& c = *u.c;
+			auto tctx = s.context (u.t->po);
+			double a = Session::start (u.p->po, tctx), b = Session::end (u.p->po, tctx);
+			if (c.contains ("muted"))
+				e.setMuted (u.p->po, tctx, c["muted"].get<bool> ());
+			auto ae = qiNoRef (u.p->po, kAudioEvent2IID);
+			if (c.contains ("volume_db"))
+			{
+				double db = c["volume_db"].is_null () ? -1e9 : c["volume_db"].get<double> ();
+				if (db > 6.0 + 1e-9)
+					throw std::runtime_error ("volume_db: at most +6 dB");
+				e.setVolume (ae, tctx, db < -120 ? 0.0f : (float)std::pow (10.0, db / 20.0));
+			}
+			double fi = c.contains ("fade_in") ? len (c["fade_in"], a) : -1, fo = c.contains ("fade_out") ? len (c["fade_out"], b) : -1;
+			double curIn = ae ? vcall<double> (ae, AudioSlot::FadeIn, tctx) : 0, curOut = ae ? vcall<double> (ae, AudioSlot::FadeOut, tctx) : 0;
+			if ((fi >= 0 ? fi : curIn) + (fo >= 0 ? fo : curOut) > (b - a) + 1e-6)
+				throw std::runtime_error ("fade-in and fade-out together are longer than '" + c.value ("id", "") + "'");
+			if (fi >= 0)
+				e.setFadeIn (ae, tctx, fi);
+			if (fo >= 0)
+				e.setFadeOut (ae, tctx, fo);
+		}
+		e.commit ("MCP: Events ändern");
+		json out = json::array ();
+		for (auto& u : us)
+			out.push_back (partJson (s, *u.p, s.context (u.t->po), tm));
+		return json {{"events", out}, {"undo_steps", 1}};
+	});
 	return r;
 }
 

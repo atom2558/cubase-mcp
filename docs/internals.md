@@ -116,10 +116,12 @@ sub-object.
 |---|---|
 | 10 | name as `const char16_t*` (**tracks only**; on parts it returns garbage) |
 | 11 | `setName(ctx, const char16_t*, edit)` |
-| 12 | is selected; 11/13–19 other flags |
+| 12 | is selected; 13, 16–19 other flags |
+| 14 / 15 | `isMuted()` / `setMuted(ctx, bool, edit)` (an `MMuteCommand` in the edit; parts and audio events) |
 | 20 / 21 | `getStart(ctx)` / `setStart(ctx, double seconds, edit)` |
 | 22 | `getLength(ctx)` |
 | 24 / 25 | `getEnd(ctx)` / `setEnd(ctx, double seconds, edit)` |
+| 26 / 27 | audio events: clip offset `get(ctx)` / `set(ctx, double seconds, edit)` — the engine follows only when set through an edit (directly, the value changes but playback does not) |
 | 28 | `getChildren()` → `IProjectIterator` (caller releases it) |
 | 29 | parent |
 
@@ -187,6 +189,9 @@ times, because it resets the length.
 | Delete a part / audio event | `edit.remove(ctx(track), part)` → commit |
 | Copy a MIDI part | edit 1: new part at the target → commit; edit 2: every note and controller rebuilt into `ctx(new part)` → commit (a part's content context exists only once the part is inserted) |
 | Split a MIDI part | edit 1: new empty right part → commit; edit 2: events from the split point on move over (remove + insert), `setEnd` of the left part → commit |
+| Copy an audio event | `MAudioEvent` primary vtable slot 26 `clone(0)` (copy constructor: same clip, offset, volume, fades, name) → `setStart(ctx(track), t, null)` on the copy → `edit.insert(ctx(track), copy)` → commit |
+| Split an audio event | clone → `setStart`/`setEnd`/clip offset (old offset + distance to the split point)/fade-in 0 directly on the copy → insert; `setFadeOut(0)` and `setEnd(at)` on the original through the edit → commit (one undo step) |
+| Volume / fades / mute | `IAudioEvent2` setters and `setMuted` with the edit → commit |
 | Undo | command `Edit/Undo` |
 
 **Part contexts follow the part lazily.** Event times through `ctx(part)` are project seconds: the `MEditContext`
@@ -196,6 +201,25 @@ Right after a part moved, its events still read (and would be written) at the ol
 move parts therefore takes a probe (one event per MIDI part, its time and its part's start) before the edit and
 afterwards waits, off the main thread, until each probe reads its old time plus the distance its part moved
 (`settle()` in project_api.cpp; usually one or two idle passes).
+
+### Audio events (MAudioEvent) — verified
+
+`MAudioEvent` (0x140 bytes): MEvent at 0, `IProjectObject2` at +40, `IAudioEvent2` at +64 (IIDs
+`21FFE452-D832-40D6-AE8B-6DB6AE400165` and `31AFE552-A834-51D6-FE9B-6AB6FE41017A` give the same sub-object). Fields: clip
++0x48, volume (linear float, 1.0 = 0 dB) +0x58, fade-in / fade-out objects +0x90 / +0x98, name +0xa8.
+
+| IAudioEvent2 slot | Function |
+|---|---|
+| 3 / 4 | `getClip()` → IAudioClip2 / `setClip(ctx, clip, edit)` |
+| 5 / 6 | name |
+| 7 / 8 | `getVolume()` → float (linear) / `setVolume(ctx, float, edit)` |
+| 9 / 10 | `getFadeIn(ctx)` → seconds / `setFadeIn(ctx, double, edit)` |
+| 11 / 12 | `getFadeOut(ctx)` / `setFadeOut(ctx, double, edit)` |
+| 13 / 14 | fade curve objects |
+
+**Renders follow some edits one idle pass late.** Cubase derives an audio event's fade data (and applies the undo
+of an event volume) on its next idle pass; an `ExportMix` started right after the edit plays the old state
+(measured: always for fades, under 50 ms until it is current). Every render therefore waits 150 ms first.
 
 Cubase commands (`Edit/Duplicate`, `Edit/Split at Cursor`, `Edit/Select None` ...) act on the window that has the
 focus and are refused while Cubase is not the active application, so the arrangement edits do not use them.

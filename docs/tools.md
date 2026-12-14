@@ -45,6 +45,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`write_markers`](#write_markers) | Add, change or delete markers | destructive |
 | [`edit_time`](#edit_time) | Insert, delete or clear time | destructive |
 | [`edit_arrangement`](#edit_arrangement) | Move, copy, split or delete parts and audio events | destructive |
+| [`update_events`](#update_events) | Mute, volume and fades of parts and audio events | destructive |
 | [`import_audio`](#import_audio) | Import audio files |  |
 | [`undo`](#undo) | Undo or redo |  |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
@@ -448,7 +449,7 @@ Arrange sections across all tracks in one undo step. insert: insert empty time i
 
 **Move, copy, split or delete parts and audio events**
 
-Edit parts and audio events as a whole (ids from project_overview). move: the first to 'to', several ids keep their distances. delete. copy: copies at 'to' (distances kept). duplicate: 'times' copies back to back right after the given block. split: at 'at'; notes that start before 'at' stay in the left part. copy, duplicate and split work on MIDI parts and name the new ids. The result gives undo_steps (move, delete: 1; copy, duplicate, split: 2) for undo.
+Edit parts and audio events as a whole (ids from project_overview). move: the first to 'to', several ids keep their distances. delete. copy: copies at 'to' (distances kept). duplicate: 'times' copies back to back right after the given block. split: at 'at'; notes that start before 'at' stay in the left part. Audio events are split where the sound continues (clip offset follows) and keep volume and fades. The result names the new ids and undo_steps for undo (MIDI copies and splits take 2).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -457,6 +458,21 @@ Edit parts and audio events as a whole (ids from project_overview). move: the fi
 | `op` | `move` \| `copy` \| `duplicate` \| `split` \| `delete` | yes | What to do |
 | `times` | integer |  | duplicate: number of copies (default 1) |
 | `to` | number or string |  | Project position: bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" such as "5.3.1.0" (120 ticks per sixteenth), seconds such as "12.5s", or a marker: "marker:Chorus" (its start), "marker:Chorus@end" (end of a cycle marker) |
+
+## update_events
+
+**Mute, volume and fades of parts and audio events**
+
+Change parts and audio events (ids from project_overview, which also shows these values): muted (parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio events; length in beats, or seconds as "1.5s", 0 removes the fade). All changes are one undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `changes` | array of objects | yes |  |
+| `changes[].fade_in` | number or string |  | Fade-in length: beats, or "1.5s" |
+| `changes[].fade_out` | number or string |  | Fade-out length: beats, or "1.5s" |
+| `changes[].id` | string | yes | Part / audio event id |
+| `changes[].muted` | boolean |  | Mute or unmute |
+| `changes[].volume_db` | number or null |  | Event volume in dB (0 = unchanged level) |
 
 ## import_audio
 

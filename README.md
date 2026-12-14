@@ -36,6 +36,8 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `get_automation`, `write_automation` | Read and write volume, pan and mute automation (read switched on) |
 | `get_markers`, `write_markers` | Markers and cycle markers (song sections) |
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |
+| `edit_arrangement` | Move, copy, duplicate, split or delete MIDI parts and audio events |
+| `update_events` | Mute parts and audio events; volume and fade-in/out of audio events |
 | `import_audio` | New audio track with WAV/AIFF files at given positions |
 | `export_mix` | Render a range of the mix to a file to listen to |
 | `analyze_audio` | Render and measure a range: loudness (LUFS, range), true peak, RMS, frequency bands, stereo image, per-bar timeline; A/B comparison with an earlier render |

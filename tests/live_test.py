@@ -288,6 +288,41 @@ def main():
         report(len(x.get("deleted", [])) == 3 and len(parts()) == 1, "edit_arrangement delete")
     step("arrangement", arrangement)
 
+    # --- audio events: volume, fades, mute, split, copy --------------------------------------------
+    def audio_events():  # bar 2 carries the automation step's -12 dB: levels are measured in bar 1
+        def ev():
+            return [t for t in tool("project_overview")["tracks"] if t["name"] == A][0]["parts"]
+        e = ev()[0]["id"]
+        u = tool("update_events", {"changes": [{"id": e, "volume_db": -6}]})
+        report(u["events"][0].get("volume_db") == -6.0, "update_events volume_db reads back", str(u["events"][0].get("volume_db")))
+        expect_lufs("update_events volume -6 dB audible", -26, 1, 2)
+        tool("undo")
+        expect_lufs("undo of event volume", -20, 1, 2)
+        tool("update_events", {"changes": [{"id": e, "fade_in": "2s"}]})
+        got, _ = lufs("0s", "0.5s")
+        report(got is not None and got < -30, "update_events fade_in audible (first 0.5 s quiet)", f"{got} LUFS")
+        tool("undo")
+        tool("update_events", {"changes": [{"id": e, "muted": True}]})
+        expect_lufs("update_events muted: silent", None, 1, 2)
+        tool("undo")
+        expect_lufs("undo of event mute", -20, 1, 2)
+        start = ev()[0]["start_s"]
+        s = tool("edit_arrangement", {"op": "split", "ids": [e], "at": 2})
+        right = s["split"][0]["right"]["id"]
+        es = ev()
+        at = [x for x in es if x["id"] == right][0]
+        report(len(es) == 2 and abs(at["clip_offset_s"] - (at["start_s"] - start)) < 1e-3,
+               "edit_arrangement split audio event: right part plays on from the split", str(at))
+        tool("edit_arrangement", {"op": "move", "ids": [right], "to": 20})
+        expect_lufs("split audio event moved: audible at its new place", -20, 20, 21)
+        expect_lufs("... and gone from bar 2", None, 2, 3)
+        tool("undo", {"steps": 2})
+        c = tool("edit_arrangement", {"op": "copy", "ids": [e], "to": 20})
+        expect_lufs("edit_arrangement copy audio event: audible at the copy", -20, 20, 21)
+        tool("undo", {"steps": c.get("undo_steps", 1)})
+        report(len(ev()) == 1, "undo restores the audio event")
+    step("audio events", audio_events)
+
     # --- commands ---------------------------------------------------------------------------------
     def commands():
         r = tool("run_command", {"category": "Transport", "name": "Start", "check_only": True})

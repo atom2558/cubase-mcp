@@ -10,6 +10,8 @@
 
 #include <sys/stat.h>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -263,6 +265,9 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	}
 	if (r.to <= r.from)
 		throw std::runtime_error ("'to' must be after 'from'");
+	// Cubase hands some edits to the engine on its next idle pass (audio event fades, undo of event volume):
+	// a render that starts right after an edit can play the old state. One pass takes well under 50 ms.
+	std::this_thread::sleep_for (std::chrono::milliseconds (150));
 	std::string fmt = format == "aiff" ? "AIFF" : "WAV";
 	auto resp = cubase ({{"command", "ExportMix"},
 	                     {"file_type", fmt},
@@ -704,8 +709,8 @@ static std::vector<Tool> makeTools ()
 	              "Edit parts and audio events as a whole (ids from project_overview). move: the first to 'to', several ids "
 	              "keep their distances. delete. copy: copies at 'to' (distances kept). duplicate: 'times' copies back to "
 	              "back right after the given block. split: at 'at'; notes that start before 'at' stay in the left part. "
-	              "copy, duplicate and split work on MIDI parts and name the new ids. The result gives undo_steps (move, "
-	              "delete: 1; copy, duplicate, split: 2) for undo.",
+	              "Audio events are split where the sound continues (clip offset follows) and keep volume and fades. The "
+	              "result names the new ids and undo_steps for undo (MIDI copies and splits take 2).",
 	              obj ({{"op", oneOf ({"move", "copy", "duplicate", "split", "delete"}, "What to do")},
 	                    {"ids", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Part / audio event ids"}}},
 	                    {"to", kPos},
@@ -714,6 +719,24 @@ static std::vector<Tool> makeTools ()
 	                   {"op", "ids"}),
 	              {false, true, false},
 	              [] (const json& a) { return editArrangement (a); }});
+
+	t.push_back ({"update_events",
+	              "Mute, volume and fades of parts and audio events",
+	              "Change parts and audio events (ids from project_overview, which also shows these values): muted "
+	              "(parts and audio events); volume_db (-inf..+6 dB, null = silent), fade_in and fade_out (audio "
+	              "events; length in beats, or seconds as \"1.5s\", 0 removes the fade). All changes are one undo step.",
+	              obj ({{"changes",
+	                     {{"type", "array"},
+	                      {"items",
+	                       obj ({{"id", str ("Part / audio event id")},
+	                             {"muted", boolean ("Mute or unmute")},
+	                             {"volume_db", {{"type", {"number", "null"}}, {"description", "Event volume in dB (0 = unchanged level)"}}},
+	                             {"fade_in", {{"type", {"number", "string"}}, {"description", "Fade-in length: beats, or \"1.5s\""}}},
+	                             {"fade_out", {{"type", {"number", "string"}}, {"description", "Fade-out length: beats, or \"1.5s\""}}}},
+	                            {"id"})}}}},
+	                   {"changes"}),
+	              {false, true, false},
+	              [] (const json& a) { return checked (P::updateEvents (a.value ("changes", json::array ()), timeMap ())); }});
 
 	t.push_back ({"import_audio",
 	              "Import audio files",
