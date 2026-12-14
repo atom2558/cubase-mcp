@@ -200,8 +200,12 @@ def main():
     # --- routing: output to a group, folders ------------------------------------------------------
     def routing():
         G, F = PREFIX + "Route", PREFIX + "Folder"
-        tool("add_track", {"name": G, "type": "group"})
+        before = {t["id"] for t in tool("project_overview")["tracks"]}
+        g = tool("add_track", {"name": G, "type": "group"})
         created.append(G)
+        if g.get("undo_steps") == 2:  # the suite created the group folder: delete it last (by id)
+            created.insert(0, next((t["id"] for t in tool("project_overview")["tracks"]
+                                    if t["id"] not in before and t.get("type") == "folder"), None))
         tool("add_track", {"name": F, "type": "folder"})
         created.append(F)
         out = tool("set_mixer", {"track": A, "output": G})
@@ -351,6 +355,26 @@ def main():
         tool("set_mixer", {"track": A, "volume_db": 0})
         expect_lufs("fader back to 0 dB", -20)
     step("sends", sends)
+
+    # --- FX channel: created without the Add Track dialog, fed by a send ---------------------------
+    def fx_channel():
+        X = PREFIX + "FX"
+        before = {t["id"] for t in tool("project_overview")["tracks"]}
+        r = tool("add_track", {"type": "fx", "name": X})
+        created.append(X)
+        new = [t for t in tool("project_overview")["tracks"] if t["id"] not in before]
+        if any(t["type"] == "folder" for t in new):  # Cubase created its FX folder: delete it last
+            created.insert(0, next(t["id"] for t in new if t["type"] == "folder"))
+        report(r.get("type") == "fx" and r.get("name") == X and any(t["name"] == X and t["type"] == "fx" for t in new),
+               "add_track fx: an FX channel in Cubase's FX folder", json.dumps(r))
+        tool("set_send", {"track": A, "slot": 2, "destination": X, "on": True, "volume_db": 0})
+        expect_lufs("send to the new FX channel: dry + wet (+6 dB)", -14)
+        tool("set_mixer", {"track": X, "mute": True})
+        expect_lufs("FX channel muted", -20)
+        tool("set_mixer", {"track": X, "mute": False})
+        tool("set_send", {"track": A, "slot": 2, "destination": None})
+        expect_lufs("send cleared", -20)
+    step("FX channel", fx_channel)
 
     # --- automation, undo / redo ------------------------------------------------------------------
     def automation():

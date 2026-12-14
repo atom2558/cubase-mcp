@@ -123,6 +123,17 @@ FUNCTIONS = [
     ("CommandManager::registerExecuted", 0x100866d70),
     ("projectOf(MTrackEvent)", 0x1008a7f14),
     ("ResourceString::get", 0x103212ebc),
+    # MixConsole: a plug-in dropped on empty space becomes an FX channel. Builds the GAction "AddTrack" /
+    # "FX Channel", sets "CreatedByDropOperation" (no Add Track dialog) and interprets it.
+    ("AddTrack FX Channel drop", 0x1003a1cf8),
+]
+
+FUNCTION_VIAS = [
+    # Functions found by following a bl in a function pattern (their own code is checked, not searched):
+    # id, parent pattern, word of the bl in the parent, words of the callee that are fingerprinted
+    ("GAction::GAction", "AddTrack FX Channel drop", 50, 16),       # (this, category, name)
+    ("GAction::setInt", "AddTrack FX Channel drop", 61, 3),         # (this, attribute, int64): add x0, #attrs; b set
+    ("GAction::interpret", "AddTrack FX Channel drop", 107, 16),    # (action, 1): dispatch "Interpret"
 ]
 
 DATA_REFS = [
@@ -142,6 +153,8 @@ FIELDS = [
     # the function that loop calls (bl at word 7): ldr x0, [x0, #0x28]; ... ldr x8, [x8, #0x48]
     # (IEditController::getParameterInfo). Its shape is not unique on its own: it is found through the call.
     ("ParameterHost::editController", ("PlugIn::parameterHost", 7), 0, 11, 0x28),
+    # sizeof (GAction): mov w0, #0xc0; bl operator new, before the constructor call in the drop handler
+    ("GAction::size", 0x1003a1d70, 13, 21, 0xc0),
     # sizeof (MMacroCommand): mov w0, #0x48; bl operator new; mov x19, x0; bl MMacroCommand::MMacroCommand.
     # Hundreds of places allocate it this way; all of them must agree on the size (consensus).
     ("MMacroCommand::size", 0x10006a134, 0, 4, 0x48),
@@ -414,6 +427,16 @@ def main(path):
         first = len(data)
         emit_fp(data, f)
         patterns.append((pid, addr, 0, 0, first))
+    function_vias = set()
+    for pid, parent, word, length in FUNCTION_VIAS:
+        target = bl_target(img, dict(FUNCTIONS)[parent] + 4 * word)
+        for i, kind, val in pattern_refs(img, target, length, address_points):
+            prefs.append((pid, i, kind, val))
+        f = fingerprint_words(img.words(target, length))[0]
+        first = len(data)
+        emit_fp(data, f)
+        patterns.append((pid, target, 0, 0, first))
+        function_vias.add(pid)
     for pid, addr, before in DATA_REFS:
         start = addr - 4 * before
         f = fingerprint_words(img.words(start, before + 2))[0]
@@ -421,7 +444,7 @@ def main(path):
         emit_fp(data, f)
         patterns.append((pid, start, 1, before, first))
 
-    vias = []
+    vias = [(pid, parent, word) for pid, parent, word, _ in FUNCTION_VIAS]
     starts = {}
     for pid, start, at, length, want in FIELDS:
         if isinstance(start, tuple):  # found by following a call in another field pattern
@@ -449,7 +472,7 @@ def main(path):
         patterns.append((pid, start, 2, at, first))
 
     for pid, addr, kind, before, first in patterns:
-        if kind == 2:
+        if kind == 2 or pid in function_vias:  # identity comes from the caller
             continue
         fp = data[first + 1:first + 1 + data[first]]
         refs = [(i, k, v) for p, i, k, v in prefs if p == pid]

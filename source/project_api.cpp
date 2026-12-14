@@ -1146,6 +1146,40 @@ void* createGroupIn (void* folderTop, const std::function<void (void* track)>& b
 	return track;
 }
 
+/** Create an FX channel the way MixConsole does for a plug-in dropped on empty space: the GAction
+ *  "AddTrack" / "FX Channel" with "CreatedByDropOperation" (no Add Track dialog), interpreted by the
+ *  active project window. Cubase builds the channel (default configuration, its FX folder) and registers
+ *  one undo step. Returns the new track's project object, found by comparing the track lists. */
+FUnknown* createFxChannel ()
+{
+	using Ctor = void* (*) (void*, const char*, const char*);
+	using SetInt = void (*) (void*, const char*, int64_t);
+	using Interpret = int64_t (*) (void*, int64_t);
+	auto ctor = (Ctor)Abi::function ("GAction::GAction");
+	auto setInt = (SetInt)Abi::function ("GAction::setInt");
+	auto interpret = (Interpret)Abi::function ("GAction::interpret");
+	size_t size = Abi::field ("GAction::size");
+
+	std::set<FUnknown*> before;
+	{
+		Session s;
+		for (auto t : s.tracks ())
+			before.insert (t->po);
+	}
+	void* action = ::operator new (size);
+	ctor (action, "AddTrack", "FX Channel");
+	setInt (action, "CreatedByDropOperation", 1);
+	setInt (action, "NoAutoSelect", 1);
+	interpret (action, 1);
+	((FUnknown*)action)->release ();
+
+	Session s;
+	for (auto t : s.tracks ())
+		if (!before.count (t->po) && t->type == "fx")
+			return t->po;
+	return nullptr;
+}
+
 } // namespace
 
 json addTrack (const json& args)
@@ -1153,6 +1187,28 @@ json addTrack (const json& args)
 	return run ([&] {
 		Session s;
 		std::string type = args.value ("type", "midi");
+		if (type == "fx")
+		{
+			FUnknown* po = createFxChannel ();
+			if (!po)
+				throw std::runtime_error ("Cubase did not create the FX channel (is a project window open?)");
+			int steps = 1;
+			std::string name = args.value ("name", "");
+			if (!name.empty ())
+			{
+				Session s2;
+				Edit e (s2);
+				e.setName (po, s2.context (nullptr), name);
+				e.commit ("MCP: Spur umbenennen");
+				++steps;
+			}
+			Session s3;
+			json out = {{"id", idOf ("trk_", po)}, {"type", type}, {"name", Session::name (po)}, {"undo_steps", steps}};
+			for (auto t : s3.tracks ())
+				if (t->po == po && t->parent && t->parent->po != s3.rootPO)
+					out["folder"] = Session::name (t->parent->po);
+			return out;
+		}
 		if (type == "group")
 		{
 			// createTrack("group") + insert gives a channel the audio engine never processes:
@@ -1199,7 +1255,7 @@ json addTrack (const json& args)
 		static const std::map<std::string, const char*> cls = {
 		    {"midi", "midi"}, {"audio", "audio"}, {"folder", "folder"}, {"instrument", "instrument"}, {"group", "group"}};
 		if (!cls.count (type))
-			throw std::runtime_error ("type must be one of midi, audio, instrument, folder, group");
+			throw std::runtime_error ("type must be one of midi, audio, instrument, folder, group, fx");
 		FUnknown* trk = vcall<FUnknown*> (s.project, Slot::CreateTrack, cls.at (type));
 		if (!trk)
 			throw std::runtime_error ("Cubase could not create a '" + type + "' track");

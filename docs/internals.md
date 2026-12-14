@@ -369,6 +369,20 @@ Cubase names a folder group after its folder by default.
 Group/FX channel tracks (MDeviceTrackEvent) appear in the track list with type `group` / `fx` (from the channel
 class).
 
+### FX channels — verified
+`FolderGroup::Services::createTrack` only makes group channels (7) or instrument-stack MIDI tracks (0x15). FX
+channels come from the Add Track command, which normally opens the dialog. MixConsole skips it when a plug-in is
+dropped on empty space (0x1003a1cf8): it builds a `GAction` (FObject + IObjectMessage, 0xc0 bytes, ctor
+0x102c89fa4(this, "AddTrack", "FX Channel")), sets the int attribute `CreatedByDropOperation` = 1 (0x102c8a3e0:
+`add x0, x0, #0x90; mov w3, #0; b set`) and interprets it (0x102c8a82c(action, 1): message "Interpret" with
+"Action" to the command interpreter, synchronous). The project window's AddTrack handler (0x10178fbdc) then creates
+the channel with the default configuration and no effect (no `FxRuntimeID` / `SourceInsertSlot` / `VstPreset`),
+puts it into Cubase's FX folder ("Effekt", created on demand) and registers one undo step itself.
+`NoAutoSelect` = 1 keeps the selection. cubase-mcp finds the drop handler by its code and the three callees through
+its calls (`FUNCTION_VIAS` in the generator: each callee's own code is checked, not searched), and the size from the
+`mov w0, #0xc0` before `operator new`. The new channel is the `fx` track that was not there before; Cubase names it
+"FX 01-" (the plug-in name would follow the dash). A name is set in a second undo step.
+
 ### Insert slots — partly verified
 The channel's `ASlotFolder` objects sit at +0x1510.. of the IController subobject (inserts at +0x1518). Their slot 73
 is a lookup too: `slot<n>:effectType` → `VstEffectTypeValue` (UMenuValue/IntValue; IValue2 at +16, IOptionMenu at +72).

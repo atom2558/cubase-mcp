@@ -593,9 +593,11 @@ static std::vector<Tool> makeTools ()
 	              "Add a track",
 	              "Add an empty track at the end of the track list (one undo step). A group channel is created the way "
 	              "Cubase does it, in the folder that holds the other group channels (a new folder 'Gruppen' if there is none), "
-	              "and can be used as send destination right away. The result says how many undo steps it took (undo_steps: "
-	              "2 when the folder had to be created).",
-	              obj ({{"type", oneOf ({"midi", "instrument", "audio", "folder", "group"}, "default midi")},
+	              "and can be used as send destination right away. An FX channel (type fx) is created the way MixConsole "
+	              "does it, in Cubase's FX channel folder, without the Add Track dialog and without an effect: load one "
+	              "with set_insert and feed it with set_send. The result says how many undo steps it took (undo_steps: "
+	              "2 when the folder had to be created or a new FX channel was renamed).",
+	              obj ({{"type", oneOf ({"midi", "instrument", "audio", "folder", "group", "fx"}, "default midi")},
 	                    {"name", str ("Track name")}}),
 	              {false, false, false},
 	              [] (const json& a) { return checked (P::addTrack (a)); }});
