@@ -42,6 +42,7 @@ Generated from `tools/list` of cubase-mcp 0.6.0 by `scripts/gen_tool_docs.py`. D
 | [`set_channel_strip`](#set_channel_strip) | Gate, compressor, limiter ... of a channel | idempotent |
 | [`get_sends`](#get_sends) | Read a track's sends | read-only, idempotent |
 | [`set_send`](#set_send) | Route and level a send | idempotent |
+| [`set_sidechain`](#set_sidechain) | Feed a plug-in's side-chain | idempotent |
 | [`get_automation`](#get_automation) | Read automation | read-only, idempotent |
 | [`write_automation`](#write_automation) | Write automation | destructive |
 | [`get_markers`](#get_markers) | List markers and sections | read-only, idempotent |
@@ -287,7 +288,7 @@ kind effect (default): plug-ins that can be put into an insert slot, as "Categor
 
 **Read a track's insert effects**
 
-Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass; for instrument tracks also the loaded instrument.
+Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass, sidechain (active; when active its input and the tracks feeding it, see set_sidechain); for instrument tracks also the loaded instrument.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -349,7 +350,7 @@ Set parameters of the effect in an insert slot, by name or index, either as a va
 
 **Read a channel's EQ and dynamics**
 
-The channel strip of an audio, instrument or group track: the 4-band channel EQ (per band: on, type, freq_hz, gain_db, q, inverted; bypass) and the strip modules by kind (gate, compressor, tools, saturation, limiter) with the loaded module, the modules available for that slot, bypass and the module's parameters (as get_plugin_params; params: false leaves them out).
+The channel strip of an audio, instrument or group track: the 4-band channel EQ (per band: on, type, freq_hz, gain_db, q, inverted; bypass) and the strip modules by kind (gate, compressor, tools, saturation, limiter) with the loaded module, the modules available for that slot, bypass, sidechain (as get_inserts) and the module's parameters (as get_plugin_params; params: false leaves them out).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -417,6 +418,22 @@ Set send 1-8 of a track: destination (name of an FX channel or group track, null
 | `slot` | integer | yes | Send 1-8 |
 | `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 | `volume_db` | number or string |  | Send level in dB (at most +6) |
+
+## set_sidechain
+
+**Feed a plug-in's side-chain**
+
+Switch the side-chain input of an insert plug-in (slot) or of a channel-strip module (module: gate, compressor ...) on or off, and choose the tracks that feed it, e.g. a kick that ducks a bass through the bass's compressor. Each source feeds it through one of its sends (the one already going there, else the first free one), switched on at level_db (default 0 dB); sends of tracks no longer listed are cleared, and switching the side-chain off clears all sends that fed it. The source tracks still play through their own output as before. Fails for plug-ins without a side-chain input. get_inserts / get_channel_strip show the state (sidechain: active, input, sources). Not an undo step.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `active` | boolean |  | Side-chain input on (default: on when sources are given) |
+| `level_db` | number |  | Send level of the sources in dB (default 0, at most +6) |
+| `module` | string |  | Channel-strip module instead of an insert: gate, compressor, ... or its name |
+| `pre_fader` | boolean |  | Feed before the source's fader (the source's volume and mute do not change the side-chain level) |
+| `slot` | integer |  | Insert slot 1-16 of the plug-in |
+| `sources` | array of ['string', 'integer'] |  | Tracks that feed the side-chain; [] = none |
+| `track` | string or integer | yes | Track id from project_overview ("trk_..."), 1-based index, or exact track name |
 
 ## get_automation
 

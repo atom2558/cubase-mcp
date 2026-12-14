@@ -657,7 +657,8 @@ static std::vector<Tool> makeTools ()
 
 	t.push_back ({"get_inserts",
 	              "Read a track's insert effects",
-	              "Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass; for "
+	              "Occupied insert slots of a track's channel (audio, instrument, group): slot number, plug-in, bypass, "
+	              "sidechain (active; when active its input and the tracks feeding it, see set_sidechain); for "
 	              "instrument tracks also the loaded instrument.",
 	              obj ({{"track", kTrack}}, {"track"}),
 	              {true, false, true},
@@ -714,8 +715,8 @@ static std::vector<Tool> makeTools ()
 	              "Read a channel's EQ and dynamics",
 	              "The channel strip of an audio, instrument or group track: the 4-band channel EQ (per band: on, type, "
 	              "freq_hz, gain_db, q, inverted; bypass) and the strip modules by kind (gate, compressor, tools, "
-	              "saturation, limiter) with the loaded module, the modules available for that slot, bypass and the "
-	              "module's parameters (as get_plugin_params; params: false leaves them out).",
+	              "saturation, limiter) with the loaded module, the modules available for that slot, bypass, sidechain "
+	              "(as get_inserts) and the module's parameters (as get_plugin_params; params: false leaves them out).",
 	              obj ({{"track", kTrack}, {"params", boolean ("Include module parameters (default true)")}}, {"track"}),
 	              {true, false, true},
 	              [] (const json& a) { return checked (P::getChannelStrip (a)); }});
@@ -781,6 +782,31 @@ static std::vector<Tool> makeTools ()
 	                   {"track", "slot"}),
 	              {false, false, true},
 	              [] (const json& a) { return checked (P::setSend (a)); }});
+
+	t.push_back ({"set_sidechain",
+	              "Feed a plug-in's side-chain",
+	              "Switch the side-chain input of an insert plug-in (slot) or of a channel-strip module (module: gate, "
+	              "compressor ...) on or off, and choose the tracks that feed it, e.g. a kick that ducks a bass through "
+	              "the bass's compressor. Each source feeds it through one of its sends (the one already going there, "
+	              "else the first free one), switched on at level_db (default 0 dB); sends of tracks no longer listed are "
+	              "cleared, and switching the side-chain off clears all sends that fed it. The source tracks still play "
+	              "through their own output as before. Fails for plug-ins without "
+	              "a side-chain input. get_inserts / get_channel_strip show the state (sidechain: active, input, sources). "
+	              "Not an undo step.",
+	              obj ({{"track", kTrack},
+	                    {"slot", integer ("Insert slot 1-16 of the plug-in")},
+	                    {"module", str ("Channel-strip module instead of an insert: gate, compressor, ... or its name")},
+	                    {"active", boolean ("Side-chain input on (default: on when sources are given)")},
+	                    {"sources", {{"type", "array"}, {"items", kTrack}, {"description", "Tracks that feed the side-chain; [] = none"}}},
+	                    {"level_db", number ("Send level of the sources in dB (default 0, at most +6)")},
+	                    {"pre_fader", boolean ("Feed before the source's fader (the source's volume and mute do not change the side-chain level)")}},
+	                   {"track"}),
+	              {false, false, true},
+	              [] (const json& a) {
+		              if (a.contains ("slot") == a.contains ("module"))
+			              throw std::runtime_error ("give either 'slot' (insert) or 'module' (channel strip)");
+		              return checked (P::setSidechain (a));
+	              }});
 
 	// --- automation ------------------------------------------------------
 	t.push_back ({"get_automation",

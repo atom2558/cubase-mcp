@@ -33,6 +33,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `list_plugins`, `get_inserts`, `set_insert`, `set_instrument` | Insert effects and instruments: load, bypass, remove |
 | `get_plugin_params`, `set_plugin_params` | Read and set plug-in parameters (values or text such as `-12` dB or `On`) |
 | `get_sends`, `set_send` | Sends to group/FX channels: destination, level, pre/post, on/off |
+| `set_sidechain` | Feed a compressor's or gate's side-chain (insert or channel-strip module) from other tracks, e.g. kick ducks bass |
 | `get_automation`, `write_automation` | Read and write volume, pan and mute automation (read switched on) |
 | `get_markers`, `write_markers` | Markers and cycle markers (song sections) |
 | `edit_time` | Insert time, cut a section out, or clear it, across all tracks |

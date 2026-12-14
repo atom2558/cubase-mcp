@@ -90,6 +90,9 @@ void releaseEqUsers ();
 nlohmann::json setChannelStrip (const nlohmann::json& args);
 nlohmann::json getSends (const nlohmann::json& args);
 nlohmann::json setSend (const nlohmann::json& args);
+/** side-chain input of an insert plug-in (slot) or channel-strip module (module): switch it on or off and choose the
+ *  tracks that feed it (each through one of its sends) */
+nlohmann::json setSidechain (const nlohmann::json& args);
 nlohmann::json getAutomation (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json writeAutomation (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getMarkers (const TimeMap& tm);

@@ -2714,6 +2714,10 @@ json listPlugins (const json& args)
 	});
 }
 
+namespace {
+json sideChainState (Session& s, const json& args); // side-chain of an insert slot or strip module (below)
+}
+
 json getInserts (const json& args)
 {
 	return run ([&] {
@@ -2721,6 +2725,17 @@ json getInserts (const json& args)
 		Node* t = nullptr;
 		void* ctl = insertController (s, args, &t);
 		json out = {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}};
+		for (auto& j : out["inserts"])
+		{
+			json a = {{"track", args.value ("track", json ())}, {"slot", j["slot"]}};
+			try
+			{
+				j["sidechain"] = sideChainState (s, a);
+			}
+			catch (const std::exception&) // no side-chain switch in this slot
+			{
+			}
+		}
 		if (void* inst = lookupValue (ctl, "effectType", "VstEffectTypeValue"))
 			out["instrument"] = vcall<int32> (inst, MixSlot::GetValue) > 0 ? json (valueString (inst)) : json (nullptr);
 		return out;
@@ -3017,8 +3032,18 @@ json getChannelStrip (const json& args)
 		for (int n = 1; n <= kStripSlots; ++n)
 		{
 			auto choices = stripChoices (ctl, n);
-			if (!choices.empty ())
-				mods.push_back (stripModuleJson (ctl, n, choices, args.value ("params", true)));
+			if (choices.empty ())
+				continue;
+			json m = stripModuleJson (ctl, n, choices, args.value ("params", true));
+			if (!m["module"].is_null ())
+				try
+				{
+					m["sidechain"] = sideChainState (s, {{"track", args.value ("track", json ())}, {"module", m["module"]}});
+				}
+				catch (const std::exception&) // module without side-chain switch
+				{
+				}
+			mods.push_back (m);
 		}
 		json out = {{"track", Session::name (t->po)}, {"eq", eqJson (ctl)}, {"modules", mods}};
 		if (void* b = lookupValue (ctl, "strips:bypass", nullptr))
@@ -3306,6 +3331,209 @@ json setSend (const json& args)
 			if (void* pp = lookupValue (ctl, sendName (slot, "prePost"), nullptr))
 				editValue (pp, MixSlot::SetValue, (int32)(args["pre_fader"].get<bool> () ? 1 : 0));
 		return json {{"track", Session::name (t->po)}, {"send", sendJson (ctl, slot, bus)}};
+	});
+}
+
+//------------------------------------------------------------------------
+// Side-chain inputs of insert plug-ins and channel-strip modules
+//------------------------------------------------------------------------
+namespace {
+
+/** A plug-in that can listen to a side-chain: an insert slot or a channel-strip module of a track. */
+struct SideChain
+{
+	Node* t = nullptr;
+	void* ctl = nullptr;
+	const char* group = "inserts";
+	int slot = 0;
+	void* active = nullptr; // "<group>:slot<n>:activateSidechain", the plug-in window's side-chain button
+	std::string label;      // "Ins. 1" / "Strip 2", as Cubase names the input in routing menus
+};
+
+SideChain sideChainOf (Session& s, const json& args)
+{
+	SideChain sc;
+	sc.ctl = insertController (s, args, &sc.t);
+	if (args.contains ("module"))
+	{
+		std::vector<MenuEntry> choices;
+		sc.group = "strips";
+		sc.slot = stripSlotOf (sc.ctl, args["module"].get<std::string> (), choices);
+		sc.label = "Strip " + std::to_string (sc.slot);
+	}
+	else
+	{
+		sc.slot = slotArg (args);
+		sc.label = "Ins. " + std::to_string (sc.slot);
+	}
+	void* et = effectType (sc.ctl, sc.slot, sc.group);
+	if (!et || vcall<int32> (et, MixSlot::GetValue) <= 0)
+		throw std::runtime_error (std::string (sc.group == std::string ("strips") ? "no module loaded in that strip slot"
+		                                                                           : "no plug-in in insert slot ") +
+		                          (sc.group == std::string ("strips") ? "" : std::to_string (sc.slot)));
+	sc.active = lookupValue (sc.ctl, slotValue (sc.group, sc.slot, "activateSidechain"), nullptr);
+	if (!sc.active)
+		throw std::runtime_error ("this slot has no side-chain switch");
+	return sc;
+}
+
+bool sideChainActive (const SideChain& sc) { return vcall<int32> (sc.active, MixSlot::GetValue) != 0; }
+
+/** another channel's send 1 menu: routing menus list side-chain inputs of every channel but their own */
+void* viaMenu (Session& s, const SideChain& sc)
+{
+	for (auto t : s.tracks ())
+	{
+		if (t == sc.t || t->type == "output" || t->type == "input")
+			continue;
+		if (void* ctl = channelController (*t))
+			if (void* bus = lookupValue (ctl, sendName (1, "outputBus"), "VSTBusValue"))
+				return bus;
+	}
+	return nullptr;
+}
+
+/** The input's name in routing menus ("Music: Ins. 1 - Compressor [Mono]"); "" when the menus do not offer it
+ *  (side-chain off, or the plug-in has no side-chain input). */
+std::string sideChainInput (Session& s, const SideChain& sc, void* menuBus = nullptr)
+{
+	void* bus = menuBus ? menuBus : viaMenu (s, sc);
+	if (!bus)
+		return "";
+	std::string prefix = lower (Session::name (sc.t->po) + ": " + sc.label + " - ");
+	for (auto& e : menuEntries (bus))
+	{
+		size_t at = lower (e.name).find (prefix);
+		if (at != std::string::npos)
+			return e.name.substr (at);
+	}
+	return "";
+}
+
+struct Feed { Node* t; int send; };
+
+/** sends of other channels that go to the input */
+std::vector<Feed> sideChainFeeds (Session& s, const SideChain& sc, const std::string& input)
+{
+	std::vector<Feed> out;
+	if (input.empty ())
+		return out;
+	for (auto t : s.tracks ())
+	{
+		if (t == sc.t || t->type == "output" || t->type == "input")
+			continue;
+		void* ctl = channelController (*t);
+		for (int n = 1; ctl && n <= kMaxSends; ++n)
+			if (void* bus = lookupValue (ctl, sendName (n, "outputBus"), "VSTBusValue"))
+				if (vcall<int32> (bus, MixSlot::GetValue) != 0 && lower (valueString (bus)) == lower (input))
+					out.push_back ({t, n});
+	}
+	return out;
+}
+
+json sideChainJson (Session& s, const SideChain& sc)
+{
+	json j = {{"active", sideChainActive (sc)}};
+	if (!sideChainActive (sc))
+		return j;
+	std::string input = sideChainInput (s, sc);
+	j["input"] = input.empty () ? json (nullptr) : json (input);
+	json src = json::array ();
+	for (auto& f : sideChainFeeds (s, sc, input))
+	{
+		json one = {{"track", Session::name (f.t->po)}};
+		one.update (sendJson (channelController (*f.t), f.send, lookupValue (channelController (*f.t), sendName (f.send, "outputBus"), "VSTBusValue")));
+		one.erase ("destination");
+		src.push_back (one);
+	}
+	j["sources"] = src;
+	return j;
+}
+
+json sideChainState (Session& s, const json& args) { return sideChainJson (s, sideChainOf (s, args)); }
+
+} // namespace
+
+json setSidechain (const json& args)
+{
+	return run ([&] {
+		Session s;
+		SideChain sc = sideChainOf (s, args);
+		bool was = sideChainActive (sc);
+		bool want = args.contains ("active") ? args["active"].get<bool> () : (args.contains ("sources") ? true : was);
+		if (was && !want) // switched off: the sends that fed it are cleared, not left pointing at nothing
+		{
+			std::string old = sideChainInput (s, sc);
+			for (auto& f : sideChainFeeds (s, sc, old))
+				chooseBus (lookupValue (channelController (*f.t), sendName (f.send, "outputBus"), "VSTBusValue"), json (nullptr), "destination");
+		}
+		if (want != was)
+			editValue (sc.active, MixSlot::SetValue, (int32)(want ? 1 : 0));
+		std::string input;
+		if (want)
+		{
+			input = sideChainInput (s, sc);
+			if (input.empty () && viaMenu (s, sc))
+			{
+				if (!was)
+					editValue (sc.active, MixSlot::SetValue, (int32)0);
+				throw std::runtime_error ("'" + valueString (effectType (sc.ctl, sc.slot, sc.group)) + "' has no side-chain input");
+			}
+		}
+		if (args.contains ("sources"))
+		{
+			if (!want)
+				throw std::runtime_error ("sources need an active side-chain");
+			if (input.empty ())
+				throw std::runtime_error ("no other channel to feed the side-chain");
+			std::vector<Node*> wantSrc;
+			for (auto& id : args["sources"])
+			{
+				Node& t = s.track (id);
+				if (&t == sc.t)
+					throw std::runtime_error ("a track cannot feed its own side-chain");
+				wantSrc.push_back (&t);
+			}
+			double db = args.value ("level_db", 0.0);
+			if (db > 6.0)
+				throw std::runtime_error ("level_db: at most +6 dB");
+			auto feeds = sideChainFeeds (s, sc, input);
+			// sends that go there but whose track is no longer a source: cleared
+			for (auto& f : feeds)
+				if (std::find (wantSrc.begin (), wantSrc.end (), f.t) == wantSrc.end ())
+					chooseBus (lookupValue (channelController (*f.t), sendName (f.send, "outputBus"), "VSTBusValue"), json (nullptr), "destination");
+			for (Node* t : wantSrc)
+			{
+				void* ctl = channelController (*t);
+				if (!ctl)
+					throw std::runtime_error ("track '" + Session::name (t->po) + "' has no audio channel to send from");
+				int use = 0;
+				for (auto& f : feeds)
+					if (f.t == t)
+						use = f.send;
+				for (int n = 1; !use && n <= kMaxSends; ++n)
+					if (void* bus = lookupValue (ctl, sendName (n, "outputBus"), "VSTBusValue"))
+						if (vcall<int32> (bus, MixSlot::GetValue) == 0)
+							use = n;
+				if (!use)
+					throw std::runtime_error ("track '" + Session::name (t->po) + "' has no free send");
+				chooseBus (lookupValue (ctl, sendName (use, "outputBus"), "VSTBusValue"), json (input), "destination");
+				if (void* vol = lookupValue (ctl, sendName (use, "volume"), "VSTVolumeValue"))
+					editValue (vol, MixSlot::SetGain, db <= -120.0 ? 0.0f : (float)std::pow (10.0, db / 20.0));
+				if (void* on = lookupValue (ctl, sendName (use, "on"), nullptr))
+					editValue (on, MixSlot::SetValue, (int32)1);
+				if (args.contains ("pre_fader"))
+					if (void* pp = lookupValue (ctl, sendName (use, "prePost"), nullptr))
+						editValue (pp, MixSlot::SetValue, (int32)(args["pre_fader"].get<bool> () ? 1 : 0));
+			}
+		}
+		json out = {{"track", Session::name (sc.t->po)}, {"plugin", valueString (effectType (sc.ctl, sc.slot, sc.group))}};
+		if (args.contains ("module"))
+			out["module"] = args["module"];
+		else
+			out["slot"] = sc.slot;
+		out["sidechain"] = sideChainJson (s, sc);
+		return out;
 	});
 }
 

@@ -295,7 +295,13 @@ Names come from a table of global `const char*` (around static 0x104220150): `vo
   (`Stereo Out`, `Left`, `Right`, `Gruppe - <name>` …; only routings without feedback are offered) are chosen
   with `IValue2::setInt(tag)`, 0 = not connected. `outputGroupBus`, `outputFxBus`, `outputMixBus` and
   `outputSideChainBus` are filtered views of the same menu (`VSTBusFilteredValue`); side-chain inputs appear only
-  once a plug-in's side-chain input is activated (not done by cubase-mcp).
+  once a plug-in's side-chain input is activated (see below).
+* Side-chain: `inserts:slot<n>:activateSidechain` and `strips:slot<n>:activateSidechain` (Binding::Value, the
+  plug-in window's side-chain button; set through the edit protocol). Once on, every other channel's send and
+  output menus offer the input as `Side-Chain-Eingänge/<track>: Ins. <n> - <plug-in> [Mono]` (strip modules:
+  `<track>: Strip <n> - <module>`); a channel's own menus never list its own inputs. Cubase accepts the switch
+  for plug-ins without a side-chain bus too (DJ-Eq) but then offers no input, so cubase-mcp checks the menu of
+  another channel and switches back. Switching off leaves sends pointing at the input; cubase-mcp clears them.
 * `solo` reads 1 also on output (and input) buses while anything routed to them is soloed (implicit solo). Switching
   a bus's solo explicitly makes everything feeding it audible, so renders of single tracks (`tracks` in
   `export_mix`/`analyze_audio`, `compare_tracks`) solo only track channels, never buses, and put every solo button

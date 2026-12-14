@@ -234,6 +234,43 @@ def main():
             created.remove(t)
     step("routing", routing)
 
+    # --- side-chain: a loud low tone ducks the sine through the compressor's side-chain ------------
+    def sidechain():
+        d = os.path.dirname(wav)
+        low = os.path.join(d, "sine-100-loud.wav")
+        sine_wav(low, freq=100.0, amp=0.5)
+        K = PREFIX + "Key"
+        tool("import_audio", {"track_name": K, "files": [{"path": low, "pos": 1}]})
+        created.append(K)
+        tool("set_mixer", {"track": K, "output": None})  # heard only through the side-chain
+        tool("set_insert", {"track": A, "slot": 1, "plugin": "Compressor"})
+        tool("set_plugin_params", {"track": A, "slot": 1, "params": [{"index": 0, "value": "-20"}, {"index": 1, "value": "8"},
+                                                                        {"index": 7, "value": "Off"}]})
+        r = tool("set_sidechain", {"track": A, "slot": 1, "sources": [K]})
+        sc = r["sidechain"]
+        report(sc["active"] and sc.get("input") and [x["track"] for x in sc["sources"]] == [K], "set_sidechain: active, fed by the key track", json.dumps(sc))
+        got, _ = lufs()
+        report(got is not None and got < -29, "side-chain ducks the sine (compressor listens to the key)", f"{got} LUFS")
+        tool("set_sidechain", {"track": A, "slot": 1, "sources": []})
+        expect_lufs("side-chain without sources: no ducking", -20)
+        tool("set_sidechain", {"track": A, "slot": 1, "sources": [K]})
+        r = tool("set_sidechain", {"track": A, "slot": 1, "active": False})
+        sends = [s_ for s_ in tool("get_sends", {"track": K})["sends"] if s_.get("destination")]
+        report(not r["sidechain"]["active"] and not sends, "set_sidechain off clears the feeding sends", str(sends))
+        try:
+            tool("set_insert", {"track": A, "slot": 2, "plugin": "DJ-Eq"})
+            tool("set_sidechain", {"track": A, "slot": 2, "active": True})
+            report(False, "set_sidechain refuses a plug-in without side-chain input")
+        except ToolError as e:
+            report("no side-chain input" in str(e), "set_sidechain refuses a plug-in without side-chain input", str(e)[:100])
+        for slot in (2, 1):
+            tool("set_insert", {"track": A, "slot": slot, "plugin": None})
+        tool("set_mixer", {"track": K, "output": "Stereo Out"})
+        tool("update_track", {"track": K, "delete": True})
+        created.remove(K)
+        expect_lufs("side-chain test cleaned up", -20)
+    step("side-chain", sidechain)
+
     # --- inserts and plug-in parameters -----------------------------------------------------------
     def inserts():
         tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})
