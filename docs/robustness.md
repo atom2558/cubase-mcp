@@ -94,8 +94,9 @@ changed layout leads to "missing", not to a call into the wrong method.
 
 ## 8. Platforms
 
-Fingerprints are per architecture: the Intel slice of Cubase needs its own table (same generator, x86-64
-normalization). Windows needs an x64 back end for the scanner and resolver; table format and resolver logic stay.
+macOS: Apple silicon only. Intel Macs no longer matter in practice, so the plug-in is built for arm64 only and
+there is no x86-64 table (on an Intel Mac Cubase does not load the plug-in at all, so nothing is guessed there).
+Windows needs an x64 back end for the scanner and resolver; table format and resolver logic stay.
 
 ## 9. Status and next steps
 
@@ -108,5 +109,4 @@ constructors) count as one function.
 | Next | Content |
 |---|---|
 | Alternatives | the routes of §5, starting with parameter names via VST3 and groups via `CreateTracks` |
-| Intel slice | x86-64 normalization in generator and resolver |
 | — | Ask Steinberg for official access to the Project Plugin / project APIs |
