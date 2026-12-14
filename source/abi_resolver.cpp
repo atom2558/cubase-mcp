@@ -131,8 +131,37 @@ std::vector<uint32_t> normalize (const uint32_t* ws, int n)
 	return out;
 }
 
+/** Target of an adjustor thunk (this-pointer adjustment, then a tail branch), else nullptr.
+ *  Same rule as thunk_target in scripts/abi_scan.py. */
+const void* thunkTarget (const void* fn)
+{
+	uint32_t ws[5];
+	if (!readMem (fn, ws, sizeof (ws)))
+		return nullptr;
+	for (int k = 0; k < 5; ++k)
+	{
+		uint32_t w = ws[k];
+		if ((w & 0xfc000000) == 0x14000000) // b
+		{
+			if (k == 0)
+				return nullptr;
+			int64_t imm = w & 0x3ffffff;
+			if (imm & (1 << 25))
+				imm -= 1 << 26;
+			return (const uint8_t*)fn + 4 * k + 4 * imm;
+		}
+		bool adjust = ((w & 0x7f8003ff) == 0x51000000 || (w & 0x7f8003ff) == 0x11000000) && (w >> 31);
+		bool load = (w & 0xffc003ff) == 0xf9400010 || (w & 0xffe00c1f) == 0xf8400210 || w == 0x8b100000;
+		if (!adjust && !load)
+			return nullptr;
+	}
+	return nullptr;
+}
+
 std::vector<uint32_t> fingerprintAt (const void* fn, int maxLen)
 {
+	if (const void* t = thunkTarget (fn))
+		fn = t;
 	std::vector<uint32_t> ws (maxLen);
 	int n = maxLen;
 	while (n > 0 && !readMem (fn, ws.data (), n * 4))

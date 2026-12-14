@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 #include "introspect.h"
+#include "cubase_abi.h"
+#include "compat.h"
 #include "host_bridge.h"
 
 #include <cxxabi.h>
@@ -832,10 +834,19 @@ json command (const std::string& category, const std::string& name, bool checkOn
 		}
 		using Fn = int32_t (*) (void*, const char*, const char*);
 		void** vt = *(void***)am;
-		// IActionManager2 slot 7: dispatch(category, name)  -> 0 executed, 1 not executed, 4 failed
-		// IActionManager2 slot 8: isEnabled(category, name) -> 0 enabled, 1 disabled/unknown
-		auto fn = (Fn)vt[checkOnly ? 8 : 7];
-		int32_t res = fn (am, category.c_str (), name.c_str ());
+		int32_t res = 0;
+		try
+		{
+			// located by code like every Cubase internal (cubase_abi.h, ActionSlot)
+			auto fn = (Fn)vt[Abi::slotOf (am, checkOnly ? CubaseAbi::ActionSlot::IsDisabled : CubaseAbi::ActionSlot::Dispatch)];
+			res = fn (am, category.c_str (), name.c_str ());
+		}
+		catch (const std::exception& e)
+		{
+			am->release ();
+			r = json {{"error", e.what ()}};
+			return;
+		}
 		am->release ();
 		if (checkOnly)
 			r = json {{"category", category}, {"name", name}, {"enabled", res == 0}};
@@ -848,7 +859,10 @@ json command (const std::string& category, const std::string& name, bool checkOn
 json listCommands (const std::string& filter, int limit)
 {
 	const char* home = getenv ("HOME");
-	std::string path = std::string (home ? home : "") + "/Library/Preferences/Cubase 16/Key Commands.xml";
+	// preferences folder of the running Cubase ("Cubase 16", "Cubase 17" ...), not a fixed version
+	std::string major = Compat::build ().version.substr (0, Compat::build ().version.find ('.'));
+	std::string path = std::string (home ? home : "") + "/Library/Preferences/Cubase " + (major.empty () ? "16" : major) +
+	                   "/Key Commands.xml";
 	std::ifstream f (path);
 	if (!f)
 		return {{"error", "cannot read " + path}};

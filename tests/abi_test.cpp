@@ -33,6 +33,14 @@ struct FakeCode
 		used += words.size () + 8;
 		return text.data () + at;
 	}
+	/** sub x0, x0, #16; b fn  (non-virtual adjustor thunk, as in secondary vtables) */
+	const void* thunk (const void* fn)
+	{
+		size_t at = used;
+		const uint32_t* pc = text.data () + at + 1;
+		int64_t off = ((const uint32_t*)fn - pc);
+		return add ({0xd1004000u, 0x14000000u | ((uint32_t)off & 0x3ffffff)});
+	}
 	const void* filler (int k) { return add ({0x52800009u | ((uint32_t)(0x1234 + k) << 5), kRet}); } // mov w9, #k; ret
 };
 
@@ -236,6 +244,26 @@ int main ()
 		{
 		}
 		check ("data address decoded from the adrp/add found by pattern", (uint64_t)got == want);
+	}
+
+	{
+		// interface vtable: every entry is an adjustor thunk to the implementation
+		FakeCode code;
+		reset (code);
+		const char* kTrack = "N9Steinberg6ITrackE";
+		auto impl = vtableOf (code, kTrack);
+		std::vector<const void*> vt;
+		for (auto* f : impl)
+			vt.push_back (f ? code.thunk (f) : nullptr);
+		const Abi::Method channel {"ITrack::channel", 7};
+		int a = resolve (vt, channel, how);
+		check ("interface of thunks: ITrack::channel found through its thunk, exact", a == 7 && how == "exact",
+		       std::to_string (a) + " " + how);
+		vt.insert (vt.begin () + 2, code.thunk (code.filler (3000))); // the interface gained a method
+		reset (code);
+		a = resolve (vt, channel, how);
+		check ("interface gained a method before it: ITrack::channel found at 8", a == 8 && how == "moved",
+		       std::to_string (a) + " " + how);
 	}
 
 	printf ("\n%d failure(s)\n", failures);

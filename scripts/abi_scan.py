@@ -125,6 +125,15 @@ class Image:
     def name_of_ti(self):
         return {v: k for k, v in self.names().items()}
 
+    def offsets_of(self, ti, base_ti, at=0, seen=None):
+        """Offsets of every (non-virtual) base_ti subobject in class ti."""
+        if ti == base_ti:
+            return {at}
+        out = set()
+        for b, o in self.bases(ti):
+            out |= self.offsets_of(b, base_ti, at + o)
+        return out
+
     def derives(self, ti, base_ti):
         seen, todo = set(), [ti]
         while todo:
@@ -181,8 +190,26 @@ class Image:
     def fingerprint(self, fn, maxlen=48):
         """Normalized instruction words of a function (up to the first ret or maxlen): PC-relative and call
         immediates masked, so the same code at another address (or calling moved code) matches.
-        Returns (values, masks) tuples."""
-        return fingerprint_words(self.words(fn, maxlen))
+        Adjustor thunks are followed to the function they call. Returns (values, masks) tuples."""
+        t = thunk_target(self.words(fn, 5), fn)
+        return fingerprint_words(self.words(t if t else fn, maxlen))
+
+
+def thunk_target(ws, fn):
+    """Target of an adjustor thunk (this-pointer adjustment, then a tail branch), else None.
+    Non-virtual: sub/add x0, x0, #n; b f.  Virtual: ldr x16, [x0]; ldur x16, [x16, #-n]; add x0, x0, x16; b f."""
+    for k, w in enumerate(ws[:5]):
+        if (w & 0xfc000000) == 0x14000000:  # b (not bl)
+            if k == 0:
+                return None
+            imm = w & 0x3ffffff
+            imm -= (1 << 26) if imm & (1 << 25) else 0
+            return fn + 4 * k + 4 * imm
+        adjust = ((w & 0x7f8003ff) == 0x51000000 or (w & 0x7f8003ff) == 0x11000000) and (w >> 31)  # sub/add x0, x0, #
+        load = (w & 0xffc003ff) == 0xf9400010 or (w & 0xffe00c1f) == 0xf8400210 or w == 0x8b100000
+        if not (adjust or load):
+            return None
+    return None
 
 
 def fingerprint_words(ws):

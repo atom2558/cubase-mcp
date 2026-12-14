@@ -42,6 +42,50 @@ METHODS = [
     ("UMenuValue::populateMenu", "N9Steinberg10UMenuValueE", 106),
     ("UMenuValue::updateRange", "N9Steinberg10UMenuValueE", 111),
     ("UCommandMenuItem::tag", "N9Steinberg16UCommandMenuItemE", 34),
+    # IID'd Steinberg interfaces (called through interface pointers: secondary vtables, adjustor thunks)
+    ("IProjectInformation::projectCount", "N9Steinberg19IProjectInformationE", 3),
+    ("IProjectInformation::projectAt", "N9Steinberg19IProjectInformationE", 4),
+    ("IProjectInformation::activeProject", "N9Steinberg19IProjectInformationE", 5),
+    ("IProject4::editContext", "N9Steinberg9IProject4E", 16),
+    ("IProject4::createTrack", "N9Steinberg9IProject4E", 17),
+    ("IProjectObject2::name", "N9Steinberg15IProjectObject2E", 10),
+    ("IProjectObject2::setName", "N9Steinberg15IProjectObject2E", 11),
+    ("IProjectObject2::start", "N9Steinberg15IProjectObject2E", 20),
+    ("IProjectObject2::setStart", "N9Steinberg15IProjectObject2E", 21),
+    ("IProjectObject2::length", "N9Steinberg15IProjectObject2E", 22),
+    ("IProjectObject2::end", "N9Steinberg15IProjectObject2E", 24),
+    ("IProjectObject2::setEnd", "N9Steinberg15IProjectObject2E", 25),
+    ("IProjectObject2::children", "N9Steinberg15IProjectObject2E", 28),
+    ("IProjectIterator::next", "N9Steinberg16IProjectIteratorE", 3),
+    ("IProjectIterator::first", "N9Steinberg16IProjectIteratorE", 5),
+    ("IProjectEdit::commit", "N9Steinberg12IProjectEditE", 4),
+    ("IProjectEdit::insert", "N9Steinberg12IProjectEditE", 5),
+    ("IProjectEdit::remove", "N9Steinberg12IProjectEditE", 6),
+    ("IProjectEdit::insertTime", "N9Steinberg12IProjectEditE", 11),
+    ("IProjectEdit::deleteTime", "N9Steinberg12IProjectEditE", 12),
+    ("IMidiEvent::channel", "N9Steinberg10IMidiEventE", 4),
+    ("IMidiEvent::setChannel", "N9Steinberg10IMidiEventE", 5),
+    ("IMidiEvent::pitch", "N9Steinberg10IMidiEventE", 6),
+    ("IMidiEvent::setPitch", "N9Steinberg10IMidiEventE", 7),
+    ("IMidiEvent::velocity", "N9Steinberg10IMidiEventE", 8),
+    ("IMidiEvent::setVelocity", "N9Steinberg10IMidiEventE", 9),
+    ("IMidiPart::initContent", "N9Steinberg9IMidiPartE", 7),
+    ("ITrack::automation", "N9Steinberg6ITrackE", 6),
+    ("ITrack::channel", "N9Steinberg6ITrackE", 7),
+    ("IAutomation::trackFor", "N9Steinberg11IAutomationE", 4),
+    ("IAutomation::setRead", "N9Steinberg11IAutomationE", 9),
+    ("IAutomation::isRead", "N9Steinberg11IAutomationE", 10),
+    ("ICurvePoint::getValue", "N9Steinberg11ICurvePointE", 7),
+    ("ICurvePoint::setValue", "N9Steinberg11ICurvePointE", 8),
+    ("IController::lookup", "N9Steinberg11IControllerE", 4),
+    ("IValue2::getString", "N9Steinberg7IValue2E", 3),
+    ("IValue2::setInt", "N9Steinberg7IValue2E", 6),
+    ("IValue2::fromString", "N9Steinberg7IValue2E", 18),
+    ("IOptionMenu::menu", "N9Steinberg11IOptionMenuE", 5),
+    ("IMenu::itemAt", "N9Steinberg5IMenuE", 9),
+    ("IMenuItem::title", "N9Steinberg9IMenuItemE", 4),
+    ("IActionManager2::dispatch", "N9Steinberg15IActionManager2E", 7),
+    ("IActionManager2::isDisabled", "N9Steinberg15IActionManager2E", 8),
 ]
 
 FUNCTIONS = [
@@ -182,8 +226,18 @@ def main(path):
         bti = img.typeinfo(base)
         if not bti:
             sys.exit(f"no typeinfo for {base}")
-        subs = [ti for ti in img.vtables() if img.vtable(ti) and img.derives(ti, bti)]
-        vts = [img.vtable(ti) for ti in subs]
+        # the base's vtable in every derived class: primary (offset 0) or secondary (interfaces)
+        vts = []
+        for ti in img.vtables():
+            if img.derives(ti, bti):
+                for o in img.offsets_of(ti, bti):
+                    vt = img.vtable(ti, -o)
+                    if vt:
+                        vts.append(vt)
+        # abstract classes (pure virtual slots end the count early) are never instantiated: skip them
+        vts = [vt for vt in sorted(set(vts)) if img.slot_count(vt) > max(wanted)]
+        if not vts:
+            sys.exit(f"no vtables implementing {base}")
         counts = {vt: img.slot_count(vt) for vt in vts}
         fps_cache = {}
 
@@ -194,7 +248,8 @@ def main(path):
                 fps_cache[key] = img.fingerprint(f)[0] if f else None
             return fps_cache[key]
 
-        nbase = img.slot_count(img.vtable(bti))
+        own = img.vtable(bti)
+        nbase = img.slot_count(own) if own and img.slot_count(own) > max(wanted) else min(counts.values())
         lo = max(0, min(wanted) - ANCHOR_RANGE)
         hi = min(nbase, max(wanted) + ANCHOR_RANGE + 1)
         for k in range(lo, hi):

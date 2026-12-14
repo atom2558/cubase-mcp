@@ -20,7 +20,7 @@ It **recognizes the code it needs** in whatever Cubase build is running:
 | Non-virtual functions, data addresses | FolderGroup createTrack, MMacroCommand ctor, command registration, AddTrack undo-name resource | 5 + 1 | found by code pattern anywhere in `__text`, must match exactly once (§3) |
 | Primary vtable slots of internal classes | Binding::Value 29/30/36/37/50–52, VSTVolumeValue 116/118/120/121, UMenuValue 106/111, UCommandMenuItem 34 | 14 | found per object by fingerprint, shifts followed via anchors (§2) |
 | Raw field offsets | plug-in parameter title/units (+0x90/+0xa8), MMacroCommand size | 3 | plausibility-checked; to be replaced (§5) |
-| Slots of IID'd Steinberg interfaces | IProjectEdit, IProjectObject2, IMidiEvent, ITrack, IAutomation, IController, IValue2 | ~45 | fixed; Steinberg versions interfaces by IID, old IIDs keep their layout |
+| Slots of IID'd Steinberg interfaces | IProjectEdit, IProjectObject2, IMidiEvent, ITrack, IAutomation, IController, IValue2, IActionManager2 | 41 | located by code like class methods: fingerprints over the secondary vtables of every implementing class, adjustor thunks followed to the implementation |
 | RTTI class names, controller value names, IIDs/CIDs | MFolderTrack, `volume`, `readEnable`, PProjectEdit … | ~55 | fixed; very stable |
 | Behaviour | performEdit needed for audio, readEnable = R button, folder-group creation path | — | only a render check shows it (§6) |
 
@@ -108,7 +108,6 @@ constructors) count as one function.
 | Next | Content |
 |---|---|
 | Live suite | `tests/live_test.py` as described in §6 |
-| Interface slots | fingerprint the IID'd interface vtables too, so even those are confirmed, not assumed |
 | Alternatives | the routes of §5, starting with parameter names via VST3 and groups via `CreateTracks` |
 | Intel slice | x86-64 normalization in generator and resolver |
 | — | Ask Steinberg for official access to the Project Plugin / project APIs |

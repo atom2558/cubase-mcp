@@ -1,4 +1,5 @@
-// Every Cubase internal that cubase-mcp depends on: vtable slots, static addresses, field offsets.
+// Every Cubase internal that cubase-mcp depends on: vtable slots, field offsets (functions and data are
+// looked up by id in abi_fingerprints.inc).
 // Worked out for Cubase Pro 16.0.5.174, macOS arm64 (docs/internals.md). Nothing else in the code may hard-code
 // such a number. Each group names its stability tier (docs/robustness.md, section 1); compat.cpp lists which
 // features depend on which group and gates them on builds that are not verified.
@@ -12,32 +13,54 @@
 namespace CubaseAbi {
 
 //------------------------------------------------------------------------
-// Tier "interface": slots of Steinberg COM-style interfaces with an IID.
-// Steinberg versions these by IID (IProject4 ...), so their layout is expected to survive updates.
+// Slots of Steinberg COM-style interfaces with an IID. Like every Abi::Method they are confirmed by their
+// code in the running Cubase (adjustor thunks followed) before they are called; the numbers are the
+// analysed build's and only a starting point.
 //------------------------------------------------------------------------
 namespace Slot {
 // IProjectInformation
-constexpr int ProjectCount = 3, ProjectAt = 4 /* (int index) */, ActiveProject = 5;
+constexpr Abi::Method ProjectCount {"IProjectInformation::projectCount", 3};
+constexpr Abi::Method ProjectAt {"IProjectInformation::projectAt", 4}; // (int index)
+constexpr Abi::Method ActiveProject {"IProjectInformation::activeProject", 5};
 // IProject4
-constexpr int EditContext = 16, CreateTrack = 17;
-// IProjectObject(2)
-constexpr int Name = 10, SetName = 11, Children = 28;
-constexpr int Start = 20, SetStart = 21, Length = 22, End = 24, SetEnd = 25;
+constexpr Abi::Method EditContext {"IProject4::editContext", 16};
+constexpr Abi::Method CreateTrack {"IProject4::createTrack", 17};
+// IProjectObject2
+constexpr Abi::Method Name {"IProjectObject2::name", 10};
+constexpr Abi::Method SetName {"IProjectObject2::setName", 11};
+constexpr Abi::Method Start {"IProjectObject2::start", 20};
+constexpr Abi::Method SetStart {"IProjectObject2::setStart", 21};
+constexpr Abi::Method Length {"IProjectObject2::length", 22};
+constexpr Abi::Method End {"IProjectObject2::end", 24};
+constexpr Abi::Method SetEnd {"IProjectObject2::setEnd", 25};
+constexpr Abi::Method Children {"IProjectObject2::children", 28};
 // IProjectIterator
-constexpr int Next = 3, First = 5;
+constexpr Abi::Method Next {"IProjectIterator::next", 3};
+constexpr Abi::Method First {"IProjectIterator::first", 5};
 // IProjectEdit
-constexpr int Commit = 4, Insert = 5, Remove = 6, InsertTime = 11, DeleteTime = 12;
+constexpr Abi::Method Commit {"IProjectEdit::commit", 4};
+constexpr Abi::Method Insert {"IProjectEdit::insert", 5};
+constexpr Abi::Method Remove {"IProjectEdit::remove", 6};
+constexpr Abi::Method InsertTime {"IProjectEdit::insertTime", 11};
+constexpr Abi::Method DeleteTime {"IProjectEdit::deleteTime", 12};
 // IMidiEvent
-constexpr int Channel = 4, SetChannel = 5, Pitch = 6, SetPitch = 7, Velocity = 8, SetVelocity = 9;
+constexpr Abi::Method Channel {"IMidiEvent::channel", 4};
+constexpr Abi::Method SetChannel {"IMidiEvent::setChannel", 5};
+constexpr Abi::Method Pitch {"IMidiEvent::pitch", 6};
+constexpr Abi::Method SetPitch {"IMidiEvent::setPitch", 7};
+constexpr Abi::Method Velocity {"IMidiEvent::velocity", 8};
+constexpr Abi::Method SetVelocity {"IMidiEvent::setVelocity", 9};
 // IMidiPart
-constexpr int InitContent = 7;
+constexpr Abi::Method InitContent {"IMidiPart::initContent", 7};
 } // namespace Slot
 
 namespace AutoSlot {
-constexpr int Automation = 6;           // ITrack -> IAutomation
-constexpr int TrackFor = 4;             // IAutomation: (int kind, int create) -> IAutomationTrack
-constexpr int SetRead = 9, IsRead = 10; // IAutomation
-constexpr int GetValue = 7, SetValue = 8; // ICurvePoint: normalized double
+constexpr Abi::Method Automation {"ITrack::automation", 6};      // -> IAutomation
+constexpr Abi::Method TrackFor {"IAutomation::trackFor", 4};      // (int kind, int create) -> IAutomationTrack
+constexpr Abi::Method SetRead {"IAutomation::setRead", 9};
+constexpr Abi::Method IsRead {"IAutomation::isRead", 10};
+constexpr Abi::Method GetValue {"ICurvePoint::getValue", 7};      // normalized double
+constexpr Abi::Method SetValue {"ICurvePoint::setValue", 8};
 // tier "class": VSTVolumeValue (float)
 constexpr Abi::Method DbToPosition {"VSTVolumeValue::dbToPosition", 120};
 constexpr Abi::Method PositionToDb {"VSTVolumeValue::positionToDb", 121};
@@ -50,9 +73,9 @@ constexpr Abi::Method PositionToDb {"VSTVolumeValue::positionToDb", 121};
 //------------------------------------------------------------------------
 namespace MixSlot {
 // ITrack
-constexpr int Channel = 7;
+constexpr Abi::Method Channel {"ITrack::channel", 7};
 // IController
-constexpr int Lookup = 4; // (const char* name) -> Binding::Value* (owned by the channel)
+constexpr Abi::Method Lookup {"IController::lookup", 4}; // (const char* name) -> Binding::Value* (owned by the channel)
 // Binding::Value (primary vtable)
 constexpr Abi::Method SetValue {"Binding::Value::setValue", 29};
 constexpr Abi::Method GetValue {"Binding::Value::getValue", 30};
@@ -69,18 +92,27 @@ constexpr Abi::Method SetGain {"VSTVolumeValue::setGain", 118};
 
 namespace FxSlot {
 // IValue2 (subobject of Binding values)
-constexpr int GetString = 3, SetInt = 6, FromString = 18;
+constexpr Abi::Method GetString {"IValue2::getString", 3};
+constexpr Abi::Method SetInt {"IValue2::setInt", 6}; // set + performEdit
+constexpr Abi::Method FromString {"IValue2::fromString", 18};
 // UMenuValue (primary vtable; base of VstEffectTypeValue and VSTBusValue)
 constexpr Abi::Method PopulateMenu {"UMenuValue::populateMenu", 106};
 constexpr Abi::Method UpdateRange {"UMenuValue::updateRange", 111};
 // IOptionMenu
-constexpr int Menu = 5;
+constexpr Abi::Method Menu {"IOptionMenu::menu", 5};
 // IMenu / IMenuItem
-constexpr int ItemAt = 9, Title = 4;
+constexpr Abi::Method ItemAt {"IMenu::itemAt", 9};
+constexpr Abi::Method Title {"IMenuItem::title", 4};
 // UCommandMenuItem (primary): the item's value tag
 constexpr Abi::Method Tag {"UCommandMenuItem::tag", 34};
 constexpr int MaxInsertSlots = 16;
 } // namespace FxSlot
+
+// IActionManager2 (GCommandManager): Cubase key commands
+namespace ActionSlot {
+constexpr Abi::Method Dispatch {"IActionManager2::dispatch", 7};     // (category, name) -> 0 executed, 1 not, 4 failed
+constexpr Abi::Method IsDisabled {"IActionManager2::isDisabled", 8}; // (category, name) -> 0 available
+} // namespace ActionSlot
 
 //------------------------------------------------------------------------
 // Tier "offset": raw field offsets. No accessor exists in VstParamValue's vtables (checked: its
