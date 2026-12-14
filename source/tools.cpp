@@ -838,6 +838,7 @@ static std::vector<Tool> makeTools ()
 	              [] (const json&) {
 		              json r = {{"version", CUBASE_MCP_VERSION_STR}, {"connected", HostBridge::instance ().hasHost ()}, {"debug_tools", debugEnabled ()}};
 		              r.update (Compat::report ());
+		              r["parameter_names"] = ProjectApi::parameterNameSources ();
 		              return r;
 	              }});
 

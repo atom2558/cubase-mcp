@@ -260,6 +260,9 @@ def main():
         print(f"     {k}: {json.dumps(internals[k])}")
     report(len(internals) >= 40, "internals resolved by the run", f"{len(internals)}")
     report(not states.get("missing"), "every internal located (none missing)", ", ".join(states.get("missing", [])))
+    names = tool("cubase_status").get("parameter_names", {})
+    report(names.get("plugin_vst3", 0) > 0 and not names.get("cubase_copy") and not names.get("none"),
+           "parameter names read from the plug-in (VST3 getParameterInfo)", json.dumps(names))
 
 
 def cleanup():

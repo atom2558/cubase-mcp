@@ -115,8 +115,9 @@ constexpr Abi::Method IsDisabled {"IActionManager2::isDisabled", 8}; // (categor
 } // namespace ActionSlot
 
 //------------------------------------------------------------------------
-// Tier "offset": raw field offsets. No accessor exists in VstParamValue's vtables (checked: its
-// IVstParamValue interface has two methods, none returns the title). Read only with plausibility checks.
+// Tier "offset": raw field offsets, read only with plausibility checks. Parameter names come from the
+// plug-in's IEditController (fields found by code: Abi::field); ParamTitle/ParamUnits are Cubase's copy
+// of the same ParameterInfo, used only when that route is unavailable.
 //------------------------------------------------------------------------
 namespace Offset {
 constexpr size_t ParamTitle = 0x90; // VstParamValue: Steinberg::String title

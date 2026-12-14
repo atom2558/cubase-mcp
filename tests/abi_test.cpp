@@ -266,6 +266,46 @@ int main ()
 		       std::to_string (a) + " " + how);
 	}
 
+	{
+		// field offsets read from code: the layout changed (0x5b0 -> 0x5c0, 0x28 -> 0x30); the controller helper
+		// is found through the call in the parameter loop, not by its (ambiguous) shape
+		FakeCode code;
+		auto fpOf = [] (const char* id) {
+			const CodePattern* p = pattern (id);
+			return std::make_pair (p, std::vector<uint32_t> (kFpData + p->first + 1, kFpData + p->first + 1 + kFpData[p->first]));
+		};
+		auto [loopP, loop] = fpOf ("PlugIn::parameterHost");
+		auto [helpP, helper] = fpOf ("ParameterHost::editController");
+		auto setImm12 = [] (uint32_t& w, uint32_t bytes) { w |= ((bytes >> (w >> 30)) & 0xfff) << 10; }; // ldr/str
+		auto decoy = helper;
+		setImm12 (decoy[helpP->before], 0x10);
+		code.add (decoy); // same shape, other offset: must not be taken
+		auto h = helper;
+		setImm12 (h[helpP->before], 0x30);
+		const uint32_t* hAt = (const uint32_t*)code.add (h);
+		code.filler (7);
+		auto l = loop;
+		setImm12 (l[loopP->before], 0x5c0);
+		const uint32_t* lAt = (const uint32_t*)(code.text.data () + code.used);
+		int64_t rel = hAt - (lAt + 7);
+		l[7] = 0x94000000u | ((uint32_t)rel & 0x3ffffff); // bl helper
+		code.add (l);
+		reset (code);
+		size_t host = 0, ctl = 0;
+		std::string err;
+		try
+		{
+			host = Abi::field ("PlugIn::parameterHost");
+			ctl = Abi::field ("ParameterHost::editController");
+		}
+		catch (const std::exception& e)
+		{
+			err = e.what ();
+		}
+		check ("field offsets decoded from the code after a layout change (0x5c0, 0x30 through the call)",
+		       host == 0x5c0 && ctl == 0x30, std::to_string (host) + " " + std::to_string (ctl) + " " + err);
+	}
+
 	printf ("\n%d failure(s)\n", failures);
 	return failures ? 1 : 0;
 }

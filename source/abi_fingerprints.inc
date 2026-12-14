@@ -5290,7 +5290,18 @@ static const uint32_t kFpData[] = {
     0xd63f0100, 0xf9401800, 0xa9417bfd, 0xa8c24ff4, 0xd65f03c0, 0x00000009, 0xa9be4ff4, 0xa9017bfd,
     0x910043fd, 0xaa0003f3, 0xf9400400, 0xb4000000, 0xa9417bfd, 0xa8c24ff4, 0xd65f03c0, 0x0000000e,
     0xb4000015, 0xf9400008, 0xf9400508, 0xd63f0100, 0xf9406661, 0xaa1503e0, 0x94000000, 0x14000000,
-    0xb9402bf3, 0x14000000, 0xaa0003f6, 0xf9400275, 0x90000000, 0x91000000,
+    0xb9402bf3, 0x14000000, 0xaa0003f6, 0xf9400275, 0x90000000, 0x91000000, 0x0000001c, 0xa9bc5ff8,
+    0xa90157f6, 0xa9024ff4, 0xa9037bfd, 0x9100c3fd, 0xaa0403f7, 0xaa0303f6, 0xaa0203f4, 0xaa0103f5,
+    0xaa0003f3, 0x2f00e400, 0x1e2e1001, 0x2f00e402, 0x94000000, 0x90000008, 0x91000108, 0xf9000008,
+    0x91000109, 0x9100010a, 0xa9012809, 0x91000109, 0x9100010a, 0xa9042809, 0x91000109, 0x91000108,
+    0xa906a009, 0xf9000015, 0x91022000, 0x00000026, 0xa9bc5ff8, 0xa90157f6, 0xa9024ff4, 0xa9037bfd,
+    0x9100c3fd, 0xaa0403f7, 0xaa0303f6, 0xaa0203f4, 0xaa0103f5, 0xaa0003f3, 0x2f00e400, 0x1e2e1001,
+    0x2f00e402, 0x94000000, 0x90000008, 0x91000108, 0xf9000008, 0x91000109, 0x9100010a, 0xa9012809,
+    0x91000109, 0x9100010a, 0xa9042809, 0x91000109, 0x91000108, 0xa906a009, 0xf9004015, 0x91022000,
+    0x94000000, 0x90000018, 0x91000318, 0xf9004678, 0x91028260, 0x94000000, 0xf9005278, 0xb9431288,
+    0x29002277, 0xb900c67f, 0x00000008, 0x9100c3e0, 0x52806301, 0x94000000, 0xb90343f6, 0xf9400280,
+    0x9100c3e2, 0xaa1703e1, 0x94000000, 0x0000000b, 0xf9400000, 0xb4000000, 0xa9bf7bfd, 0x910003fd,
+    0xf9400008, 0xf9402508, 0xd63f0100, 0x7100001f, 0x1a9f17e0, 0xa8c17bfd, 0xd65f03c0,
 };
 static const SlotFingerprints kSlotFps[] = {
     {"N9Steinberg7Binding5ValueE", 5, true, 0, 145},
@@ -5700,10 +5711,20 @@ static const CodePattern kPatterns[] = {
     {"projectOf(MTrackEvent)", 0x1008a7f14, 0, 0, 42244},
     {"ResourceString::get", 0x103212ebc, 0, 0, 42269},
     {"AddTrack undo name", 0x10171d7b0, 1, 12, 42279},
+    {"VstParamValue::plugin", 0x101f1b4c4, 2, 26, 42294},
+    {"VstParamValue::index", 0x101f1b4c4, 2, 36, 42323},
+    {"PlugIn::parameterHost", 0x101ec6384, 2, 4, 42362},
+    {"ParameterHost::editController", 0x101f0746c, 2, 0, 42371},
+};
+static const PatternVia kPatternVias[] = {
+    {"ParameterHost::editController", "PlugIn::parameterHost", 7},
 };
 static const PatternRef kPatternRefs[] = {
     {"MMacroCommand::MMacroCommand", 7, 0, "N9Steinberg13MMacroCommandE"},
     {"FolderGroup::Services::createTrack", 30, 1, "MTrackList"},
     {"FolderGroup::Services::createTrack", 49, 1, "AddTrack"},
+    {"VstParamValue::plugin", 14, 0, "N9Steinberg13VstParamValueE"},
+    {"VstParamValue::index", 14, 0, "N9Steinberg13VstParamValueE"},
+    {"VstParamValue::index", 29, 0, "N9Steinberg7FStringE"},
 };
-/* 340 slot entries (323 anchors), 6 patterns, 42294 words */
+/* 340 slot entries (323 anchors), 10 patterns, 42383 words */

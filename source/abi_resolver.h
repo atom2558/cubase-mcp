@@ -26,6 +26,15 @@ void* function (const char* id);
 /** Address loaded by the adrp/add pair of a data-reference pattern. Throws when not found exactly once. */
 void* dataRef (const char* id);
 
+/** Offset of a field in an internal object, read from the instruction that uses it. Throws when not found. */
+size_t field (const char* id);
+
+/** obj looks like a live C++/COM object: readable, aligned, its first `slots` vtable entries point into code. */
+bool plausibleObject (const void* obj, int slots);
+
+/** Read memory without faulting (false when unreadable). */
+bool read (const void* p, void* out, size_t n);
+
 /** How every dependency resolved so far was found (for cubase_status). */
 nlohmann::json report ();
 

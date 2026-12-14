@@ -6,8 +6,10 @@
 #include "abi_resolver.h"
 
 #include "pluginterfaces/base/funknown.h"
+#include "pluginterfaces/vst/ivsteditcontroller.h"
 
 #include <algorithm>
+#include <atomic>
 #include <mach-o/dyld.h>
 #include <cmath>
 #include <cstdio>
@@ -1890,6 +1892,53 @@ std::string paramString (void* v, size_t off)
 	return readU16 (p, len);
 }
 
+std::atomic<int> gNamesVst3 {0}, gNamesCubaseCopy {0}, gNamesNone {0};
+
+/** The plug-in's own IEditController behind a VstParamValue (official VST3 interface), or nullptr.
+ *  Path, every offset read from Cubase's code (abi_fingerprints.inc, fields): VstParamValue -> plug-in
+ *  -> parameter host -> IEditController; confirmed with queryInterface before anything else is called. */
+Steinberg::Vst::IEditController* editControllerOf (void* v, int32& index)
+{
+	auto ptrAt = [] (const void* base, size_t off) -> void* {
+		void* p = nullptr;
+		return base && Abi::read ((const char*)base + off, &p, sizeof (p)) ? p : nullptr;
+	};
+	void* plugin = ptrAt (v, Abi::field ("VstParamValue::plugin"));
+	void* host = Abi::plausibleObject (plugin, 3) ? ptrAt (plugin, Abi::field ("PlugIn::parameterHost")) : nullptr;
+	auto* ctl = (Steinberg::FUnknown*)(host ? ptrAt (host, Abi::field ("ParameterHost::editController")) : nullptr);
+	if (!Abi::plausibleObject (ctl, 10) ||
+	    !Abi::read ((const char*)v + Abi::field ("VstParamValue::index"), &index, sizeof (index)) || index < 0)
+		return nullptr;
+	// IEditController's IID (pluginterfaces/vst/ivsteditcontroller.h), local so the test host needs no SDK sources
+	static const Steinberg::TUID kEditControllerIID = INLINE_UID (0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E);
+	Steinberg::Vst::IEditController* ec = nullptr;
+	if (ctl->queryInterface (kEditControllerIID, (void**)&ec) != Steinberg::kResultOk || !ec)
+		return nullptr;
+	ec->release (); // owned by the plug-in instance, which outlives this call
+	return ec;
+}
+
+/** Name and units from the plug-in itself (IEditController::getParameterInfo). */
+bool vst3ParamInfo (void* v, std::string& title, std::string& units)
+{
+	int32 index = -1;
+	auto* ec = editControllerOf (v, index);
+	if (!ec || index >= ec->getParameterCount ())
+		return false;
+	Steinberg::Vst::ParameterInfo info {};
+	if (ec->getParameterInfo (index, info) != Steinberg::kResultOk)
+		return false;
+	auto str = [] (const Steinberg::Vst::String128 s) {
+		size_t n = 0;
+		while (n < 128 && s[n])
+			++n;
+		return readU16 ((const char16_t*)s, (uint32_t)n);
+	};
+	title = str (info.title);
+	units = str (info.units);
+	return !title.empty ();
+}
+
 struct Param { int index; void* value; std::string title, units; };
 
 std::vector<Param> paramsOf (void* ctl, int slot)
@@ -1902,7 +1951,19 @@ std::vector<Param> paramsOf (void* ctl, int slot)
 			break;
 		if (Introspect::className (v) != "Steinberg::VstParamValue")
 			continue;
-		out.push_back ({i, v, paramString (v, Offset::ParamTitle), paramString (v, Offset::ParamUnits)});
+		Param p {i, v};
+		bool viaVst3 = false;
+		try
+		{
+			viaVst3 = vst3ParamInfo (v, p.title, p.units);
+		}
+		catch (const std::exception&) // a field not found in this build: use Cubase's own copy below
+		{
+		}
+		if (!viaVst3) // alternative: the copy Cubase made from the same ParameterInfo (raw offsets, checked)
+			p.title = paramString (v, Offset::ParamTitle), p.units = paramString (v, Offset::ParamUnits);
+		(viaVst3 ? gNamesVst3 : !p.title.empty () ? gNamesCubaseCopy : gNamesNone)++;
+		out.push_back (p);
 	}
 	return out;
 }
@@ -1917,6 +1978,11 @@ json paramJson (const Param& p)
 }
 
 } // namespace
+
+json parameterNameSources ()
+{
+	return {{"plugin_vst3", gNamesVst3.load ()}, {"cubase_copy", gNamesCubaseCopy.load ()}, {"none", gNamesNone.load ()}};
+}
 
 json listPlugins (const json& args)
 {

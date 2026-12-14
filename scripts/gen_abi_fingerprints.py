@@ -102,6 +102,81 @@ DATA_REFS = [
     ("AddTrack undo name", 0x10171d7e0, 12),
 ]
 
+FIELDS = [
+    # Field offsets read from the instruction that uses them (kind 2): id, start of the code window,
+    # word index of the instruction (its offset is masked and decoded at run time), window length, value here.
+    # VstParamValue's constructor (loads VstParamValue's vtable): str x21, [x0, #0x80] stores the plug-in
+    ("VstParamValue::plugin", 0x101f1b4c4, 26, 28, 0x80),
+    # ... stp w23, w8, [x19, #0xbc]: the VST3 parameter index (getParameterInfo index)
+    ("VstParamValue::index", 0x101f1b4c4, 36, 38, 0xbc),
+    # the plug-in's parameter loop: bzero(info, sizeof (Vst::ParameterInfo)); ldr x0, [x20, #0x5b0]; ...; bl getInfo
+    ("PlugIn::parameterHost", 0x101ec6384, 4, 8, 0x5b0),
+    # the function that loop calls (bl at word 7): ldr x0, [x0, #0x28]; ... ldr x8, [x8, #0x48]
+    # (IEditController::getParameterInfo). Its shape is not unique on its own: it is found through the call.
+    ("ParameterHost::editController", ("PlugIn::parameterHost", 7), 0, 11, 0x28),
+]
+
+
+def bl_target(img, a):
+    w = img.words(a, 1)[0]
+    if (w & 0xfc000000) != 0x94000000:
+        sys.exit(f"no bl at 0x{a:x}")
+    imm = w & 0x3ffffff
+    imm -= (1 << 26) if imm & (1 << 25) else 0
+    return a + 4 * imm
+
+
+def imm_field(w):
+    """(mask, value) of the offset immediate in a load/store/add instruction, or None."""
+    if (w & 0x3b000000) == 0x39000000:  # ldr/str unsigned offset: imm12 << size
+        return 0x3ffc00, ((w >> 10) & 0xfff) << (w >> 30)
+    if (w & 0x7f800000) == 0x11000000:  # add (immediate), no shift
+        return 0x3ffc00, (w >> 10) & 0xfff
+    if (w & 0x3e000000) == 0x28000000 and not (w & 0x04000000):  # ldp/stp (integer) signed offset
+        imm = (w >> 15) & 0x7f
+        imm -= 0x80 if imm & 0x40 else 0
+        return 0x3f8000, imm << (2 + (w >> 31))
+    return None
+
+
+def field_fp(img, start, at, length):
+    f = list(fingerprint_words(img.words(start, length))[0])
+    m = imm_field(img.words(start + 4 * at, 1)[0])
+    if not m or len(f) != length:
+        sys.exit(f"field pattern at 0x{start:x}: no offset instruction at word {at} or window cut by ret")
+    f[at] &= ~m[0] & 0xffffffff
+    return f
+
+
+def field_matches(img, fp, refs, at, want):
+    """Distinct places where the field pattern (constraints included) occurs, and the offsets decoded there."""
+    addr, size, fo = img.text
+    # anchor the byte search on a word that has no masked bits
+    j = next(k for k in range(len(fp)) if k != at and fingerprint_words([fp[k]])[1][0] == 0xffffffff
+             and fingerprint_words([fp[k]])[0][0] == fp[k])
+    needle = struct.pack("<I", fp[j])
+    found = {}
+    i = img.d.find(needle, fo, fo + size)
+    while i >= 0:
+        if (i - fo) % 4 == 0:
+            a = addr + (i - fo) - 4 * j
+            ws = img.words(a, len(fp))
+            f = list(fingerprint_words(ws)[0])
+            m = imm_field(ws[at]) if len(ws) > at else None
+            if m and len(f) == len(fp):
+                f[at] &= ~m[0] & 0xffffffff
+                if f == list(fp):
+                    targets = dict(adrp_refs(img, a, len(fp)))
+                    ok = True
+                    for k, rk, val in refs:
+                        t = targets.get(k)
+                        got = (img.name_of_ti().get(img.ptr(t - 8)) if rk == 0 else img.cstr(t)) if t else None
+                        ok = ok and got == val
+                    if ok:
+                        found[repr(absolute_form(img, a, len(fp)))] = m[1]
+        i = img.d.find(needle, i + 1, fo + size)
+    return list(found.values())
+
 
 def adrp_refs(img, fn, n):
     """[(word index of adrp, target)] for adrp+add pairs in the first n words (up to ret)."""
@@ -292,7 +367,32 @@ def main(path):
         emit_fp(data, f)
         patterns.append((pid, start, 1, before, first))
 
+    vias = []
+    starts = {}
+    for pid, start, at, length, want in FIELDS:
+        if isinstance(start, tuple):  # found by following a call in another field pattern
+            parent, word = start
+            start = bl_target(img, starts[parent] + 4 * word)
+            vias.append((pid, parent, word))
+        starts[pid] = start
+        for i, kind, val in pattern_refs(img, start, length, address_points):
+            prefs.append((pid, i, kind, val))
+        f = field_fp(img, start, at, length)
+        refs = [(i, k, v) for p, i, k, v in prefs if p == pid]
+        if vias and vias[-1][0] == pid:
+            vals = [imm_field(img.words(start + 4 * at, 1)[0])[1]]  # identity comes from the caller
+        else:
+            vals = field_matches(img, f, refs, at, want)
+        print(f"field {pid}: {len(vals)} distinct match(es), offset {[hex(v) for v in vals]}", file=sys.stderr)
+        if vals != [want]:
+            sys.exit(f"field pattern '{pid}' must occur once with offset 0x{want:x}: add a constraint or widen it")
+        first = len(data)
+        emit_fp(data, f)
+        patterns.append((pid, start, 2, at, first))
+
     for pid, addr, kind, before, first in patterns:
+        if kind == 2:
+            continue
         fp = data[first + 1:first + 1 + data[first]]
         refs = [(i, k, v) for p, i, k, v in prefs if p == pid]
         n = matches_in_build(img, fp, refs, kind, before)
@@ -322,6 +422,12 @@ def main(path):
     out.append("static const CodePattern kPatterns[] = {")
     for pid, addr, kind, before, first in patterns:
         out.append(f'    {{"{pid}", 0x{addr:x}, {kind}, {before}, {first}}},')
+    out.append("};")
+    out.append("static const PatternVia kPatternVias[] = {")
+    for pid, parent, word in vias:
+        out.append(f'    {{"{pid}", "{parent}", {word}}},')
+    if not vias:
+        out.append('    {"", "", 0},')
     out.append("};")
     out.append("static const PatternRef kPatternRefs[] = {")
     for pid, i, kind, val in prefs:

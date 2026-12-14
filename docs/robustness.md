@@ -19,7 +19,8 @@ It **recognizes the code it needs** in whatever Cubase build is running:
 |---|---|---|---|
 | Non-virtual functions, data addresses | FolderGroup createTrack, MMacroCommand ctor, command registration, AddTrack undo-name resource | 5 + 1 | found by code pattern anywhere in `__text`, must match exactly once (§3) |
 | Primary vtable slots of internal classes | Binding::Value 29/30/36/37/50–52, VSTVolumeValue 116/118/120/121, UMenuValue 106/111, UCommandMenuItem 34 | 14 | found per object by fingerprint, shifts followed via anchors (§2) |
-| Raw field offsets | plug-in parameter title/units (+0x90/+0xa8), MMacroCommand size | 3 | plausibility-checked; to be replaced (§5) |
+| Field offsets | VstParamValue → plug-in (+0x80) and VST3 index (+0xbc), plug-in → parameter host (+0x5b0) → IEditController (+0x28) | 4 | read from the instruction that uses them: code pattern with the offset immediate masked, decoded at run time (§3) |
+| Raw field offsets | Cubase's copy of title/units (+0x90/+0xa8, only the fallback), MMacroCommand size | 3 | plausibility-checked |
 | Slots of IID'd Steinberg interfaces | IProjectEdit, IProjectObject2, IMidiEvent, ITrack, IAutomation, IController, IValue2, IActionManager2 | 41 | located by code like class methods: fingerprints over the secondary vtables of every implementing class, adjustor thunks followed to the implementation |
 | RTTI class names, controller value names, IIDs/CIDs | MFolderTrack, `volume`, `readEnable`, PProjectEdit … | ~55 | fixed; very stable |
 | Behaviour | performEdit needed for audio, readEnable = R button, folder-group creation path | — | only a render check shows it (§6) |
@@ -61,6 +62,10 @@ normalized pattern. It must occur exactly once, otherwise the feature is refused
 decoded from the `adrp`/`add` found. The analysed address is not used, so relinking (every build) does not
 matter.
 
+Field offsets work the same way: the pattern covers the code that uses the field, with the offset immediate of
+that one load/store/add masked, and the resolver decodes the offset from the instruction it found. A pattern
+whose shape is not unique on its own (a small helper) is found through a call (`bl`) in a pattern that is.
+
 ## 4. Build identity (informational)
 
 `cubase_status` reports version, `LC_UUID` and architecture, and whether the fingerprints were generated from
@@ -71,7 +76,7 @@ this very build. Nothing is switched on or off by it. Bug reports name the build
 | Feature | Primary path | Alternative (to build) |
 |---|---|---|
 | Group channel | FolderGroup createTrack (non-virtual functions) | projectplugin JSON service `CreateTracks`, if it accepts group tracks |
-| Plug-in parameter names | VstParamValue fields +0x90/+0xa8 (plausibility-checked; VstParamValue has no title accessor) | VST3 `IEditController::getParameterInfo` of the plug-in itself |
+| Plug-in parameter names | the plug-in's own VST3 `IEditController::getParameterInfo` (controller confirmed with `queryInterface`) | Cubase's copy of the same ParameterInfo, VstParamValue +0x90/+0xa8 (plausibility-checked); `cubase_status.parameter_names` counts which route was used |
 | Volume dB ↔ position | VSTVolumeValue 120/121 | own conversion from the measured fader curve (25856 = 0 dB …) |
 | Undo label | AddTrack resource string | any located `String`, or no label |
 | Binding setters | primary slots 29/37 + performEdit | IValue2 slot 6 setInt (does set + performEdit; interface vtable) |
@@ -108,5 +113,6 @@ constructors) count as one function.
 
 | Next | Content |
 |---|---|
-| Alternatives | the routes of §5, starting with parameter names via VST3 and groups via `CreateTracks` |
+| Alternatives | the remaining routes of §5, starting with groups via `CreateTracks` |
+| MMacroCommand size | read from the `operator new` before its constructor, like the other field offsets |
 | — | Ask Steinberg for official access to the Project Plugin / project APIs |

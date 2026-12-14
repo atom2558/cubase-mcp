@@ -35,9 +35,18 @@ struct CodePattern
 {
 	const char* id;
 	uint64_t addr; // static address in the analysed build: only to report whether it moved
-	int kind;      // 0 function start, 1 data reference (adrp/add after `before` words)
+	int kind;      // 0 function start, 1 data reference (adrp/add after `before` words),
+	               // 2 field offset (immediate of the load/store/add at word `before`, masked in the fingerprint)
 	int before;
 	uint32_t first;
+};
+
+/** A pattern whose code is found by following a call (bl) in another pattern, not by searching. */
+struct PatternVia
+{
+	const char* pattern;
+	const char* parent;
+	int word; // word index of the bl in the parent pattern
 };
 
 struct PatternRef
@@ -370,6 +379,26 @@ Located locate (const void* obj, const MethodDef& m)
 //------------------------------------------------------------------------
 // code patterns
 //------------------------------------------------------------------------
+void* resolvePattern (const char* id);
+
+/** Locate a pattern (cached); used for parents of PatternVia entries. Caller holds gMutex. */
+void* locatePattern (const char* id)
+{
+	if (auto it = gAddrCache.find (id); it != gAddrCache.end ())
+		return it->second;
+	void* p = resolvePattern (id);
+	gAddrCache[id] = p;
+	return p;
+}
+
+const PatternVia* viaOf (const char* id)
+{
+	for (auto& v : kPatternVias)
+		if (!strcmp (v.pattern, id))
+			return &v;
+	return nullptr;
+}
+
 const CodePattern* pattern (const char* id)
 {
 	for (auto& p : kPatterns)
@@ -440,6 +469,49 @@ std::vector<uint64_t> absoluteForm (const uint32_t* at, int len)
 	return out;
 }
 
+/** Mask and value of the offset immediate of a load/store/add (same as imm_field in the generator). */
+bool immField (uint32_t w, uint32_t& mask, int64_t& value)
+{
+	if ((w & 0x3b000000) == 0x39000000) // ldr/str unsigned offset: imm12 << size
+	{
+		mask = 0x3ffc00;
+		value = (int64_t)((w >> 10) & 0xfff) << (w >> 30);
+		return true;
+	}
+	if ((w & 0x7f800000) == 0x11000000) // add (immediate), no shift
+	{
+		mask = 0x3ffc00;
+		value = (w >> 10) & 0xfff;
+		return true;
+	}
+	if ((w & 0x3e000000) == 0x28000000 && !(w & 0x04000000)) // ldp/stp (integer) signed offset
+	{
+		int64_t imm = (w >> 15) & 0x7f;
+		if (imm & 0x40)
+			imm -= 0x80;
+		mask = 0x3f8000;
+		value = imm << (2 + (w >> 31));
+		return true;
+	}
+	return false;
+}
+
+/** Normalized words at `at`; for a field pattern the offset immediate is masked (false: not that kind of instruction). */
+bool patternWords (const CodePattern& p, const uint32_t* at, int len, std::vector<uint32_t>& f)
+{
+	f = normalize (at, len);
+	if (p.kind == 1 || p.kind == 2)
+		f.resize (std::min<size_t> (f.size (), (size_t)kFpData[p.first]));
+	if (p.kind != 2)
+		return true;
+	uint32_t mask = 0;
+	int64_t v = 0;
+	if ((int)f.size () <= p.before || !immField (at[p.before], mask, v))
+		return false;
+	f[p.before] &= ~mask;
+	return true;
+}
+
 /** The pattern's constraints: what its adrp/add pairs load must be the same class's vtable / string. */
 bool refsHold (const CodePattern& p, const uint32_t* at)
 {
@@ -467,6 +539,23 @@ std::vector<const uint8_t*> findPattern (const CodePattern& p)
 	FpRef want {kFpData + p.first + 1, kFpData[p.first]};
 	int len = p.kind == 0 ? kFunctionFpLen : (int)want.len;
 	auto [text, size] = mainText ();
+	if (const PatternVia* via = viaOf (p.id))
+	{
+		// found through the call in its parent: check the callee's code instead of searching
+		std::vector<const uint8_t*> out;
+		const uint8_t* parent = (const uint8_t*)locatePattern (via->parent);
+		uint32_t bl = 0;
+		if (!readMem (parent + 4 * via->word, &bl, 4) || (bl & 0xfc000000) != 0x94000000)
+			return out;
+		int64_t imm = bl & 0x3ffffff;
+		if (imm & (1 << 25))
+			imm -= 1 << 26;
+		auto* callee = (const uint32_t*)(parent + 4 * via->word + 4 * imm);
+		std::vector<uint32_t> f;
+		if (isCode (callee) && patternWords (p, callee, (int)want.len, f) && equal (f, want) && refsHold (p, callee))
+			out.push_back ((const uint8_t*)callee);
+		return out;
+	}
 	std::vector<const uint8_t*> found;
 	if (!text || want.len == 0)
 		return found;
@@ -476,12 +565,15 @@ std::vector<const uint8_t*> findPattern (const CodePattern& p)
 	for (size_t i = 0; i + want.len <= n; ++i)
 	{
 		bool page[32] = {false};
-		if (normWord (w[i], page) != first)
+		uint32_t w0 = normWord (w[i], page);
+		uint32_t m0 = 0;
+		int64_t v0 = 0;
+		if (p.kind == 2 && p.before == 0 && immField (w[i], m0, v0))
+			w0 &= ~m0;
+		if (w0 != first)
 			continue;
-		auto f = normalize (w + i, (int)std::min<size_t> (len, n - i));
-		if (p.kind == 1)
-			f.resize (std::min<size_t> (f.size (), want.len));
-		if (equal (f, want) && refsHold (p, w + i))
+		std::vector<uint32_t> f;
+		if (patternWords (p, w + i, (int)std::min<size_t> (len, n - i), f) && equal (f, want) && refsHold (p, w + i))
 			found.push_back ((const uint8_t*)(w + i));
 	}
 	return found;
@@ -496,7 +588,7 @@ void* resolvePattern (const char* id)
 	if (found.size () > 1)
 	{
 		// identical copies (same instructions, same absolute targets) are one function in effect
-		int len = p->kind == 0 ? kFunctionFpLen : p->before + 2;
+		int len = p->kind == 0 ? kFunctionFpLen : p->kind == 1 ? p->before + 2 : (int)kFpData[p->first];
 		auto form = absoluteForm ((const uint32_t*)found[0], len);
 		bool same = true;
 		for (size_t i = 1; i < found.size () && same; ++i)
@@ -519,10 +611,10 @@ void* resolvePattern (const char* id)
 	const uint8_t* at = found[0];
 	uint64_t slide = gTestBase ? 0 : (uint64_t)_dyld_get_image_vmaddr_slide (0);
 	bool moved = (uint64_t)at != p->addr + slide;
-	if (p->kind == 0)
+	if (p->kind == 0 || p->kind == 2)
 	{
 		gLog[id] = {{"state", moved ? "moved" : "exact"}};
-		return (void*)at;
+		return (void*)at; // kind 2: the caller decodes the offset (field ())
 	}
 	// data reference: decode adrp + add
 	uint64_t target = adrpAddTarget ((const uint32_t*)at + p->before);
@@ -572,14 +664,41 @@ int slotOf (const void* obj, const Method& m)
 void* function (const char* id)
 {
 	std::lock_guard<std::mutex> lock (gMutex);
-	if (auto it = gAddrCache.find (id); it != gAddrCache.end ())
-		return it->second;
-	void* p = resolvePattern (id);
-	gAddrCache[id] = p;
-	return p;
+	return locatePattern (id);
 }
 
 void* dataRef (const char* id) { return function (id); }
+
+size_t field (const char* id)
+{
+	std::lock_guard<std::mutex> lock (gMutex);
+	const CodePattern* p = pattern (id);
+	if (!p || p->kind != 2)
+		throw std::runtime_error (std::string ("internal: no field pattern ") + id);
+	auto* at = (const uint32_t*)locatePattern (id);
+	uint32_t w = 0, mask = 0;
+	int64_t v = 0;
+	if (!readMem (at + p->before, &w, 4) || !immField (w, mask, v) || v < 0)
+		throw std::runtime_error (std::string ("internal: no offset in field pattern ") + id);
+	gLog[id]["offset"] = v;
+	return (size_t)v;
+}
+
+bool plausibleObject (const void* obj, int slots)
+{
+	const void* vt = nullptr;
+	if (!obj || ((uintptr_t)obj & 7) || !readMem (obj, &vt, sizeof (vt)) || !vt || ((uintptr_t)vt & 7))
+		return false;
+	for (int i = 0; i < slots; ++i)
+	{
+		const void* f = nullptr;
+		if (!readMem ((const void* const*)vt + i, &f, sizeof (f)) || !isCode (f))
+			return false;
+	}
+	return true;
+}
+
+bool read (const void* p, void* out, size_t n) { return readMem (p, out, n); }
 
 json report ()
 {

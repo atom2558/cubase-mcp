@@ -53,6 +53,8 @@ nlohmann::json quantizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json humanizeNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getMixer (const nlohmann::json& args);
 nlohmann::json setMixer (const nlohmann::json& args);
+/** Where plug-in parameter names came from so far (cubase_status): the plug-in via VST3, Cubase's copy, none. */
+nlohmann::json parameterNameSources ();
 nlohmann::json listPlugins (const nlohmann::json& args);
 nlohmann::json getInserts (const nlohmann::json& args);
 nlohmann::json setInsert (const nlohmann::json& args);
