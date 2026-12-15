@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15 # Apple silicon
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release -j 4
+
+      - name: ABI resolver test
+        run: build/bin/Release/cubase-mcp-abi-test
+
+      - name: Protocol, audio and stdio bridge tests (test host, no Cubase)
+        run: |
+          build/bin/Release/cubase-mcp-testhost 7799 > testhost.log 2>&1 &
+          sleep 1
+          python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
+          python3 tests/audio_test.py http://127.0.0.1:7799/mcp
+          python3 tests/stdio_test.py build/bin/Release/cubase-mcp-stdio 7799
+
+      - name: Package (ad-hoc signed)
+        run: scripts/package_release.sh build
+
+      - name: Installer test (throwaway home folder)
+        run: |
+          home="$RUNNER_TEMP/home"; mkdir -p "$home/.Trash"
+          HOME="$home" bash dist/install.sh --from dist/CubaseMCP-macos-arm64.zip
+          test -f "$home/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3/Contents/MacOS/CubaseMCP"
+          "$home/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio" --version
+          HOME="$home" bash dist/install.sh --uninstall
+          test ! -e "$home/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cubase-mcp-dist
+          path: dist/
+          if-no-files-found: error
