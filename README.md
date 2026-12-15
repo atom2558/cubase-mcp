@@ -23,6 +23,21 @@ shows a plan first, restores mixer values only where nobody changed them since, 
 nothing else happened after the set (it compares the project's content, never undoes a guessed number of steps),
 and otherwise deletes just the notes, parts and tracks the set created.
 
+## Quick start
+
+Cubase Pro 16 on a Mac with Apple silicon (checked builds: [docs/compatibility.md](docs/compatibility.md)).
+
+1. Install: `curl -fsSL https://github.com/johannhartmann/cubase-mcp/releases/latest/download/install.sh | bash`
+   (or the signed `CubaseMCP-macos-arm64.pkg` from the [releases page](https://github.com/johannhartmann/cubase-mcp/releases), when the release has one).
+2. Start Cubase, open the right zone and switch **Cubase MCP** on among the Project Plug-ins, once.
+3. Connect your assistant: open **Cubase MCP** (the menu bar app) > Connect, or
+   `claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp`.
+4. Try it: in a new empty project, Listen > **Demo song…** builds a 16-bar song with stock instruments. Render A of
+   the chorus, ask *"Make the chorus punchier"*, render B, switch between A and B at matched loudness, and keep it
+   or revert it ([docs/companion.md](docs/companion.md)).
+
+<img src="docs/images/companion-setup.png" width="380" alt="The companion's setup page: five steps, each checked"> <img src="docs/images/companion-listen.png" width="380" alt="The Listen page: A rendered, changes arrived, render B">
+
 cubase-mcp is a VST3 plug-in that Cubase loads as an extension. It drives Cubase's own internal project and
 edit interfaces, worked out by reverse engineering ([docs/internals.md](docs/internals.md)). It does not script
 the UI, needs no MIDI Remote scripts and opens no dialogs.
@@ -109,10 +124,12 @@ admin rights:
 
 - `CubaseMCP.vst3` (the extension) to `~/Library/Audio/Plug-Ins/VST3/`
 - `cubase-mcp-stdio` (the bridge for stdio clients) to `~/Library/Application Support/cubase-mcp/bin/`
+- `Cubase MCP.app` (the optional menu bar companion, [docs/companion.md](docs/companion.md)) to `~/Applications/`
 
-An earlier copy, and the `FlowMCPBridge.vst3` of versions before 0.6.0, go to the Trash. Options: `--version v1.0.0`
-for a specific release, `--from CubaseMCP-macos-arm64.zip` for a downloaded archive, `--uninstall`
-(`… | bash -s -- --uninstall`).
+It replaces nothing while Cubase runs (quit Cubase first), and refuses when the `.pkg` already installed Cubase MCP
+for all users. The version it replaces is kept for `--rollback` (again: forward); the `FlowMCPBridge.vst3` of
+versions before 0.6.0 goes to the Trash. Options: `--version v1.0.0` for a specific release,
+`--from CubaseMCP-macos-arm64.zip` for a downloaded archive, `--rollback`, `--uninstall` (`… | bash -s -- --uninstall`).
 
 Then start (or restart) Cubase, open the right zone and activate **Cubase MCP** as an extension (it is listed among
 the project plug-ins). Cubase loads it at every start from then on. The server listens on

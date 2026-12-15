@@ -23,6 +23,12 @@ jobs:
       - name: Build
         run: cmake --build build --config Release -j 4
 
+      - name: Build the menu bar companion and test its core
+        run: |
+          scripts/build_companion.sh build
+          mkdir -p test-results
+          build/companion/companion-core-test | tee test-results/companion_core_test.log
+
       - name: Protocol, audio and stdio bridge tests (test host, no Cubase)
         run: scripts/ci_tests.sh build test-results
 
@@ -32,14 +38,8 @@ jobs:
       - name: Verify release files
         run: scripts/verify_release.sh dist | tee -a test-results/verify_release.log
 
-      - name: Installer test (throwaway home folder)
-        run: |
-          home="$RUNNER_TEMP/home"; mkdir -p "$home/.Trash"
-          HOME="$home" bash dist/install.sh --from dist/CubaseMCP-macos-arm64.zip
-          test -f "$home/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3/Contents/MacOS/CubaseMCP"
-          "$home/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio" --version
-          HOME="$home" bash dist/install.sh --uninstall
-          test ! -e "$home/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3"
+      - name: Installer test (throwaway home folder: install, upgrade, rollback, deferral, failures, uninstall)
+        run: tests/installer_test.sh dist | tee -a test-results/installer_test.log
       # The tests that need Cubase (tests/live_test.py, tests/agent_eval.py) run on a Mac with Cubase; see CONTRIBUTING.md.
 
       - uses: actions/upload-artifact@v4

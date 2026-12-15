@@ -1,0 +1,35 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Johann-Peter Hartmann
+#
+# Builds the optional menu bar companion with swiftc alone (the Command Line Tools are enough; no Xcode project):
+#   <build>/companion/Cubase MCP.app          the app (ad-hoc signed; package_release.sh signs it for release)
+#   <build>/companion/companion-core-test     tests of everything that needs no screen
+#
+#   scripts/build_companion.sh [build-dir]
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD="${1:-$ROOT/build}"
+OUT="$BUILD/companion"
+SRC="$ROOT/companion/Sources"
+VERSION="$(sed -n 's/^project(CubaseMCP VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt")"
+TARGET="arm64-apple-macosx14.0"
+FLAGS=(-O -target "$TARGET" -swift-version 5)
+mkdir -p "$OUT/mod"
+
+# the core: a static library and its module
+swiftc "${FLAGS[@]}" -parse-as-library -module-name CompanionCore -emit-library -static -emit-module \
+    -emit-module-path "$OUT/mod/CompanionCore.swiftmodule" -o "$OUT/mod/libCompanionCore.a" "$SRC"/CompanionCore/*.swift
+
+swiftc "${FLAGS[@]}" -I "$OUT/mod" -L "$OUT/mod" -lCompanionCore -o "$OUT/companion-core-test" "$SRC"/companion-core-test/*.swift
+# against a running Cubase with an empty scratch project (not part of CI)
+swiftc "${FLAGS[@]}" -I "$OUT/mod" -L "$OUT/mod" -lCompanionCore -o "$OUT/companion-live-test" "$ROOT/companion/Tests/companion_live_test.swift"
+
+APP="$OUT/Cubase MCP.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+swiftc "${FLAGS[@]}" -parse-as-library -I "$OUT/mod" -L "$OUT/mod" -lCompanionCore \
+    -D "COMPANION_VERSION_${VERSION//./_}" -o "$APP/Contents/MacOS/Cubase MCP" "$SRC"/CubaseMCPCompanion/*.swift
+sed "s/@VERSION@/$VERSION/g" "$ROOT/companion/Info.plist.in" > "$APP/Contents/Info.plist"
+codesign --force --sign - "$APP" >/dev/null 2>&1
+echo "$APP"

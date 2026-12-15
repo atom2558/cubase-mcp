@@ -62,6 +62,17 @@ BV="$("$BRIDGE" --version 2>/dev/null || true)"
 [ "$BV" = "$VERSION" ] && ok "bridge version $BV" || fail "bridge version '$BV' != $VERSION"
 check "extension signature valid" codesign --verify --deep --strict "$VST3"
 check "bridge signature valid" codesign --verify --strict "$BRIDGE"
+APP="$WORK/zip/Cubase MCP.app"
+if [ -d "$APP" ]; then
+    AV="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || true)"
+    [ "$AV" = "$VERSION" ] && ok "companion version $AV" || fail "companion version '$AV' != $VERSION"
+    check "companion is arm64" bash -c "lipo -archs '$APP/Contents/MacOS/Cubase MCP' | grep -qw arm64"
+    check "companion signature valid" codesign --verify --deep --strict "$APP"
+    check "companion is a menu bar app (LSUIElement)" bash -c "/usr/libexec/PlistBuddy -c 'Print :LSUIElement' '$APP/Contents/Info.plist' | grep -q true"
+    check "companion carries the MCP bundle" cmp "$APP/Contents/Resources/cubase-mcp.mcpb" "$DIST/cubase-mcp.mcpb"
+else
+    echo "note: no companion app in the zip"
+fi
 
 # .mcpb
 mkdir "$WORK/mcpb"

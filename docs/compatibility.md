@@ -27,7 +27,7 @@ or error texts. Read it before you attach it to an issue.
 
 | Cubase | Build UUID (arm64) | macOS | cubase-mcp | Date | Evidence |
 |---|---|---|---|---|---|
-| Pro 16.0.5.174 | 650CCC20-0E17-32CD-904B-E153A0F9B983 | 27.2 | 1.0.0 | 2026-12-15 | `tests/live_test.py`: 208 checks, 0 failures (every editing tool checked by its sound, recovery of every kind of change); protocol and stdio tests against the extension |
+| Pro 16.0.5.174 | 650CCC20-0E17-32CD-904B-E153A0F9B983 | 27.2 | 1.0.0 | 2026-12-15 | `tests/live_test.py`: 209 checks, 0 failures (every editing tool checked by its sound, recovery of every kind of change); protocol and stdio tests against the extension; `companion-live-test`: 16 checks, 0 failures |
 
 To add a build: run the live suite in a new, empty scratch project (it refuses any other project), then add the
 row here and the entry in `kVerified` in `source/compat.cpp`. Reports from users go through the

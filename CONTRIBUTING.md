@@ -44,6 +44,11 @@ It runs, against a test host on port 7799 (third argument to change it), and wri
 CI runs the same script on every push and pull request, then packages the release files and checks them
 (`scripts/package_release.sh`, `scripts/verify_release.sh`) and tests the installer in a throwaway home folder.
 
+The menu bar companion: `scripts/build_companion.sh` builds it and `build/companion/companion-core-test` tests its
+core (states, `access.json`, client configurations, loudness matching, comparison records, rollback, the demo song);
+CI runs both, and `tests/installer_test.sh dist` after packaging. `"build/companion/Cubase MCP.app/Contents/MacOS/Cubase MCP" --snapshot DIR`
+renders every page in simulated states to look at.
+
 ## Tests that need Cubase
 
 Use a **scratch project**: an empty project in a folder of its own, never saved. Cubase keeps nothing of it after
@@ -56,7 +61,7 @@ you close it without saving. Never run the suites in a real song: they add and d
    ```
 
 2. Create an empty project and activate **Cubase MCP** under Project Plug-ins (right zone).
-3. Run the live suite. It needs bars 1-3 to be silent, renders the mix to check every change by its sound, and
+3. Run the live suite. It needs bars 1-3 to be silent and 120 BPM (a new project), renders the mix to check every change by its sound, and
    removes what it created:
 
    ```bash
@@ -69,7 +74,14 @@ you close it without saving. Never run the suites in a real song: they add and d
    python3 tests/protocol_test.py http://127.0.0.1:7720/mcp
    ```
 
-5. Close the project with **Don't Save**.
+5. The companion's workflows, in a new empty project (the demo song, A/B of the chorus, a change by another client,
+   revert and a render that matches A again, the stdio test; it removes the demo and resets the tempo afterwards):
+
+   ```bash
+   scripts/build_companion.sh && build/companion/companion-live-test build/bin/Release/cubase-mcp-stdio
+   ```
+
+6. Close the project with **Don't Save**.
 
 ### Agent evaluation (optional, costs model usage)
 

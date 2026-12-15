@@ -41,6 +41,23 @@ First official release.
 - `project_summary`: a bounded, deterministic summary of a large project (about a seventh of `project_overview` for
   60 tracks) with sections, tempo and meter changes, the key when the project has a key track (otherwise marked
   unknown, never guessed), tracks with content, selection and the active section.
+- Menu bar companion `Cubase MCP.app` (optional; [docs/companion.md](docs/companion.md)): five connection states
+  with advice, a setup walkthrough checked live, overview and a read-only connection test over HTTP and stdio;
+  Activity with change sets and Revert (plan first); Access editing `access.json`; Connect (bundled MCPB for Claude
+  Desktop, merging the bridge into Claude Desktop's configuration without touching other servers or registering
+  twice, Claude Code command, HTTP and stdio configurations); Listen: render A, let the assistant change something,
+  render B, synchronized looped A/B/B−A playback at matched loudness (never louder, files unchanged), Keep or
+  Revert, records that survive a restart; Updates with rollback. Built with `swiftc` (`scripts/build_companion.sh`),
+  core tested in CI, workflows tested against Cubase (`companion-live-test`), every page rendered in simulated
+  states light and dark (`--snapshot`).
+- Demo song: 16 bars in A minor with stock instruments, built through MCP in an empty project (no project file to
+  ship), with prompts, expected results and how to take each back.
+- `install.sh`: refuses while Cubase runs and when a system-wide copy exists, keeps the replaced version,
+  `--rollback`, installs the companion to `~/Applications`, uninstall removes it too. `tests/installer_test.sh`
+  (install, upgrade, rollback, forward, deferral, duplicate, interrupted download, broken archive, uninstall, versions
+  of extension, bridge, app and MCPB after each) runs in CI and for releases.
+- `cubase_status` reports the open project (`project`: open, id, name, tracks); `list_changes` the project of each set.
+- The live suite checks that the project starts at 120 BPM (a leftover tempo made the audio checks fail).
 - Change sets: `begin_changes` / `end_changes` name a group of changes, `list_changes` shows them per client with
   recovery kind and real undo counts (in memory, last 100 sets), `revert_changes` plans and then takes a set back:
   restores where the value is still what the set left (a value changed since is a conflict and stays), Cubase undo

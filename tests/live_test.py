@@ -133,6 +133,12 @@ def main():
     if not report(ok, "the open project is a disposable scratch project", why):
         return
 
+    # the audio and quantize checks expect a new project's tempo
+    tempo = tool("project_summary").get("tempo", {}).get("items", [])
+    if not report([t.get("bpm") for t in tempo] == [120.0], "the project runs at 120 BPM, one tempo (as a new project)", json.dumps(tempo)):
+        print("\nSet the tempo back to 120 BPM (set_tempo) or use a new empty project.")
+        return
+
     # --- scratch project precondition (right after Cubase starts, its export may not be ready yet) ---
     for attempt in range(10):
         try:

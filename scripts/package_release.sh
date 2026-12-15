@@ -3,7 +3,7 @@
 # Copyright 2026 Johann-Peter Hartmann
 #
 # Builds the release files from a finished build into dist/:
-#   CubaseMCP-macos-arm64.zip   CubaseMCP.vst3 + cubase-mcp-stdio + LICENSE/NOTICE (used by install.sh)
+#   CubaseMCP-macos-arm64.zip   CubaseMCP.vst3 + cubase-mcp-stdio + Cubase MCP.app + LICENSE/NOTICE (used by install.sh)
 #   CubaseMCP-macos-arm64.pkg   macOS installer (only when signed with a Developer ID Installer certificate)
 #   cubase-mcp.mcpb             MCP bundle for Claude Desktop and other MCPB clients (the stdio bridge)
 #   install.sh                  the installer script
@@ -99,9 +99,6 @@ else
     echo "Not signed with a Developer ID (CODESIGN_IDENTITY not set): ad-hoc signature of the build"
 fi
 
-# zip for install.sh and manual installs
-(cd "$STAGE/zip" && ditto -c -k --norsrc --noextattr --noqtn . "$DIST/CubaseMCP-macos-arm64.zip")
-
 # MCP bundle: manifest + bridge
 mkdir -p "$STAGE/mcpb/server"
 sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/mcpb/manifest.json.in" >"$STAGE/mcpb/manifest.json"
@@ -110,11 +107,41 @@ ditto "$STAGE/zip/cubase-mcp-stdio" "$STAGE/mcpb/server/cubase-mcp-stdio"
 cp "$ROOT/LICENSE" "$STAGE/mcpb/"
 (cd "$STAGE/mcpb" && zip -q -X -r "$DIST/cubase-mcp.mcpb" manifest.json server LICENSE)
 
+# the optional menu bar companion (scripts/build_companion.sh), with the MCP bundle inside for "Install in Claude Desktop"
+APP_SRC="$BUILD/companion/Cubase MCP.app"
+if [ -d "$APP_SRC" ]; then
+    APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_SRC/Contents/Info.plist")"
+    [ "$APP_VERSION" = "$VERSION" ] || die "companion version $APP_VERSION != $VERSION (rebuild it)"
+    ditto "$APP_SRC" "$STAGE/zip/Cubase MCP.app"
+    cp "$DIST/cubase-mcp.mcpb" "$STAGE/zip/Cubase MCP.app/Contents/Resources/cubase-mcp.mcpb"
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+        codesign --force --timestamp --options runtime --sign "$CODESIGN_IDENTITY" "$STAGE/zip/Cubase MCP.app"
+        codesign --verify --deep --strict --verbose=2 "$STAGE/zip/Cubase MCP.app"
+        if [ "$NOTARIZED" = 1 ]; then
+            ditto -c -k --norsrc --noextattr --keepParent "$STAGE/zip/Cubase MCP.app" "$STAGE/notarize-app.zip"
+            notarize "$STAGE/notarize-app.zip"
+            xcrun stapler staple "$STAGE/zip/Cubase MCP.app"
+        fi
+    else
+        codesign --force --sign - "$STAGE/zip/Cubase MCP.app" # the bundle changed (the MCP bundle was added)
+    fi
+else
+    echo "No companion app at $APP_SRC (scripts/build_companion.sh): the release has none"
+    [ "${REQUIRE_COMPANION:-0}" = 1 ] && die "REQUIRE_COMPANION: companion app missing"
+fi
+
+# zip for install.sh and manual installs
+(cd "$STAGE/zip" && ditto -c -k --norsrc --noextattr --noqtn . "$DIST/CubaseMCP-macos-arm64.zip")
+
 # installer package (Developer ID Installer only: an unsigned package is blocked by Gatekeeper)
 if [ -n "${INSTALLER_IDENTITY:-}" ]; then
     mkdir -p "$STAGE/pkgroot/Library/Audio/Plug-Ins/VST3" "$STAGE/pkgroot/Library/Application Support/cubase-mcp/bin"
     ditto "$STAGE/zip/CubaseMCP.vst3" "$STAGE/pkgroot/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3"
     ditto "$STAGE/zip/cubase-mcp-stdio" "$STAGE/pkgroot/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio"
+    if [ -d "$STAGE/zip/Cubase MCP.app" ]; then
+        mkdir -p "$STAGE/pkgroot/Applications"
+        ditto "$STAGE/zip/Cubase MCP.app" "$STAGE/pkgroot/Applications/Cubase MCP.app"
+    fi
     pkgbuild --root "$STAGE/pkgroot" --identifier io.github.johannhartmann.cubase-mcp --version "$VERSION" \
         --install-location / --sign "$INSTALLER_IDENTITY" --timestamp "$DIST/CubaseMCP-macos-arm64.pkg"
     if [ "$NOTARIZED" = 1 ]; then

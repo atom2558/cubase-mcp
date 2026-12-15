@@ -16,8 +16,8 @@ connect your client:
 
 | File | What it is |
 |---|---|
-| `install.sh` | Installer for the current user (checks `SHA256SUMS`; `--uninstall` removes it again) |
-| `CubaseMCP-macos-arm64.zip` | Extension (`CubaseMCP.vst3`) and stdio bridge; unpacked from a browser download, install it with `install.sh --from` so macOS does not quarantine it |
+| `install.sh` | Installer for the current user (checks `SHA256SUMS`; keeps the replaced version for `--rollback`; `--uninstall` removes it again) |
+| `CubaseMCP-macos-arm64.zip` | Extension (`CubaseMCP.vst3`), stdio bridge and the menu bar companion (`Cubase MCP.app`); unpacked from a browser download, install it with `install.sh --from` so macOS does not quarantine it |
 | `cubase-mcp.mcpb` | MCP bundle for Claude Desktop (the stdio bridge; the extension must be installed) |
 | `server.json` | Entry in the MCP Registry |
 | `SHA256SUMS` | Checksums |

@@ -5057,6 +5057,23 @@ static std::string runString (const std::function<json ()>& fn)
 	return r.get<std::string> ();
 }
 
+json projectBrief ()
+{
+	json r = run ([&] {
+		Session s;
+		std::string name = Session::name (s.rootPO);
+		return json {{"open", true}, {"id", idOf ("prj_", s.project)}, {"name", name}, {"tracks", s.tracks ().size ()}};
+	});
+	if (r.contains ("error"))
+	{
+		std::string e = r["error"];
+		if (e.find ("no active project") != std::string::npos)
+			return {{"open", false}};
+		return {{"open", nullptr}, {"error", e}};
+	}
+	return r;
+}
+
 std::string projectId ()
 {
 	return runString ([&] {

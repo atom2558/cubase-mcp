@@ -2463,6 +2463,8 @@ t.push_back ({"list_presets",
 			              feats[f["id"].get<std::string> ()] = f["status"];
 		              r["features"] = feats;
 		              r["access"] = accessJson ();
+		              if (r.value ("cubase", json::object ()).value ("running_in_cubase", false))
+			              r["project"] = P::projectBrief ();
 		              return r;
 	              }});
 
@@ -3196,7 +3198,8 @@ struct ChangeRecord
 {
 	int seq = 0;
 	std::string time, client, project, tool, title, set;
-	json args, fullArgs, recovery, result; // result: ids the call created (note_ids, part_id, id)
+	json args, fullArgs;
+	json recovery = json::object (), result = json::object (); // result: ids the call created (note_ids, part_id, id)
 	json afterSnap;               // the values the call left (for restore-kind records), to spot later hand edits
 	bool hasAfter = false, ok = true, reverted = false;
 	std::string error;
@@ -3292,7 +3295,7 @@ static json setJson (const ChangeSet& c, bool details)
 			}
 			recs.push_back (j);
 		}
-	json j = {{"change_set", c.id}, {"name", c.name}, {"status", c.status}, {"client", c.client}, {"started", c.started}, {"changes", recs.size ()},
+	json j = {{"change_set", c.id}, {"name", c.name}, {"status", c.status}, {"client", c.client}, {"project", c.project}, {"started", c.started}, {"changes", recs.size ()},
 	          {"undo_steps", undo}, {"recovery_kinds", kinds}};
 	if (!c.finished.empty ())
 		j["finished"] = c.finished;
@@ -3318,7 +3321,9 @@ static void recordChange (const Tool& t, const json& a, const Result& res, int u
 	r.hasAfter = hasAfter;
 	if (!res.isError)
 	{
-		r.recovery = res.structured.value ("recovery", json ());
+		r.recovery = res.structured.value ("recovery", json::object ());
+		if (!r.recovery.is_object ())
+			r.recovery = json::object ();
 		for (const char* k : {"note_ids", "part_id", "part_created", "id", "mode", "removed"})
 			if (res.structured.contains (k))
 				r.result[k] = res.structured[k];

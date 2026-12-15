@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johann-Peter Hartmann
+// Renders the window in simulated states, light and dark, to PNG files: a look at every state without Cubase, and
+// a check that every page lays out. Nothing is read from or written to the user's files.
+import AppKit
+import CompanionCore
+import SwiftUI
+
+@MainActor
+enum Snapshots {
+    static func model(_ state: ConnectionState) -> AppModel {
+        let m = AppModel(simulated: true)
+        m.state = state
+        if state == .ready || state == .noProject {
+            let cubase: JSON = ["version": "16.0.5.174", "running_in_cubase": true]
+            let project: JSON = state == .ready ? ["open": true, "name": "Demo Song", "id": "prj_1", "tracks": 5] : ["open": false]
+            let access: JSON = ["mode": "full", "client": "cubase mcp companion"]
+            m.status = ["version": "1.0.0", "cubase": cubase, "project": project, "access": access]
+        }
+        m.access = AccessFile(raw: ["default": "assist", "clients": ["claude-code": "full", "old-script": "paused"], "allow": ["run_command"]])
+        let records: [JSON] = [["summary": "Set volume, pan … track=Drums volume_db=2.0", "recovery": "restore", "undo_steps": 0],
+                               ["summary": "Change notes track=Keys", "recovery": "undo", "undo_steps": 1],
+                               ["summary": "Set channel EQ track=Keys", "recovery": "restore", "undo_steps": 0]]
+        let set1: JSON = ["change_set": "cs_3", "name": "Punchier chorus", "client": "claude-code 2.1", "started": "2026-12-15T10:04:11", "status": "finished", "changes": 3, "project": "prj_1", "records": records]
+        let set2: JSON = ["change_set": "cs_2", "name": "Write MIDI notes", "client": "claude-code 2.1", "started": "2026-12-15T09:58:02", "status": "reverted", "changes": 1, "records": [JSON]()]
+        m.changeSets = [set1, set2]
+        var c = Comparison(id: "cmp-1", created: Date(), projectId: "prj_1", projectName: "Demo Song", from: "9.1.1.0", to: "17.1.1.0", tracks: [], aFile: "/nonexistent/A.wav")
+        c.aMetrics = Metrics(lufs: -14.2, truePeak: -1.1, lra: 4.0, correlation: 0.82, seconds: 20, sampleRate: 48000)
+        c.bMetrics = Metrics(lufs: -12.9, truePeak: -0.4, lra: 3.1, correlation: 0.79, seconds: 20, sampleRate: 48000)
+        c.changeSets = ["cs_3"]
+        c.changeSetNames = ["Punchier chorus"]
+        c.status = .readyToRenderB
+        m.comparisons = [c]
+        m.testResult = state == .ready ? ["HTTP http://127.0.0.1:7720/mcp: 63 tools, cubase_status from Cubase", "stdio bridge: 63 tools, cubase_status from Cubase"] : []
+        return m
+    }
+
+    static func render(to dir: URL) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let states: [(String, ConnectionState)] = [("closed", .cubaseClosed), ("inactive", .extensionInactive),
+                                                   ("failed", .connectionFailed("internal: x")), ("noproject", .noProject), ("ready", .ready)]
+        for (name, st) in states {
+            shot(MainView(fixedPage: st == .ready ? .overview : .setup).environmentObject(model(st)), dir.appendingPathComponent("state-\(name).png"))
+        }
+        for page in Page.allCases {
+            for dark in [false, true] {
+                shot(MainView(fixedPage: page).environmentObject(model(.ready)), dir.appendingPathComponent("page-\(page.rawValue.lowercased())\(dark ? "-dark" : "").png"), dark: dark)
+            }
+        }
+        print("snapshots in \(dir.path)")
+    }
+
+    static func shot<V: View>(_ view: V, _ url: URL, dark: Bool = false) {
+        let host = NSHostingView(rootView: view
+            .environment(\.colorScheme, dark ? .dark : .light)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let size = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = host.appearance
+        window.contentView = host
+        window.backgroundColor = dark ? .windowBackgroundColor : .windowBackgroundColor
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2)) // let SwiftUI finish its first pass
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    }
+}

@@ -1,0 +1,100 @@
+# The menu bar companion
+
+`Cubase MCP.app` is optional. MCP clients talk to the extension in Cubase directly; the app only helps you set it
+up, decide what assistants may do, see what they did, listen to it and take it back. Quitting the app changes
+nothing for connected clients. It talks to the extension through the same MCP endpoint as every client (as
+"Cubase MCP companion") and never contacts anything else unless you press **Check for updates**.
+
+`install.sh` puts it in `~/Applications`, the signed `.pkg` in `/Applications`.
+
+![Setup](images/companion-setup.png)
+
+## Pages
+
+| Page | What it does |
+|---|---|
+| Overview | Project, Cubase and extension versions, the endpoint, the latest change; **Test connection** (read-only: tools/list and `cubase_status` over HTTP and through the stdio bridge) |
+| Setup | The five steps from installation to a connected assistant, each checked live. Shown on first launch until the extension answered once |
+| Activity | Change sets, newest first: name, client, time, each change with its recovery kind and undo steps. **Revert this…** shows the plan first (`revert_changes` without `confirm`) |
+| Listen | A/B comparison of an edit and the demo song (below) |
+| Access | Pause, the default mode, consents in Assist, a mode per assistant (`access.json`, see the README) |
+| Connect | Install in Claude Desktop (the bundled `.mcpb`), add the bridge to Claude Desktop's configuration (other servers and settings are kept; an existing Cubase MCP entry is detected; a copy of the old file is kept as `claude_desktop_config.json.before-cubase-mcp`), the Claude Code command, HTTP and stdio configurations to copy, and a test of both transports |
+| Updates | Installed and loaded versions, the version kept for rollback, the latest release and its notes on request, **Roll back** |
+
+The menu bar symbol and the header show one of five states, always as text next to a symbol, never by color alone:
+Cubase is not running, extension not active (Cubase runs, nothing answers), connection problem (with the reason),
+no project open, ready. Every control has a VoiceOver label; the pages follow the system's light or dark appearance
+and are reachable by keyboard (Tab, Return, Escape; ⌘R reconnects).
+
+## Listening to an edit (A/B, Keep or Revert)
+
+![Listen](images/companion-listen.png)
+
+1. Enter a range (bars, `9.1.1.0`, or `marker:Chorus` … `marker:Chorus@end`; empty = the cycle marker "Chorus") and
+   optionally tracks, then **Render A (before)**. The render is copied out of the render cache into
+   `~/Library/Application Support/cubase-mcp/comparisons/<id>/`, so it stays while you compare.
+2. Ask your assistant for the change. The comparison picks up every change set made in that project after A, by
+   any client except the companion. The edits are applied in Cubase right away; the page says so.
+3. **Render B (after)** renders the same range and tracks. More changes after B: the page asks to render B again.
+4. Listen. A and B play at the same time from the same start, looped; **A**, **B** and **D** (B − A) switch what you
+   hear without restarting or drifting. **Match loudness** turns the louder one down to the quieter one (never up,
+   so it cannot clip); the files stay as they are. B − A is offered only when both have the same sample rate and
+   length. Loudness, true peak, loudness range and stereo correlation are shown for both; a silent render is said
+   to be silent instead of being matched.
+5. **Keep B** leaves the project as it is. **Revert to A…** runs `revert_changes` for the change sets, newest first,
+   and lists what was restored, undone, deleted, or left alone and why (a value you changed by hand since is a
+   conflict and stays). **Save B as…** keeps a copy anywhere; **Delete comparison** moves the comparison's own files
+   to the Trash.
+
+A comparison survives a restart of the app (`record.json`). If the project is closed, its comparisons say so and
+nothing is rendered or reverted for them; if B fails to render, the edits stay applied and can still be reverted.
+
+Checked against Cubase by `companion-live-test` (see CONTRIBUTING): the chorus of the demo song, a MIDI velocity
+edit and a channel EQ change by another client, A/B, revert, and a render after the revert that matches A within
+the render-to-render difference of the instruments (Groove Agent and HALion vary by about 0.2 dB between two
+renders of the same chorus), with the velocities and the EQ band exactly as before.
+
+## The demo song
+
+**Demo song…** on the Listen page builds a 16-bar song in A minor at 96 BPM in an **empty** project (File > New
+Project > Empty): Groove Agent SE drums, HALion Sonic bass and piano (stock Cubase Pro content), sections Intro,
+Verse and Chorus as cycle markers, the locators on the chorus. It is built with the same tools an assistant uses
+and written in this repository (`companion/Sources/CompanionCore/Demo.swift`, Apache-2.0), so there is no project file
+to ship or to keep in sync: to reset it, open a new empty project and build it again. If a sound cannot be found
+(a missing content set), the demo is built without it and says so.
+
+Prompts to try, what you should hear, and how to take it back:
+
+| Prompt | What changes | Taking it back |
+|---|---|---|
+| "Make the chorus punchier: more kick, a bit less keys." | Chorus kick louder, keys softer; intro and verse unchanged | Revert in Activity or Listen |
+| "Let the bass follow the drum groove." | The bass moves onto the hi-hat timing (straight here, so little changes) | One undo step |
+| "Which chords are in the chorus? Put a marker on each bar." | Markers Am, F, C, G on bars 9–12 | Revert, or delete the markers |
+| "Double the verse." | The verse repeats; the chorus starts four bars later | Revert |
+
+## Updates and rollback
+
+Sparkle was evaluated and not used for 1.0. It updates the app bundle that embeds it, but Cubase MCP is three pieces
+that must match (the extension, which may only be replaced while Cubase is closed; the stdio bridge; the app), and
+the extension can live in a per-user or a system folder. Sparkle would need its own EdDSA-signed appcast next to the
+GitHub releases and an installer script for the extension anyway. Instead:
+
+- **Updates** shows the installed and loaded versions and, when you ask, the latest release with its notes and a
+  link; downloads stay manual (the release page, `install.sh`, the `.pkg`).
+- `install.sh` refuses to replace anything while Cubase runs ("quit it first"), refuses a per-user copy when the
+  `.pkg` already installed one for all users (Cubase would find the extension twice; the app warns about the same),
+  and keeps the version it replaces in `~/Library/Application Support/cubase-mcp/previous`.
+- `install.sh --rollback` or **Roll back** swaps the installed and the kept version (extension and bridge); doing it
+  again goes forward. An interrupted download fails the checksum and a broken archive is refused; neither changes
+  what is installed.
+
+`tests/installer_test.sh` checks all of this in a throwaway home folder in CI, with the versions of extension,
+bridge, app and MCP bundle after every case.
+
+## Building
+
+`scripts/build_companion.sh [build]` compiles it with `swiftc` (the Command Line Tools are enough; SwiftPM's
+manifest does not link with them, and SwiftUI's `@State` macro plugin is missing there, so view state uses a small
+`ObservableObject` box). Outputs: `build/companion/Cubase MCP.app`, `companion-core-test` (CI) and
+`companion-live-test` (against Cubase). `"Cubase MCP" --snapshot DIR` renders every page in simulated states, light
+and dark, to PNG files.

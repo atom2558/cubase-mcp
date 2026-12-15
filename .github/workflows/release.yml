@@ -45,6 +45,11 @@ jobs:
       - name: Tests (test host, no Cubase)
         run: scripts/ci_tests.sh build test-results
 
+      - name: Menu bar companion
+        run: |
+          scripts/build_companion.sh build
+          build/companion/companion-core-test
+
       - name: Import signing certificates
         id: certs
         env:
@@ -77,16 +82,13 @@ jobs:
           echo "signed=1" >> "$GITHUB_OUTPUT"
 
       - name: Package
-        run: scripts/package_release.sh build
+        run: REQUIRE_COMPANION=1 scripts/package_release.sh build
 
       - name: Verify release files
         run: scripts/verify_release.sh dist $([ "${{ steps.certs.outputs.signed }}" = 1 ] && echo --signed)
 
       - name: Installer test (throwaway home folder)
-        run: |
-          home="$RUNNER_TEMP/home"; mkdir -p "$home/.Trash"
-          HOME="$home" bash dist/install.sh --from dist/CubaseMCP-macos-arm64.zip
-          "$home/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio" --version
+        run: tests/installer_test.sh dist
 
       - name: Release notes from CHANGELOG.md
         run: |
