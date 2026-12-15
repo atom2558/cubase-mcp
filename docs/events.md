@@ -1,7 +1,7 @@
 # Events: what happened in Cubase between two calls
 
-Status: steps 1-3 of the proposal below are implemented (2026-12-15, verified live in Cubase Pro 16.0.5.174).
-Steps 4 and 5 and transport events are open.
+Status: steps 1-4 of the proposal below are implemented, with mixer and transport events (2026-12-15, verified
+live in Cubase Pro 16.0.5.174). Step 5 is optional and open.
 
 ## What a client gets
 
@@ -12,10 +12,14 @@ Steps 4 and 5 and transport events are open.
 | `project.edited` | an undoable edit of the project. `by: "user"` for an edit in Cubase's window (detected from Cubase's change notification, then compared with the last known state of tracks, notes, markers and tempo), otherwise the client label of the MCP client that made it | `tracks` changed / added / removed / renamed, `markers_changed`, `tempo_changed`, `may_conflict_with` (change sets whose tracks the user touched), or `tool`, `change_set` for a client's edit; always `summary` |
 | `project.opened`, `project.closed` | the active project changed (checked once a second) | `project {id, name, tracks}` |
 | `selection.changed` | the user selected other parts or notes; only while some client listens (a call to `wait_for_event`, `get_events`, `events/poll` or an open `events/stream` in the last 60 s), stable for one second | `empty`, `parts` (at most 20, with ids), `note_count` |
+| `mixer.changed` | the user moved a fader or pan, or switched mute or solo (not in Cubase's undo history, so Cubase sends no notification: the mixer is read every second while some client listens, every five seconds otherwise, and before a tool changes the project); reported once the value stopped moving | `channels` with `changes` per value (`from`, `to`), `may_conflict_with` |
+| `transport.started`, `transport.stopped` | playback or recording started or stopped (read four times a second through `ITransportDevice3::isRunning`, [internals.md](internals.md#6b-change-notifications--verified)); `by` the user, or the client whose `transport` call did it | `summary` |
 | `render.finished` | `export_mix`, `analyze_audio`, `compare_tracks` or `compare_reference` rendered a file | `file`, `tool` |
 
-Not reported: non-undoable changes (mixer, mute), and transport (play, stop, locate): Cubase sends no notification
-for them that the extension can receive (see below).
+Not reported: plug-in parameters, inserts, sends, EQ and automation changed by hand (not compared), the cursor
+position and locating (reading the cursor needs the locator trick, which is not done in a poll). While a render
+runs, the mixer and the transport are not checked: renders switch solo buttons for stems and run the engine.
+`diagnostics` lists the feature `events` with the internals it needs.
 
 A client is never told about its own edits (it already has the result). Payloads are data: ids, names, ranges and a
 plain summary.
@@ -77,8 +81,10 @@ Consequences:
   the dependency to the new root. Before relying on `removeDependent` for a project that is already closed,
   decompile `UpdateHandler::removeDependent` (it must not touch the dead object).
 - **Selection**: poll `getSelection` (ids only) while a client listens, every 250-500 ms, report changes debounced.
-- **Transport state**: open. Next: the transport's `IController` values (names from the decompiled
-  `TransportDevice` constructor) or the projectplugin `Transport` service; never the locator trick in a poll.
+- **Transport state**: `ITransportRegistry` (two slots) holds a single pointer, not a list of listeners: registering
+  there would push out Cubase's own. Comparing the `TransportDevice` memory stopped and playing showed one byte
+  that `ITransportDevice3` slot 5 returns (`isRunning`, a plain field read, fingerprinted like the other internals).
+  It is polled; the cursor position is not (only through the locator trick).
 - **Render finished**: already delivered as progress and the result; with the Tasks extension a client can let it
   run in the background.
 
@@ -119,8 +125,9 @@ In this order; each step works on its own. Steps 1-3 are implemented as describe
 3. **Events extension** on the 2026-07-28 endpoint (`events/list`, `events/poll`, `events/stream`; cursor = journal
    sequence; no webhooks). The bridge passes it through for stdio clients. Payloads are data only (ids, names,
    ranges), never text that reads like an instruction, since the client treats them as untrusted input anyway.
-4. **Companion**: Activity and the Listen page update from `events/stream` instead of polling, and can show "you
-   changed this by hand" next to a change set.
+4. **Companion** (done): it subscribes to `project.edited` and `mixer.changed` through `events/stream`, refreshes
+   Activity and Listen at once, lists your recent edits in Cubase and marks change sets you changed by hand since
+   ("a revert keeps your edits"). It still reads the connection state every 3 seconds.
 5. Optional: a channel mode in `cubase-mcp-stdio` (legacy handshake only) for Claude Code users who opt into
    channels; skip unless asked for, while it needs a development flag.
 

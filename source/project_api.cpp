@@ -5236,6 +5236,28 @@ json digest (const TimeMap& tm)
 	return r;
 }
 
+int transportRunning ()
+{
+	static const TUID kTransportDeviceCID = INLINE_UID (0x04521A9D, 0x85484860, 0x9242C980, 0x902A7281);
+	int out = -1;
+	json r = run ([&] {
+		auto ctx = Introspect::lookup ("context");
+		IHostClassesRaw* hc = nullptr;
+		if (!ctx || ctx->queryInterface (kHostClassesIID, (void**)&hc) != kResultOk || !hc)
+			return json (false);
+		// a singleton: like the project information, the instance is Cubase's own and is not released
+		FUnknown* td = nullptr;
+		bool ok = hc->createInstance (kTransportDeviceCID, &td) == kResultOk && td;
+		hc->release ();
+		if (ok)
+			out = (vcall<uint8> (td, TransportSlot::IsRunning) & 1) ? 1 : 0;
+		return json (true);
+	});
+	if (r.is_object () && r.contains ("error"))
+		return -1;
+	return out;
+}
+
 FUnknown* projectIdentity (std::string* id)
 {
 	FUnknown* out = nullptr;

@@ -131,6 +131,11 @@ constexpr Abi::Method GetGain {"VSTVolumeValue::getGain", 116};
 constexpr Abi::Method SetGain {"VSTVolumeValue::setGain", 118};
 } // namespace MixSlot
 
+// Transport::TransportDevice (host class singleton), its ITransportDevice3 subobject
+namespace TransportSlot {
+constexpr Abi::Method IsRunning {"ITransportDevice3::isRunning", 5}; // () -> bool: playing or recording (a byte field)
+} // namespace TransportSlot
+
 namespace FxSlot {
 // IValue2 (subobject of Binding values)
 constexpr Abi::Method GetString {"IValue2::getString", 3};

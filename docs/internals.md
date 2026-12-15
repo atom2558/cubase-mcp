@@ -500,6 +500,12 @@ returns Cubase's `Steinberg::UpdateHandler`, the dependency mechanism of the VST
 | track objects, the folder track | nothing for rename or notes (only the root reports) |
 | `Transport::TransportDevice` (singleton via host classes), `SelectionProvider` | nothing for play, stop, cycle, locate or selection; `IController::lookup` on the transport device found none of 239 candidate value names |
 
+`Transport::TransportDevice` (host class `04521A9D-85484860-9242C980-902A7281`, a singleton; `createInstance`
+returns its `ITransportDevice3` subobject at +696): slot 5 `isRunning()` returns a byte field (true while playing or
+recording; verified by comparing the object's memory stopped and playing, and live with play and stop by hand and
+through the `transport` tool). `ITransportRegistry` (subobject +720) has two methods that set and clear a single
+pointer: not a listener list, so cubase-mcp does not register there.
+
 The notification says only that something changed; what changed comes from comparing a digest of the project
 (tracks, parts, note count and hash, markers, tempo) with the one taken after the last tool call. Not explored yet:
 `IProjectNotification`, `IProjectStorageNotification` and `IApplicationEventHook` / `IEventHookRegistry`

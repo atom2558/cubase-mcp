@@ -114,7 +114,7 @@ try:
            json.dumps(d["capabilities"]))
     lst = rpc("events/list")["result"]
     names = [e["name"] for e in lst["events"]]
-    report(lst["resultType"] == "complete" and names == ["project.edited", "project.opened", "project.closed", "selection.changed", "render.finished"],
+    report(lst["resultType"] == "complete" and names == ["project.edited", "project.opened", "project.closed", "selection.changed", "mixer.changed", "transport.started", "transport.stopped", "render.finished"],
            "events/list: the five event types", str(names))
     report(all(set(e["delivery"]) == {"poll", "push"} and "inputSchema" in e and "payloadSchema" in e for e in lst["events"]),
            "every type: poll and push, input and payload schema")
@@ -268,7 +268,7 @@ try:
         return json.loads(br.stdout.readline()) if r else None
     send({"jsonrpc": "2.0", "id": 1, "method": "events/list", "params": {"_meta": meta("ev-stdio")}})
     m = recv()
-    report(m and len(m.get("result", {}).get("events", [])) == 5, "stdio: events/list")
+    report(m and len(m.get("result", {}).get("events", [])) == 8, "stdio: events/list")
     send({"jsonrpc": "2.0", "id": 2, "method": "events/stream", "params": {"name": "project.opened", "cursor": None, "_meta": meta("ev-stdio")}})
     m = recv()
     report(m and m.get("method") == "notifications/events/active", "stdio: stream opens", json.dumps(m)[:150])

@@ -24,6 +24,9 @@ enum Snapshots {
         let set1: JSON = ["change_set": "cs_3", "name": "Punchier chorus", "client": "claude-code 2.1", "started": "2026-12-15T10:04:11", "status": "finished", "changes": 3, "project": "prj_1", "records": records]
         let set2: JSON = ["change_set": "cs_2", "name": "Write MIDI notes", "client": "claude-code 2.1", "started": "2026-12-15T09:58:02", "status": "reverted", "changes": 1, "records": [JSON]()]
         m.changeSets = [set1, set2]
+        m.handEdits.ingest(["name": "project.edited", "timestamp": "2026-12-15T10:06:40.120Z",
+                            "data": ["by": "user", "project": ["id": "prj_1"], "may_conflict_with": ["cs_3"],
+                                     "summary": "The user edited \"Demo Song\" in Cubase: Demo Keys (touches change set cs_3)"]])
         var c = Comparison(id: "cmp-1", created: Date(), projectId: "prj_1", projectName: "Demo Song", from: "9.1.1.0", to: "17.1.1.0", tracks: [], aFile: "/nonexistent/A.wav")
         c.aMetrics = Metrics(lufs: -14.2, truePeak: -1.1, lra: 4.0, correlation: 0.82, seconds: 20, sampleRate: 48000)
         c.bMetrics = Metrics(lufs: -12.9, truePeak: -0.4, lra: 3.1, correlation: 0.79, seconds: 20, sampleRate: 48000)

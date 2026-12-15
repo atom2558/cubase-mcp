@@ -48,6 +48,10 @@ nlohmann::json digestNow ();
 nlohmann::json mayConflict (const std::vector<std::string>& trackIds, const std::vector<std::string>& trackNames, const std::string& project);
 /** ProjectApi::getSelection with the project's time map. */
 nlohmann::json selectionNow (int maxNotes);
+/** A render runs, or ended less than graceMs ago (it may switch solo buttons and run the engine). */
+bool rendering (int graceMs);
+/** The client whose transport call ended less than withinMs ago, or "". */
+std::string transportClient (int withinMs);
 /** Whether the user paused Cubase MCP (access.json). */
 bool paused ();
 

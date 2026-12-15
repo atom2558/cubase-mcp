@@ -8,6 +8,10 @@
 // - the active project (opened, closed, switched): compared once a second; Cubase sends no notification for it.
 // - the selection: read twice a second while somebody listens (a stream, a wait, a recent poll); Cubase sends
 //   no notification for it either.
+// - the mixer (volume, pan, mute, solo; not in the undo history, so no notification): read every second while
+//   somebody listens, every five seconds otherwise, and before a tool changes the project.
+// - the transport (playing or not): ITransportDevice3::isRunning, four times a second.
+// Renders switch solo buttons and may run the engine: mixer and transport are left alone while one runs.
 // All Cubase access runs through ProjectApi (on Cubase's main thread); update() itself only sets a flag.
 #include "watch.h"
 #include "events.h"
@@ -21,6 +25,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <map>
 #include <set>
@@ -93,6 +98,10 @@ static std::string gSelection;       // selection digest last reported
 static std::string gSelectionPending;
 static int gSelectionStable = 0;
 static bool gSelectionKnown = false;
+static json gMixer;                  // channel id -> values, as the clients left them
+static json gMixerPending;           // a different state seen once, reported when it is seen again
+static int gTransport = -1;          // 1 running, 0 stopped, -1 not known yet
+static bool gTransportWarned = false;
 
 static std::atomic<bool> gRunning {false};
 static std::atomic<bool> gLoopDone {true};
@@ -205,6 +214,132 @@ static void checkContent (bool clientsChange)
 	Events::emit ("project.edited", ev, "user");
 }
 
+static json mixerNow ()
+{
+	json m = json::object ();
+	json r = P::getMixer (json::object ());
+	for (auto& c : r.value ("channels", json::array ()))
+	{
+		if (!c.contains ("id"))
+			continue;
+		auto r1 = [] (const json& v, double step) { return v.is_number () ? std::round (v.get<double> () / step) * step : 0.0; };
+		m[c["id"].get<std::string> ()] = {{"track", c.value ("track", "")},
+		                                  {"volume_db", r1 (c.value ("volume_db", json (0.0)), 0.1)},
+		                                  {"pan", r1 (c.value ("pan", json (0.0)), 0.01)},
+		                                  {"mute", c.value ("mute", false)},
+		                                  {"solo", c.value ("solo", false)}};
+	}
+	return m;
+}
+
+/** The mixer against the clients' state. rebase: take it as the new state (a tool changed it). immediate: report a
+ *  difference now instead of waiting until it is seen twice. Caller holds gStateMutex. */
+static void checkMixer (bool rebase, bool immediate)
+{
+	if (gProjectId.empty ())
+		return;
+	json now;
+	try
+	{
+		now = mixerNow ();
+	}
+	catch (const std::exception&)
+	{
+		return;
+	}
+	if (rebase || gMixer.is_null ())
+	{
+		gMixer = now;
+		gMixerPending = nullptr;
+		return;
+	}
+	if (now == gMixer)
+	{
+		gMixerPending = nullptr;
+		return;
+	}
+	if (!immediate && now != gMixerPending)
+	{ // still moving, or seen for the first time
+		gMixerPending = now;
+		return;
+	}
+	json channels = json::array ();
+	std::vector<std::string> ids, names;
+	std::string summary = "The user changed the mixer in Cubase:";
+	std::string sep = " ";
+	for (auto& [id, v] : now.items ())
+	{
+		if (!gMixer.contains (id))
+			continue; // a new channel: its track's edit is reported by project.edited
+		json changes = json::object ();
+		std::string what;
+		for (const char* k : {"volume_db", "pan", "mute", "solo"})
+			if (gMixer[id][k] != v[k])
+			{
+				changes[k] = {{"from", gMixer[id][k]}, {"to", v[k]}};
+				char b[64];
+				if (v[k].is_boolean ())
+					snprintf (b, sizeof (b), "%s %s", k, v[k].get<bool> () ? "on" : "off");
+				else if (std::string (k) == "volume_db")
+					snprintf (b, sizeof (b), "volume %.1f dB", v[k].get<double> ());
+				else
+					snprintf (b, sizeof (b), "pan %.2f", v[k].get<double> ());
+				what += (what.empty () ? "" : ", ") + std::string (b);
+			}
+		if (changes.empty ())
+			continue;
+		std::string track = v.value ("track", "");
+		channels.push_back ({{"id", id}, {"track", track}, {"changes", changes}});
+		ids.push_back (id);
+		names.push_back (track);
+		summary += sep + track + " " + what;
+		sep = "; ";
+	}
+	gMixer = now;
+	gMixerPending = nullptr;
+	if (channels.empty ())
+		return;
+	json ev = {{"by", "user"}, {"project", {{"id", gProjectId}, {"name", gProjectName}}}, {"channels", channels}};
+	json conflicts = Tools::mayConflict (ids, names, gProjectId);
+	if (!conflicts.empty ())
+	{
+		ev["may_conflict_with"] = conflicts;
+		summary += " (touches change set " + conflicts[0].get<std::string> () + (conflicts.size () > 1 ? " and others" : "") + ")";
+	}
+	ev["summary"] = summary;
+	Events::emit ("mixer.changed", ev, "user");
+}
+
+/** Playing or not. Caller holds gStateMutex. */
+static void checkTransport ()
+{
+	if (Tools::rendering (1500))
+	{
+		gTransport = -1; // what the render did is not the user's: read it fresh afterwards
+		return;
+	}
+	int r = P::transportRunning ();
+	if (r < 0)
+	{
+		if (!gTransportWarned)
+			log ("watch: the transport state cannot be read on this build; no transport events");
+		gTransportWarned = true;
+		return;
+	}
+	if (gTransport < 0 || r == gTransport)
+	{
+		gTransport = r;
+		return;
+	}
+	gTransport = r;
+	std::string client = Tools::transportClient (2000);
+	std::string who = client.empty () ? "The user" : client;
+	json ev = {{"by", client.empty () ? "user" : "client"}, {"summary", who + (r ? " started playback" : " stopped playback")}};
+	if (!client.empty ())
+		ev["client"] = client;
+	Events::emit (r ? "transport.started" : "transport.stopped", ev, client.empty () ? "user" : client);
+}
+
 /** The active project: opened, closed, switched. Caller holds gStateMutex. */
 static void checkProject ()
 {
@@ -219,6 +354,8 @@ static void checkProject ()
 	gWatched = nullptr;
 	gProjectId = id;
 	gBaseline = nullptr;
+	gMixer = nullptr;
+	gMixerPending = nullptr;
 	gSelectionKnown = false;
 	if (!ident)
 	{
@@ -234,6 +371,7 @@ static void checkProject ()
 	else
 		log ("watch: cannot register for change notifications of %s", id.c_str ());
 	checkContent (true);
+	checkMixer (true, false);
 	Events::emit ("project.opened", {{"project", projectRef ()}, {"summary", label (gProjectName) + " is now the open project"}}, "user");
 }
 
@@ -322,7 +460,7 @@ static void loop ()
 	{
 		~Done () { gLoopDone = true; }
 	} done;
-	long long lastProject = 0, lastSelection = 0;
+	long long lastProject = 0, lastSelection = 0, nextMixer = 0;
 	while (gRunning)
 	{
 		std::this_thread::sleep_for (std::chrono::milliseconds (250));
@@ -345,6 +483,10 @@ static void loop ()
 			gClientChanged = false;
 			gDirty = false;
 			checkContent (true);
+			if (!Tools::rendering (1500))
+				checkMixer (true, false);
+			else
+				gMixer = nullptr; // taken fresh after the render
 		}
 		else if (gDirty && now - gLastUpdateMs >= 400 && !gProjectId.empty ())
 		{
@@ -355,6 +497,13 @@ static void loop ()
 		{
 			lastSelection = now;
 			checkSelection ();
+		}
+		if (!gProjectId.empty ())
+			checkTransport ();
+		if (now >= nextMixer && !Tools::rendering (1500))
+		{
+			checkMixer (false, false);
+			nextMixer = now + (!gMixerPending.is_null () || Events::interested () ? 1000 : 5000);
 		}
 	}
 }
@@ -371,11 +520,18 @@ void start ()
 			    gClientChanged = false;
 			    gDirty = false;
 			    checkContent (true);
+			    if (!Tools::rendering (1500))
+				    checkMixer (true, false);
 		    }
-		    else if (gDirty && !gProjectId.empty ())
+		    else
 		    {
-			    gDirty = false;
-			    checkContent (false);
+			    if (gDirty && !gProjectId.empty ())
+			    {
+				    gDirty = false;
+				    checkContent (false);
+			    }
+			    if (!Tools::rendering (1500))
+				    checkMixer (false, true);
 		    }
 	    },
 	    [] {

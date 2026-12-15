@@ -114,6 +114,14 @@ struct ActivityPage: View {
             if model.changeSets.isEmpty {
                 Text("No changes by assistants in this Cubase session yet.").foregroundStyle(.secondary)
             }
+            let mine = model.handEdits.recent(in: model.projectId)
+            if !mine.isEmpty {
+                Text("Your edits in Cubase").font(.subheadline.bold())
+                ForEach(Array(mine.enumerated()), id: \.offset) { _, e in
+                    Text("\(e.localTime) · \(e.summary)").font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(model.changeSets.enumerated()), id: \.offset) { _, s in ChangeSetRow(set: s, onRevert: preview) }
@@ -152,12 +160,14 @@ struct ActivityPage: View {
 }
 
 struct ChangeSetRow: View {
+    @EnvironmentObject var model: AppModel
     let set: JSON
     let onRevert: (String) -> Void
     @StateObject private var uiOpen = Box<Bool>(false)
 
     var body: some View {
         let records = set["records"] as? [JSON] ?? []
+        let byHand = model.handEdits.touching(set["change_set"] as? String ?? "")
         DisclosureGroup(isExpanded: $uiOpen.v) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(Array(records.enumerated()), id: \.offset) { _, r in
@@ -173,6 +183,10 @@ struct ChangeSetRow: View {
                 Text(set["name"] as? String ?? "").bold()
                 Text("\(set["client"] as? String ?? "") · \((set["started"] as? String ?? "").suffix(8)) · \(set["changes"] as? Int ?? 0) change(s) · \(set["status"] as? String ?? "")")
                     .font(.caption).foregroundStyle(.secondary)
+                if !byHand.isEmpty {
+                    Label("Changed by hand in Cubase since (\(byHand.count)×): a revert keeps your edits", systemImage: "hand.raised")
+                        .font(.caption).help(byHand.map(\.summary).joined(separator: "\n"))
+                }
             }
         }
         .accessibilityElement(children: .contain)

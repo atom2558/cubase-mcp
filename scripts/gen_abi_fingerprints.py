@@ -107,6 +107,7 @@ METHODS = [
     ("ICurvePoint::getValue", "N9Steinberg11ICurvePointE", 7),
     ("ICurvePoint::setValue", "N9Steinberg11ICurvePointE", 8),
     ("IController::lookup", "N9Steinberg11IControllerE", 4),
+    ("ITransportDevice3::isRunning", "N9Steinberg17ITransportDevice3E", 5),
     ("IValue2::getString", "N9Steinberg7IValue2E", 3),
     ("IValue2::setInt", "N9Steinberg7IValue2E", 6),
     ("IValue2::fromString", "N9Steinberg7IValue2E", 18),

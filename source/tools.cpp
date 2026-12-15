@@ -418,6 +418,27 @@ static double renderFraction (const std::string& dir, std::filesystem::file_time
 	return std::clamp ((double)(size - dataAt) / (seconds * byteRate), 0.0, 1.0);
 }
 
+static std::atomic<int> gRendering {0};
+static std::atomic<long long> gRenderEndMs {0};
+static std::atomic<long long> gTransportCallMs {0};
+static std::mutex gTransportClientMutex;
+static std::string gTransportClient;
+
+static long long steadyNowMs ()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+}
+
+struct RenderingScope
+{
+	RenderingScope () { ++gRendering; }
+	~RenderingScope ()
+	{
+		gRenderEndMs = steadyNowMs ();
+		--gRendering;
+	}
+};
+
 /** While Cubase renders (its main thread busy in the export loop): report progress and, once the call is
  *  cancelled, press the cancel button of Cubase's export dialog. */
 class RenderWatch
@@ -565,6 +586,7 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	std::this_thread::sleep_for (std::chrono::milliseconds (150));
 	std::string fmt = format == "aiff" ? "AIFF" : "WAV";
 	throwIfCancelled ();
+	RenderingScope rendering; // the event watcher leaves the mixer and the transport alone meanwhile
 	json solo; // with 'tracks': only those are audible during the render, the solo state is restored after
 	if (a.contains ("tracks"))
 		solo = P::soloOnly (a["tracks"]);
@@ -2579,13 +2601,13 @@ t.push_back ({"list_presets",
 	t.push_back ({"get_events",
 	              "What happened in Cubase",
 	              "Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, "
-	              "markers, tempo; with the change sets it may conflict with), opened or closed a project, changed the "
-	              "selection; another MCP client changed something or finished a render. Without cursor: the latest "
+	              "markers, tempo; with the change sets it may conflict with), moved faders or mute/solo buttons, started or "
+	              "stopped playback, opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest "
 	              "events; with the cursor of an earlier answer: what came after it. Every other tool result already "
 	              "lists what happened since your previous call (since_your_last_call). Changes nothing.",
 	              obj ({{"cursor", str ("From an earlier get_events or wait_for_event answer: only what came after it")},
 	                    {"types", {{"type", "array"},
-	                               {"items", {{"type", "string"}, {"enum", {"project.edited", "project.opened", "project.closed", "selection.changed", "render.finished"}}}},
+	                               {"items", {{"type", "string"}, {"enum", {"project.edited", "project.opened", "project.closed", "selection.changed", "mixer.changed", "transport.started", "transport.stopped", "render.finished"}}}},
 	                               {"description", "Only these event types (default: all)"}}},
 	                    {"limit", integer ("Most events to return (default 20, at most 200)")}}),
 	              {true, false, true},
@@ -2593,13 +2615,13 @@ t.push_back ({"list_presets",
 
 	t.push_back ({"wait_for_event",
 	              "Wait for the user",
-	              "Wait until something happens in Cubase that you did not cause: the user edits the project, selects "
-	              "something, opens another project; another client changes something or finishes a render. Use it when "
+	              "Wait until something happens in Cubase that you did not cause: the user edits the project, changes the "
+	              "mixer, selects something, starts or stops playback, opens another project; another client changes something or finishes a render. Use it when "
 	              "the user says they will do something in Cubase first (\"I'll select the notes\", \"tell me when I've "
 	              "recorded the take\"). Returns the event(s) and a cursor, or timed_out. Waiting changes nothing and can "
 	              "be cancelled.",
 	              obj ({{"types", {{"type", "array"},
-	                               {"items", {{"type", "string"}, {"enum", {"project.edited", "project.opened", "project.closed", "selection.changed", "render.finished"}}}},
+	                               {"items", {{"type", "string"}, {"enum", {"project.edited", "project.opened", "project.closed", "selection.changed", "mixer.changed", "transport.started", "transport.stopped", "render.finished"}}}},
 	                               {"description", "Only these event types (default: all)"}}},
 	                    {"cursor", str ("Wait for what comes after this cursor (from get_events or an earlier wait); default: from now")},
 	                    {"timeout_s", number ("Longest wait in seconds (default 120, at most 600)")}}),
@@ -2798,6 +2820,13 @@ static const std::vector<Feature>& features ()
 	     }},
 	    {"transport", "Transport, locators, undo, Cubase commands", {"transport", "locators", "undo", "run_command", "list_commands"}, {},
 	     [] { cubase ({{"command", "Locators"}, {"action", "Get"}}); }},
+	    // no tools of their own to refuse: get_events and wait_for_event work without these, only some events are missing
+	    {"events", "Events from Cubase: edits by hand, mixer, playback, selection (get_events, wait_for_event, events/stream)", {},
+	     {"IProjectObject2::isSelected", "ITransportDevice3::isRunning"},
+	     [] {
+		     if (P::transportRunning () < 0)
+			     throw std::runtime_error ("Cubase internal 'ITransportDevice3::isRunning' cannot be read: no playback events");
+	     }},
 	};
 	return f;
 }
@@ -4149,6 +4178,16 @@ static json waitForEvent (const json& a)
 
 std::mutex& changeMutex () { return gChangeMutex; }
 
+bool rendering (int graceMs) { return gRendering > 0 || steadyNowMs () - gRenderEndMs < graceMs; }
+
+std::string transportClient (int withinMs)
+{
+	if (steadyNowMs () - gTransportCallMs > withinMs)
+		return "";
+	std::lock_guard<std::mutex> l (gTransportClientMutex);
+	return gTransportClient;
+}
+
 json digestNow () { return P::digest (timeMap ()); }
 
 json selectionNow (int maxNotes) { return P::getSelection ({{"max_notes", maxNotes}}, timeMap ()); }
@@ -4288,6 +4327,12 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 	}
 	if (changes)
 		Events::afterClientChange (); // what Cubase reports about this change is the client's, not the user's
+	if (name == "transport")
+	{ // play, stop, record: the transport event that follows is this client's
+		std::lock_guard<std::mutex> l (gTransportClientMutex);
+		gTransportClient = tClient;
+		gTransportCallMs = steadyNowMs ();
+	}
 	if (!r.isError && (name == "export_mix" || name == "compare_tracks" || name == "compare_reference" ||
 	                   (name == "analyze_audio" && !args.contains ("file"))) &&
 	    r.structured.contains ("file") && r.structured["file"].is_string ())

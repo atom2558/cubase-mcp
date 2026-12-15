@@ -117,6 +117,11 @@ static const json& types ()
 		                      {"name", {{"type", "string"}}},
 		                      {"change", {{"enum", {"changed", "added", "removed", "renamed"}}}},
 		                      {"was", {{"type", "string"}, {"description", "Old name (renamed)"}}}}}};
+		json channelChange = {{"type", "object"},
+		                      {"properties",
+		                       {{"id", {{"type", "string"}}},
+		                        {"track", {{"type", "string"}}},
+		                        {"changes", {{"type", "object"}, {"description", "Per value (volume_db, pan, mute, solo): {from, to}"}}}}}};
 		return json::array ({
 		    {{"name", "project.edited"},
 		     {"title", "Project edited"},
@@ -165,6 +170,36 @@ static const json& types ()
 		         {"note_count", {{"type", "integer"}}},
 		         {"summary", summary}}},
 		       {"required", {"empty", "summary"}}}}},
+		    {{"name", "mixer.changed"},
+		     {"title", "Mixer changed by the user"},
+		     {"description", "The user moved a fader or pan knob, or switched mute or solo in Cubase (these are not in Cubase's undo "
+		                     "history, so project.edited does not report them). Checked every second while somebody listens, every five "
+		                     "seconds otherwise; reported once the value stopped moving. may_conflict_with lists change sets that set the "
+		                     "same channels."},
+		     {"delivery", {"poll", "push"}},
+		     {"inputSchema", withOwn (json::object ())},
+		     {"payloadSchema",
+		      {{"type", "object"},
+		       {"properties",
+		        {{"by", {{"enum", {"user"}}}},
+		         {"project", projectRef},
+		         {"channels", {{"type", "array"}, {"items", channelChange}}},
+		         {"may_conflict_with", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+		         {"summary", summary}}},
+		       {"required", {"by", "channels", "summary"}}}}},
+		    {{"name", "transport.started"},
+		     {"title", "Playback started"},
+		     {"description", "Cubase's transport started (play or record), by the user or by a client's transport call."},
+		     {"delivery", {"poll", "push"}},
+		     {"inputSchema", withOwn (json::object ())},
+		     {"payloadSchema", {{"type", "object"}, {"properties", {{"by", {{"enum", {"user", "client"}}}}, {"client", {{"type", "string"}}}, {"summary", summary}}}, {"required", {"by", "summary"}}}}},
+		    {{"name", "transport.stopped"},
+		     {"title", "Playback stopped"},
+		     {"description", "Cubase's transport stopped, by the user or by a client's transport call. After a take, get_notes or "
+		                     "project_overview shows what was recorded (project.edited reports the new part)."},
+		     {"delivery", {"poll", "push"}},
+		     {"inputSchema", withOwn (json::object ())},
+		     {"payloadSchema", {{"type", "object"}, {"properties", {{"by", {{"enum", {"user", "client"}}}}, {"client", {{"type", "string"}}}, {"summary", summary}}}, {"required", {"by", "summary"}}}}},
 		    {{"name", "render.finished"},
 		     {"title", "Render finished"},
 		     {"description", "A render by an MCP client is done (export_mix and the tools that render): the file and the range."},

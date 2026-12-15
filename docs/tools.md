@@ -962,7 +962,7 @@ Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | 
 
 **What happened in Cubase**
 
-Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, markers, tempo; with the change sets it may conflict with), opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest events; with the cursor of an earlier answer: what came after it. Every other tool result already lists what happened since your previous call (since_your_last_call). Changes nothing.
+Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, markers, tempo; with the change sets it may conflict with), moved faders or mute/solo buttons, started or stopped playback, opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest events; with the cursor of an earlier answer: what came after it. Every other tool result already lists what happened since your previous call (since_your_last_call). Changes nothing.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -974,7 +974,7 @@ Events in Cubase that you did not cause: the user edited the project by hand (tr
 
 **Wait for the user**
 
-Wait until something happens in Cubase that you did not cause: the user edits the project, selects something, opens another project; another client changes something or finishes a render. Use it when the user says they will do something in Cubase first ("I'll select the notes", "tell me when I've recorded the take"). Returns the event(s) and a cursor, or timed_out. Waiting changes nothing and can be cancelled.
+Wait until something happens in Cubase that you did not cause: the user edits the project, changes the mixer, selects something, starts or stops playback, opens another project; another client changes something or finishes a render. Use it when the user says they will do something in Cubase first ("I'll select the notes", "tell me when I've recorded the take"). Returns the event(s) and a cursor, or timed_out. Waiting changes nothing and can be cancelled.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

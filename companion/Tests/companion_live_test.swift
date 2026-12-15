@@ -10,6 +10,13 @@ import CompanionCore
 import Foundation
 
 var failures = 0
+final class EventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [JSON] = []
+    func add(_ e: JSON) { lock.withLock { items.append(e) } }
+    var all: [JSON] { lock.withLock { items } }
+}
+
 func check(_ ok: Bool, _ name: String, _ detail: @autoclosure () -> String = "") {
     if !ok { failures += 1 }
     let d = detail()
@@ -58,6 +65,12 @@ func main() async {
         let jitter = abs((mA2.lufs ?? 0) - (mA.lufs ?? 0))
         print(String(format: "     renders of the unchanged chorus differ by %.2f dB", jitter))
 
+        // the companion listens: the assistant's edit arrives as an event, at once
+        let heard = EventBox()
+        let stream = EventStream(clientName: "Cubase MCP companion (live test)", name: "project.edited")
+        stream.start(onEvent: { heard.add($0) })
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+
         // the assistant: one named change set with a MIDI edit and a channel EQ change
         _ = try await assistant.call("begin_changes", ["name": "Punchier chorus"])
         let keys = try await assistant.call("get_notes", ["track": "Demo Keys", "from": "marker:Chorus", "to": "marker:Chorus@end"])
@@ -65,6 +78,12 @@ func main() async {
         _ = try await assistant.call("edit_notes", ["changes": ids.map { ["id": $0, "velocity": 127] as JSON }])
         _ = try await assistant.call("set_channel_eq", ["track": "Demo Keys", "bands": [["band": 2, "on": true, "freq_hz": 1000, "gain_db": 9]]])
         _ = try await assistant.call("end_changes")
+        for _ in 0 ..< 20 where heard.all.isEmpty { try await Task.sleep(nanoseconds: 250_000_000) }
+        stream.stop()
+        let byAssistant = heard.all.filter { ($0["data"] as? JSON)?["by"] as? String == "client" }
+        let byUser = heard.all.filter { ($0["data"] as? JSON)?["by"] as? String == "user" }
+        check(!byAssistant.isEmpty && byUser.isEmpty, "events/stream: the assistant's edits arrive, none taken for the user's",
+              "\(heard.all.compactMap { ($0["data"] as? JSON)?["summary"] as? String })")
         let sets = (try await app.call("list_changes", ["limit": 10]))["change_sets"] as? [JSON] ?? []
         let since = Comparison.changesSince(sets, project: project["id"] as? String ?? "", aTime: started)
         check(since.map(\.name) == ["Punchier chorus"], "the comparison finds the assistant's change set (not the demo's or the renders)", "\(since.map(\.name))")

@@ -174,5 +174,18 @@ check(notes.allSatisfy { ($0["pitch"] as? Int).map { (0 ... 127).contains($0) } 
 check(steps.allSatisfy { (try? JSONSerialization.data(withJSONObject: $0.args)) != nil }, "demo arguments are JSON")
 check(!DemoSong.prompts.isEmpty && DemoSong.prompts.allSatisfy { !$0.hear.isEmpty && !$0.back.isEmpty }, "every demo prompt says what to hear and how to take it back")
 
+// --- events ----------------------------------------------------------------------------------------------------
+var hand = HandEdits(keep: 3)
+let userEdit: JSON = ["name": "project.edited", "timestamp": "2026-12-15T10:00:00.000Z",
+                      "data": ["by": "user", "project": ["id": "prj_1"], "may_conflict_with": ["cs_2"], "summary": "The user edited Keys"]]
+check(hand.ingest(userEdit), "events: an edit by the user is kept")
+check(!hand.ingest(["name": "project.edited", "data": ["by": "client", "summary": "x"]]), "events: an assistant's edit is not the user's")
+check(!hand.ingest(["name": "selection.changed", "data": ["by": "user", "summary": "x"]]), "events: a selection is not an edit")
+check(hand.ingest(["name": "mixer.changed", "data": ["by": "user", "project": ["id": "prj_2"], "summary": "Drums volume -6 dB"]]), "events: a fader moved by the user is kept")
+check(hand.touching("cs_2").count == 1 && hand.touching("cs_9").isEmpty, "events: which change sets the user touched")
+check(hand.recent(in: "prj_1").map(\.summary) == ["The user edited Keys"], "events: recent edits per project")
+for _ in 0 ..< 5 { hand.ingest(userEdit) }
+check(hand.edits.count == 3, "events: only the newest are kept")
+
 print("\(failures) failure(s)")
 exit(failures == 0 ? 0 : 1)

@@ -122,6 +122,9 @@ std::string fingerprint (const TimeMap& tm); // content hash: tracks, parts, not
 nlohmann::json digest (const TimeMap& tm);   // per-track hashes, markers, tempo: what changed between two digests
 /** The active project's object identity (the key Cubase's update handler uses), or nullptr without a project. */
 Steinberg::FUnknown* projectIdentity (std::string* id);
+
+/** Whether Cubase's transport runs (playing or recording): 1 or 0; -1 when it cannot be read on this build. */
+int transportRunning ();
 double gridBeats (const nlohmann::json& g); // "1/16", "1/8T", "1/8." or beats
 int parsePitch (const nlohmann::json& v); // number or "C3", "F#2", "Bb4"; throws on bad input
 

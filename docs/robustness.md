@@ -99,10 +99,12 @@ this very build. Nothing is switched on or off by it. Bug reports name the build
 `runGuarded` turns SIGSEGV into an error. Calls only go to code that was positively recognized (§2, §3), so a
 changed layout leads to "missing", not to a call into the wrong method.
 
-Events ([events.md](events.md)) need no fingerprint: the change notification comes through the VST3 SDK's
-documented `IUpdateHandler`, which Cubase hands out by interface id. If Cubase stopped handing it out, the log says
+Events ([events.md](events.md)): the change notification comes through the VST3 SDK's documented
+`IUpdateHandler`, which Cubase hands out by interface id. If Cubase stopped handing it out, the log says
 `watch: cannot register for change notifications`, edits by hand are no longer reported, and everything else
-(including the events of tool calls, renders and project switches) keeps working.
+(including the events of tool calls, renders and project switches) keeps working. The transport state is read
+through `ITransportDevice3::isRunning`, fingerprinted like every other internal: if it is not found, `diagnostics`
+shows the feature `events` as unavailable with that reason, and only the transport events are missing.
 
 ## 8. Platforms
 

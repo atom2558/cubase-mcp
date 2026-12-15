@@ -15,6 +15,7 @@ import json
 import math
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -456,8 +457,18 @@ def main():
 
     def selection():
         def cmd(name, category="Edit"):
-            # Cubase runs menu commands through its UI; right after an edit one can be dropped, so give it a moment
-            tool("run_command", {"category": category, "name": name})
+            # Cubase runs menu commands through its UI; right after an edit one can be dropped, so give it a moment.
+            # Edit commands are available only while Cubase is the active app (after a restart it may not be):
+            # bring it to the front once and try again instead of failing the step.
+            try:
+                tool("run_command", {"category": category, "name": name})
+            except ToolError as e:
+                if "not available now" not in str(e):
+                    raise
+                warn("selection", f"Cubase was not the active app for {category}/{name}; brought it to the front")
+                subprocess.run(["osascript", "-e", 'tell application id "com.steinberg.cubase16" to activate'], check=False)
+                time.sleep(1.5)
+                tool("run_command", {"category": category, "name": name})
             time.sleep(0.3)
 
         S1, S2 = PREFIX + "Sel", PREFIX + "Sel"  # two tracks with the same name: addressed by id
@@ -1196,8 +1207,14 @@ def main():
     for k in states.get("similar", []) + states.get("moved", []):
         print(f"     {k}: {json.dumps(internals[k])}")
     time.sleep(1.5)
-    user_edits = [x for x in tool("get_events", {"cursor": events_start, "types": ["project.edited"], "limit": 200})["events"] if x["by"] == "user"]
-    report(not user_edits, "no edit of the suite was taken for the user's", json.dumps([x["summary"] for x in user_edits])[:400])
+    user_edits, cur = [], events_start
+    for _ in range(50):  # every page since the start of the suite
+        page = tool("get_events", {"cursor": cur, "limit": 200, "types": ["project.edited", "mixer.changed", "transport.started", "transport.stopped"]})
+        user_edits += [x for x in page["events"] if x["by"] == "user"]
+        cur = page["cursor"]
+        if not page.get("more"):
+            break
+    report(not user_edits, "no edit, mixer change or playback of the suite was taken for the user's", json.dumps([x["summary"] for x in user_edits])[:400])
     report(len(internals) >= 40 or ONLY, "internals resolved by the run", f"{len(internals)}")
     report(not states.get("missing"), "every internal located (none missing)", ", ".join(states.get("missing", [])))
     names = tool("cubase_status").get("parameter_names", {})

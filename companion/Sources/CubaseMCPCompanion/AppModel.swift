@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
-// The companion's state: polls the extension (read-only cubase_status, list_changes), keeps access.json, runs
-// connection tests, comparisons, reverts and the demo. Every call goes through the same MCP endpoint assistants use.
+// The companion's state: polls the extension (read-only cubase_status, list_changes) and listens to its events
+// (events/stream: edits by hand and by assistants refresh at once), keeps access.json, runs connection tests,
+// comparisons, reverts and the demo. Every call goes through the same MCP endpoint assistants use.
 import AppKit
 import CompanionCore
 import Foundation
@@ -23,6 +24,10 @@ final class AppModel: ObservableObject {
     @Published var testResult: [String] = []
     @Published var release: Release?
     @Published var demoLog: [String] = []
+    @Published var handEdits = HandEdits()   // the user's edits in Cubase, from the events
+    @Published var eventsConnected = false
+
+    private var streams: [EventStream] = []
 
     private var timer: Timer?
     private var lastPoll = Date.distantPast
@@ -43,6 +48,20 @@ final class AppModel: ObservableObject {
             Task { @MainActor in await self?.poll() }
         }
         Task { await poll() }
+        // what changes the change history or what you hear: refresh at once instead of at the next poll
+        for name in ["project.edited", "mixer.changed"] {
+            let s = EventStream(port: mcp.port, name: name)
+            s.start(onEvent: { [weak self] occ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.handEdits.ingest(occ)
+                    await self.poll()
+                }
+            }, onConnected: { [weak self] up in
+                Task { @MainActor in self?.eventsConnected = up }
+            })
+            streams.append(s)
+        }
     }
 
     convenience init() { self.init(simulated: false) }
