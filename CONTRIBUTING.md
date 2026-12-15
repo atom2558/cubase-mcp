@@ -40,6 +40,7 @@ It runs, against a test host on port 7799 (third argument to change it), and wri
 | `cubase-mcp-music-test` | chord, key, percussion and groove analysis on constructed note lists (inversions, relative keys, modulation, swing, missing beats) |
 | `tests/stdio_test.py` | the stdio bridge in both protocol eras and with no server running |
 | `tests/access_test.py` | access modes from `access.json` (own test host with a temporary HOME, port + 1): every mode, consent in assist, per-client prefixes, pause, a broken file, HTTP and stdio |
+| `tests/events_test.py` | events (own test host with a temporary HOME, port + 2): `since_your_last_call`, `get_events`, `wait_for_event`, the Events extension (`events/list`, `events/poll`, `events/stream` with replay, heartbeat, pause), cursors, filters, the stdio bridge |
 
 CI runs the same script on every push and pull request, then packages the release files and checks them
 (`scripts/package_release.sh`, `scripts/verify_release.sh`) and tests the installer in a throwaway home folder.

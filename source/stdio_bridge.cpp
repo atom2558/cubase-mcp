@@ -220,7 +220,7 @@ static void forward (json msg)
 	if (modern)
 	{
 		headers += "MCP-Protocol-Version: " + metaVersion + "\r\nMcp-Method: " + method + "\r\n";
-		if (method == "tools/call" && params.contains ("name") && params["name"].is_string ())
+		if ((method == "tools/call" || method == "events/poll" || method == "events/stream") && params.contains ("name") && params["name"].is_string ())
 			headers += "Mcp-Name: " + params["name"].get<std::string> () + "\r\n";
 	}
 	else if (method != "initialize")

@@ -31,6 +31,10 @@ nlohmann::json writeMemory (const std::string& address, const std::string& hexBy
 nlohmann::json create (const std::string& cid);                 // IHostClasses::createInstance -> handle
 nlohmann::json project ();                                       // handles of the active project
 nlohmann::json children (const std::string& handle, int limit); // IProjectObject children -> handles
+/** Install (or remove) an IDependent on the object through the host's IUpdateHandler; updates are recorded. */
+nlohmann::json watch (const std::string& handle, bool on);
+/** Updates received since the last call (oldest first): object, class, message, time. */
+nlohmann::json events (int limit);
 
 /** Execute (or only check) a Cubase key command, e.g. ("Edit", "Split At Cursor"). */
 nlohmann::json command (const std::string& category, const std::string& name, bool checkOnly);

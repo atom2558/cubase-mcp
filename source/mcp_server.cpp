@@ -8,6 +8,7 @@
 #include "mcp_server.h"
 #include "host_bridge.h"
 #include "tools.h"
+#include "events.h"
 #include "version.h"
 
 #include "nlohmann/json.hpp"
@@ -37,6 +38,9 @@ static const char* kModernVersions[] = {"2026-07-28"};
 static const char* kProtocolVersions[] = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"};
 static constexpr const char* kMetaVersion = "io.modelcontextprotocol/protocolVersion";
 static constexpr int kHeaderMismatch = -32020, kUnsupportedVersion = -32022;
+// Events extension (SEP-3415)
+static constexpr const char* kEventsExt = "io.modelcontextprotocol/events";
+static constexpr int kNotFound = -32023, kForbidden = -32024;
 static constexpr long long kListTtlMs = 300000; // the tool list changes only with a new build or the debug flag
 static constexpr size_t kMaxBody = 16u << 20;
 
@@ -91,6 +95,31 @@ static json rpcError (const json& id, int code, const std::string& msg)
 	return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", code}, {"message", msg}}}};
 }
 
+static json rpcErrorData (const json& id, const json& error) { return {{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}; }
+
+/** events/poll and events/stream: name and arguments known and valid, the user has not paused Cubase MCP */
+static bool eventsRequest (const json& params, std::string& name, json& args, json& err)
+{
+	name = params.value ("name", "");
+	args = params.contains ("arguments") && !params["arguments"].is_null () ? params["arguments"] : json::object ();
+	if (name.empty () || !Events::known (name))
+	{
+		err = {{"code", kNotFound}, {"message", "NotFound"}, {"data", {{"kind", "event"}, {"name", name}}}};
+		return false;
+	}
+	if (std::string why = Events::checkArguments (name, args); !why.empty ())
+	{
+		err = {{"code", -32602}, {"message", "InvalidParams"}, {"data", {{"reason", why}}}};
+		return false;
+	}
+	if (Tools::paused ())
+	{
+		err = {{"code", kForbidden}, {"message", "Forbidden"}, {"data", {{"reason", "the user paused Cubase MCP"}}}};
+		return false;
+	}
+	return true;
+}
+
 /** A stateless (2026-07-28) request: its version is in params._meta. Answers with an HTTP status: 200, or 404
  *  for an unknown method. Returns null for notifications. */
 static json handleModern (const json& msg, int& status)
@@ -108,7 +137,7 @@ static json handleModern (const json& msg, int& status)
 	};
 	if (method == "server/discover")
 		return complete ({{"supportedVersions", allVersions ()},
-		                  {"capabilities", {{"tools", {{"listChanged", false}}}}},
+		                  {"capabilities", {{"tools", {{"listChanged", false}}}, {"extensions", {{kEventsExt, json::object ()}}}}},
 		                  {"instructions", Tools::instructions ()},
 		                  {"ttlMs", kListTtlMs},
 		                  {"cacheScope", "public"}});
@@ -126,6 +155,30 @@ static json handleModern (const json& msg, int& status)
 		if (!r.isError)
 			result["structuredContent"] = r.structured;
 		return complete (std::move (result));
+	}
+	if (method == "events/list")
+		return complete ({{"events", Events::descriptors ()}});
+	if (method == "events/poll")
+	{
+		json err;
+		std::string name;
+		json args;
+		if (!eventsRequest (params, name, args, err))
+			return rpcErrorData (id, err);
+		Events::touch (); // the selection is watched while somebody polls
+		std::string client = Tools::client ();
+		std::string cursor = params.contains ("cursor") && params["cursor"].is_string () ? params["cursor"].get<std::string> () : "";
+		int maxEvents = std::clamp (params.value ("maxEvents", 50), 1, 200);
+		long long maxAge = params.contains ("maxAgeMs") && params["maxAgeMs"].is_number () ? params["maxAgeMs"].get<long long> () : 0;
+		Events::Batch b;
+		if (cursor.empty ())
+			b.cursor = Events::cursorNow (); // null: from now on
+		else
+			b = Events::read (cursor, [&] (const Events::Event& e) { return Events::matches (e, name, args, client); }, (size_t)maxEvents, maxAge);
+		json evs = json::array ();
+		for (auto& e : b.events)
+			evs.push_back (Events::occurrence (e));
+		return complete ({{"events", evs}, {"cursor", b.cursor}, {"truncated", b.truncated}, {"hasMore", b.hasMore}, {"nextPollMs", 2000}});
 	}
 	status = 404;
 	return rpcError (id, -32601, "method not found: " + method);
@@ -486,6 +539,104 @@ static bool isLocalHost (const std::string& h) { return h == "127.0.0.1" || h ==
 
 static bool accepts (const HttpRequest& req, const char* type) { return req.header ("accept").find (type) != std::string::npos; }
 
+static bool serverRunning ();
+
+/** the client closed the connection (a closed stream ends an events/stream subscription) */
+static bool peerGone (int fd)
+{
+	pollfd p {fd, POLLIN, 0};
+	if (poll (&p, 1, 0) <= 0)
+		return false;
+	char c;
+	ssize_t n = recv (fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+	return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || (p.revents & (POLLHUP | POLLERR));
+}
+
+/** events/stream (Events extension, push): one subscription per request, as an SSE response that stays open:
+ *  active, then each event, heartbeats in between; terminated when the user pauses Cubase MCP. */
+static void streamEvents (int fd, const json& msg, bool sseOk)
+{
+	const json id = msg["id"];
+	const json params = msg.contains ("params") && msg["params"].is_object () ? msg["params"] : json::object ();
+	json err;
+	std::string name;
+	json args;
+	if (!sseOk)
+		err = {{"code", -32602}, {"message", "InvalidParams"}, {"data", {{"reason", "events/stream answers as text/event-stream: send Accept: text/event-stream"}}}};
+	if (!err.is_null () || !eventsRequest (params, name, args, err))
+	{
+		sendResponse (fd, 200, "application/json", rpcErrorData (id, err).dump ());
+		return;
+	}
+	const std::string client = Tools::client ();
+	auto filter = [&] (const Events::Event& e) { return Events::matches (e, name, args, client); };
+	int heartbeatMs = std::clamp (params.value ("heartbeatMs", 15000), 5000, 60000);
+	long long maxAge = params.contains ("maxAgeMs") && params["maxAgeMs"].is_number () ? params["maxAgeMs"].get<long long> () : 0;
+	std::string cursor = params.contains ("cursor") && params["cursor"].is_string () ? params["cursor"].get<std::string> () : "";
+	const json meta = {{"io.modelcontextprotocol/subscriptionId", id}};
+	auto send = [&] (const json& m) { return sendAll (fd, "event: message\ndata: " + m.dump () + "\n\n"); };
+	auto note = [&] (const char* method, json p) {
+		p["_meta"] = meta;
+		return send ({{"jsonrpc", "2.0"}, {"method", method}, {"params", p}});
+	};
+	// replay from the client's cursor (as far as the journal reaches), or from now
+	Events::Batch first;
+	if (cursor.empty ())
+		first.cursor = Events::cursorNow ();
+	else
+		first = Events::read (cursor, filter, 200, maxAge);
+	if (!sendAll (fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+	                  "X-Accel-Buffering: no\r\nConnection: close\r\n\r\n"))
+		return;
+	log ("events/stream %s for %s", name.c_str (), client.c_str ());
+	Events::ListenScope listening;
+	if (!note ("notifications/events/active", {{"cursor", first.cursor}, {"truncated", first.truncated}, {"heartbeatMs", heartbeatMs}}))
+		return;
+	for (auto& e : first.events)
+	{
+		json p = Events::occurrence (e);
+		p["cursor"] = Events::cursorAfter (e);
+		if (!note ("notifications/events/event", p))
+			return;
+	}
+	cursor = first.cursor;
+	auto lastSent = std::chrono::steady_clock::now ();
+	bool gone = false;
+	while (serverRunning ())
+	{
+		if (Tools::paused ())
+		{
+			note ("notifications/events/terminated", {{"error", {{"code", kForbidden}, {"message", "Forbidden"}, {"data", {{"reason", "the user paused Cubase MCP"}}}}}});
+			break;
+		}
+		Events::wait (cursor, 1000, filter, [&] { return gone = gone || peerGone (fd); });
+		if (gone || peerGone (fd))
+		{
+			log ("events/stream %s: the client closed it", name.c_str ());
+			return; // a cancelled subscription gets no result
+		}
+		auto b = Events::read (cursor, filter, 50);
+		if (b.truncated && !note ("notifications/events/active", {{"cursor", b.cursor}, {"truncated", true}, {"heartbeatMs", heartbeatMs}}))
+			return;
+		for (auto& e : b.events)
+		{
+			json p = Events::occurrence (e);
+			p["cursor"] = Events::cursorAfter (e);
+			if (!note ("notifications/events/event", p))
+				return;
+			lastSent = std::chrono::steady_clock::now ();
+		}
+		cursor = b.cursor;
+		if (std::chrono::steady_clock::now () - lastSent >= std::chrono::milliseconds (heartbeatMs))
+		{
+			if (!note ("notifications/events/heartbeat", {{"cursor", cursor}}))
+				return;
+			lastSent = std::chrono::steady_clock::now ();
+		}
+	}
+	send ({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"resultType", "complete"}, {"_meta", meta}}}});
+}
+
 static void handleConnection (int fd)
 {
 	timeval tv {30, 0};
@@ -561,12 +712,14 @@ static void handleConnection (int fd)
 				why = "MCP-Protocol-Version header '" + headerVersion + "' does not match _meta " + kMetaVersion + " '" + metaVersion + "'";
 			else if (decoded (req.header ("mcp-method")) != msg["method"].get<std::string> ())
 				why = "Mcp-Method header '" + req.header ("mcp-method") + "' does not match the method";
-			else if (msg["method"] == "tools/call" &&
-			         decoded (req.header ("mcp-name")) != msg["params"].value ("name", std::string ()))
+			else if ((msg["method"] == "tools/call" || msg["method"] == "events/poll" || msg["method"] == "events/stream") &&
+			         msg["params"].is_object () && decoded (req.header ("mcp-name")) != msg["params"].value ("name", std::string ()))
 				why = "Mcp-Name header '" + req.header ("mcp-name") + "' does not match params.name";
 			if (!why.empty ())
 				sendResponse (fd, 400, "application/json",
 				              rpcError (msg.is_object () && msg.contains ("id") ? msg["id"] : json (), kHeaderMismatch, why).dump ());
+			else if (msg["method"] == "events/stream" && msg.contains ("id"))
+				streamEvents (fd, msg, accepts (req, "text/event-stream"));
 			else if (msg["method"] == "tools/call" && msg.contains ("id"))
 			{
 				CallStream call (fd, msg, accepts (req, "text/event-stream"), true);
@@ -623,6 +776,8 @@ static Server& server ()
 	static Server s;
 	return s;
 }
+
+static bool serverRunning () { return server ().running; }
 
 static void acceptLoop (int fd)
 {

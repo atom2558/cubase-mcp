@@ -79,6 +79,16 @@ First official release.
   dynamics, stereo, and the limits of the comparison (no alignment, short or silent excerpts, sample rates).
 - Positions after a tempo change no longer print as the last tick of the bar before (13.1.1.0, not 12.4.4.119).
 
+### Events
+- What happened in Cubase between two calls ([docs/events.md](docs/events.md)): `project.edited` (by the user in
+  Cubase's window, with the tracks touched and the change sets that may conflict, or by another MCP client),
+  `project.opened`, `project.closed`, `selection.changed`, `render.finished`. Edits by the user are detected from
+  Cubase's own change notification; a client's edits are never taken for the user's.
+- Every tool result carries `since_your_last_call` when something happened since the client's previous call.
+- `get_events` and `wait_for_event` (returns on the first matching event; progress, cancellable).
+- The MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415) on the 2026-07-28 endpoint: `events/list`,
+  `events/poll`, `events/stream`, also through `cubase-mcp-stdio`. `tests/events_test.py` covers all three ways.
+
 ### Recovery
 - Every result of a change carries `recovery`: the undo steps the call actually recorded in Cubase (counted, also
   when a call fails half-way), the exact calls that restore mixer, send, EQ, strip, plug-in parameter, bypass,

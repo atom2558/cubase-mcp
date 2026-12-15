@@ -5,6 +5,7 @@
 
 #include "host_bridge.h"
 #include "introspect.h"
+#include "watch.h"
 #include "mcp_server.h"
 #include "version.h"
 
@@ -56,6 +57,7 @@ public:
 		else
 			log ("host context does not provide IProjectPluginHost");
 		mcpServerAcquire ();
+		Watch::start ();
 		return kResultOk;
 	}
 
@@ -69,6 +71,7 @@ public:
 	tresult PLUGIN_API terminate () override
 	{
 		log ("terminate");
+		Watch::stop ();
 		Introspect::unregisterRoot ("context");
 		Introspect::unregisterRoot ("plugin");
 		Introspect::unregisterRoot ("handler");

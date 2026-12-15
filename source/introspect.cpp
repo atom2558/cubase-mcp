@@ -24,6 +24,7 @@
 #include <fstream>
 #include <sstream>
 #include <mach-o/dyld.h>
+#include <chrono>
 
 using json = nlohmann::json;
 using namespace Steinberg;
@@ -796,6 +797,117 @@ json children (const std::string& handle, int limit)
 		it->release ();
 	});
 	return r;
+}
+
+//------------------------------------------------------------------------
+// Change notifications (RE probe): an IDependent registered through the host's IUpdateHandler
+//------------------------------------------------------------------------
+static const TUID kUpdateHandlerIID = INLINE_UID (0xF5246D56, 0x86544D60, 0xB026AFB5, 0x7B697B37);
+static const TUID kDependentIID = INLINE_UID (0xF52B7AAE, 0xDE72416D, 0x8AF18ACE, 0x9DD7BD5E);
+
+struct IUpdateHandlerRaw : FUnknown
+{
+	virtual tresult PLUGIN_API addDependent (FUnknown* object, FUnknown* dependent) = 0;
+	virtual tresult PLUGIN_API removeDependent (FUnknown* object, FUnknown* dependent) = 0;
+};
+
+static std::mutex gEventsMutex;
+static std::deque<json> gEvents;
+static uint64_t gEventSeq = 0;
+static std::map<FUnknown*, std::string> gWatched;
+static std::chrono::steady_clock::time_point gEventsStart = std::chrono::steady_clock::now ();
+
+/** update (changedUnknown, message): vtable slot 3 after FUnknown; static, never released */
+struct Probe : FUnknown
+{
+	virtual void PLUGIN_API update (FUnknown* changed, int32 message)
+	{
+		std::string cls = changed ? className (changed) : "";
+		double t = std::chrono::duration<double> (std::chrono::steady_clock::now () - gEventsStart).count ();
+		std::lock_guard<std::mutex> l (gEventsMutex);
+		std::string handle;
+		auto it = gWatched.find (changed);
+		if (it != gWatched.end ())
+			handle = it->second;
+		gEvents.push_back ({{"seq", ++gEventSeq}, {"t", t}, {"object", hex ((uint64_t)changed)}, {"handle", handle},
+		                    {"class", cls}, {"message", message}, {"main_thread", pthread_main_np () != 0}});
+		if (gEvents.size () > 2000)
+			gEvents.pop_front ();
+	}
+	tresult PLUGIN_API queryInterface (const TUID iid, void** obj) override
+	{
+		if (FUnknownPrivate::iidEqual (iid, kDependentIID) || FUnknownPrivate::iidEqual (iid, FUnknown::iid))
+		{
+			*obj = this;
+			return kResultOk;
+		}
+		*obj = nullptr;
+		return kNoInterface;
+	}
+	uint32 PLUGIN_API addRef () override { return 1; }
+	uint32 PLUGIN_API release () override { return 1; }
+};
+static Probe gProbe;
+
+json watch (const std::string& handle, bool on)
+{
+	json r;
+	mainSync ([&] {
+		FUnknown* o = lookup (handle);
+		if (!o)
+		{
+			r = {{"error", "unknown handle"}};
+			return;
+		}
+		auto ctx = lookup ("context");
+		IHostClassesRaw2* hc = nullptr;
+		if (!ctx || ctx->queryInterface (kHostClassesIID2, (void**)&hc) != kResultOk || !hc)
+		{
+			r = {{"error", "IHostClasses not available"}};
+			return;
+		}
+		FUnknown* uh = nullptr;
+		tresult cr = hc->createInstance (kUpdateHandlerIID, &uh);
+		hc->release ();
+		IUpdateHandlerRaw* u = nullptr;
+		if (cr != kResultOk || !uh || uh->queryInterface (kUpdateHandlerIID, (void**)&u) != kResultOk || !u)
+		{
+			if (uh)
+				uh->release ();
+			r = {{"error", "IUpdateHandler not available"}};
+			return;
+		}
+		uh->release ();
+		// FObject dependencies are keyed by the object's FUnknown identity
+		FUnknown* id = nullptr;
+		o->queryInterface (FUnknown::iid, (void**)&id);
+		if (id)
+			id->release ();
+		FUnknown* key = id ? id : o;
+		tresult res = on ? u->addDependent (key, &gProbe) : u->removeDependent (key, &gProbe);
+		u->release ();
+		{
+			std::lock_guard<std::mutex> l (gEventsMutex);
+			if (on)
+				gWatched[key] = handle;
+			else
+				gWatched.erase (key);
+		}
+		r = {{"result", res}, {"object", hex ((uint64_t)key)}, {"class", className (key)}, {"watching", gWatched.size ()}};
+	});
+	return r;
+}
+
+json events (int limit)
+{
+	std::lock_guard<std::mutex> l (gEventsMutex);
+	json out = json::array ();
+	while (!gEvents.empty () && (int)out.size () < limit)
+	{
+		out.push_back (gEvents.front ());
+		gEvents.pop_front ();
+	}
+	return {{"events", out}, {"left", gEvents.size ()}};
 }
 
 json writeMemory (const std::string& address, const std::string& hexBytes)

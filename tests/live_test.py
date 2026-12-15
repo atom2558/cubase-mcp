@@ -155,6 +155,8 @@ def main():
     wav = os.path.join(tempfile.mkdtemp(prefix="cubase-mcp-live-"), "sine-20.wav")
     sine_wav(wav)
     A = PREFIX + "Audio"
+    # every edit of this suite is made by a tool: none of them may come out as the user's (checked at the end)
+    events_start = tool("get_events", {"limit": 1})["cursor"]
 
     # --- audio track and mixer --------------------------------------------------------------------
     def imp():
@@ -685,6 +687,33 @@ def main():
         created.remove(y)
     step("change_sets", change_sets)
 
+    def events():
+        # what one client did reaches another one in its next result; a render is announced; waiting times out
+        watcher = "cubase-mcp live test (watching)"
+        tool("cubase_status", client=watcher)  # starts at now
+        E = PREFIX + "Events"
+        e = tool("add_track", {"type": "midi", "name": E})["id"]
+        created.append(e)
+        tool("write_notes", {"track": E, "start": 1, "notes": [{"pitch": "C3", "length": 1}]})
+        tool("set_tempo", {"bpm": 121})
+        tool("set_tempo", {"bpm": 120})
+        tool("export_mix", {"from": 1, "to": 2})
+        time.sleep(2)  # Cubase's notifications for the last edits arrive after the calls
+        since = tool("cubase_status", client=watcher).get("since_your_last_call", {}).get("events", [])
+        kinds = [(x["type"], x["by"] == "user") for x in since]
+        report(any(t == "project.edited" and not u for t, u in kinds) and not any(u for t, u in kinds if t == "project.edited"),
+               "another client's edits reach the next result, none of them as the user's", json.dumps([x["summary"] for x in since])[:400])
+        report(any(t == "render.finished" for t, _ in kinds), "a render by another client is announced", json.dumps(kinds))
+        mine = tool("cubase_status").get("since_your_last_call", {}).get("events", [])
+        report(not any(x["type"] == "project.edited" and x["by"] != "user" and "Events" in x["summary"] for x in mine),
+               "a client is not told about its own edits", json.dumps([x["summary"] for x in mine])[:200])
+        t1 = time.time()
+        w = tool("wait_for_event", {"timeout_s": 2, "types": ["project.closed"]})
+        report(w.get("timed_out") is True and 1.5 < time.time() - t1 < 6, "wait_for_event times out when nothing happens", f"{time.time() - t1:.1f} s")
+        tool("update_track", {"track": e, "delete": True})
+        created.remove(e)
+    step("events", events)
+
     def plugins():
         fx = tool("list_plugins", {"track": A})
         report(fx.get("count", 0) > 10, "list_plugins effects", f"{fx.get('count')} entries")
@@ -1166,6 +1195,9 @@ def main():
     print("\ninternals used: " + ", ".join(f"{len(v)} {k}" for k, v in sorted(states.items())))
     for k in states.get("similar", []) + states.get("moved", []):
         print(f"     {k}: {json.dumps(internals[k])}")
+    time.sleep(1.5)
+    user_edits = [x for x in tool("get_events", {"cursor": events_start, "types": ["project.edited"], "limit": 200})["events"] if x["by"] == "user"]
+    report(not user_edits, "no edit of the suite was taken for the user's", json.dumps([x["summary"] for x in user_edits])[:400])
     report(len(internals) >= 40 or ONLY, "internals resolved by the run", f"{len(internals)}")
     report(not states.get("missing"), "every internal located (none missing)", ", ".join(states.get("missing", [])))
     names = tool("cubase_status").get("parameter_names", {})

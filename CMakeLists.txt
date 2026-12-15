@@ -38,6 +38,8 @@ smtg_add_vst3plugin(CubaseMCP
     source/introspect.cpp
     source/mcp_server.cpp
     source/tools.cpp
+    source/events.cpp
+    source/watch.cpp
     source/macui.cpp
     source/audio_analysis.cpp
     source/music_analysis.cpp
@@ -72,6 +74,7 @@ if(CUBASE_MCP_BUILD_TESTHOST)
         tests/testhost.cpp
         source/mcp_server.cpp
         source/tools.cpp
+        source/events.cpp
         source/macui.cpp
         source/audio_analysis.cpp
         source/music_analysis.cpp

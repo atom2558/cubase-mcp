@@ -6,6 +6,8 @@
 #include "nlohmann/json.hpp"
 #include <atomic>
 #include <functional>
+#include <mutex>
+#include <vector>
 #include <string>
 
 namespace CubaseMcp::Tools {
@@ -34,6 +36,20 @@ Result call (const std::string& name, const nlohmann::json& args, CallContext* c
 
 /** Names the client of the calls on this thread (for change sets and the activity history). */
 void setClient (const std::string& name);
+/** The client named for this thread. */
+std::string client ();
+
+/** Held by every call that changes the project (the Cubase watcher takes it to tell the user's edits from the
+ *  clients'). */
+std::mutex& changeMutex ();
+/** ProjectApi::digest of the open project with the project's time map. */
+nlohmann::json digestNow ();
+/** Change sets (ids) of the project whose calls named one of these tracks. */
+nlohmann::json mayConflict (const std::vector<std::string>& trackIds, const std::vector<std::string>& trackNames, const std::string& project);
+/** ProjectApi::getSelection with the project's time map. */
+nlohmann::json selectionNow (int maxNotes);
+/** Whether the user paused Cubase MCP (access.json). */
+bool paused ();
 
 /** Server instructions returned by initialize. */
 const char* instructions ();

@@ -4,7 +4,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 
 ## Server instructions
 
-> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_summary (project_overview in small projects) -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. When the user says "this", "these notes" or "here", read get_selection and pass the ids it returns. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true. For a request with several edits, call begin_changes with the user's words first and end_changes after; revert_changes takes the whole set back and keeps what the user did since. A refusal that names the access mode is the user's decision: tell them, do not work around it.
+> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_summary (project_overview in small projects) -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. When the user says "this", "these notes" or "here", read get_selection and pass the ids it returns. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true. For a request with several edits, call begin_changes with the user's words first and end_changes after; revert_changes takes the whole set back and keeps what the user did since. A refusal that names the access mode is the user's decision: tell them, do not work around it. The user works in Cubase too: a result's since_your_last_call lists what happened that you did not do (edits by hand, another project opened, a new selection, another client's change); re-read what it names before you change it again. When the user wants to do something in Cubase first, wait_for_event waits for it.
 
 ## Conventions
 
@@ -79,6 +79,9 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`diagnostics`](#diagnostics) | Diagnostic report | read-only, idempotent |
 | [`debug_runloop`](#debug_runloop) | Main run loop mode (debug) | read-only |
 | [`debug_inspect`](#debug_inspect) | Inspect host objects (debug) | destructive |
+| [`get_events`](#get_events) | What happened in Cubase | read-only, idempotent |
+| [`wait_for_event`](#wait_for_event) | Wait for the user | read-only |
+| [`debug_event`](#debug_event) | Record an event (debug) |  |
 | [`raw_request`](#raw_request) | Raw project plug-in request (debug) | destructive |
 
 ## project_overview
@@ -936,11 +939,11 @@ Reverse-engineering aid, runs off the main thread: the main run loop's current m
 
 **Inspect host objects (debug)**
 
-Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). Roots: context, host, plugin, handler. call args: numbers, '#N', 'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0' (double), 'f32:1.0' (float); ret: u64|i32|double|float|obj|void. Calls are guarded against crashes but can corrupt Cubase's state.
+Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count) | watch(handle) / unwatch(handle) (IUpdateHandler dependency) | events(count) (updates received since the last read). Roots: context, host, plugin, handler. call args: numbers, '#N', 'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0' (double), 'f32:1.0' (float); ret: u64|i32|double|float|obj|void. Calls are guarded against crashes but can corrupt Cubase's state.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `action` | `describe` \| `qi` \| `vtable` \| `call` \| `adopt` \| `read` \| `write` \| `create` \| `project` \| `children` | yes |  |
+| `action` | `describe` \| `qi` \| `vtable` \| `call` \| `adopt` \| `read` \| `write` \| `create` \| `project` \| `children` \| `watch` \| `unwatch` \| `events` | yes |  |
 | `address` | string |  |  |
 | `args` | array |  |  |
 | `cid` | string |  |  |
@@ -954,6 +957,42 @@ Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | 
 | `ret` | string |  |  |
 | `size` | integer |  |  |
 | `slot` | integer |  |  |
+
+## get_events
+
+**What happened in Cubase**
+
+Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, markers, tempo; with the change sets it may conflict with), opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest events; with the cursor of an earlier answer: what came after it. Every other tool result already lists what happened since your previous call (since_your_last_call). Changes nothing.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `cursor` | string |  | From an earlier get_events or wait_for_event answer: only what came after it |
+| `limit` | integer |  | Most events to return (default 20, at most 200) |
+| `types` | array of string |  | Only these event types (default: all) |
+
+## wait_for_event
+
+**Wait for the user**
+
+Wait until something happens in Cubase that you did not cause: the user edits the project, selects something, opens another project; another client changes something or finishes a render. Use it when the user says they will do something in Cubase first ("I'll select the notes", "tell me when I've recorded the take"). Returns the event(s) and a cursor, or timed_out. Waiting changes nothing and can be cancelled.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `cursor` | string |  | Wait for what comes after this cursor (from get_events or an earlier wait); default: from now |
+| `timeout_s` | number |  | Longest wait in seconds (default 120, at most 600) |
+| `types` | array of string |  | Only these event types (default: all) |
+
+## debug_event
+
+**Record an event (debug)**
+
+Puts an event into the event journal as if Cubase or another client had caused it (tests of event delivery).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `data` | object |  |  |
+| `name` | string | yes | Event type |
+| `origin` | string |  | "user" (default) or a client label |
 
 ## raw_request
 

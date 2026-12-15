@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 #include "tools.h"
+#include "events.h"
 #include "compat.h"
 #include "abi_resolver.h"
 #include "audio_analysis.h"
@@ -285,6 +286,8 @@ static json listChanges (const json& a);
 static json revertChanges (const json& a);
 static bool accessPaused ();
 static json accessJson ();
+static json getEvents (const json& a);
+static json waitForEvent (const json& a);
 
 //------------------------------------------------------------------------
 // Instruments load their samples in the background after load_preset / set_instrument (Groove Agent kits:
@@ -2527,11 +2530,12 @@ t.push_back ({"list_presets",
 	              "Inspect host objects (debug)",
 	              "Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | "
 	              "vtable(handle, first, count) | call(handle, slot, args[], ret) | call(function, handle|'none', args[], ret) | "
-	              "adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count). "
+	              "adopt(address) | read(address, size) | write(address, hex) | create(cid) | project | children(handle, count) | "
+	              "watch(handle) / unwatch(handle) (IUpdateHandler dependency) | events(count) (updates received since the last read). "
 	              "Roots: context, host, plugin, handler. call args: numbers, '#N', "
 	              "'str:..', 'str16:..', 'buf:N', 'uid:XXXXXXXX-...', 'hex:0a1b..', 'f:1.0' (double), 'f32:1.0' (float); ret: u64|i32|double|float|obj|void. Calls are guarded against crashes "
 	              "but can corrupt Cubase's state.",
-	              obj ({{"action", oneOf ({"describe", "qi", "vtable", "call", "adopt", "read", "write", "create", "project", "children"}, "")},
+	              obj ({{"action", oneOf ({"describe", "qi", "vtable", "call", "adopt", "read", "write", "create", "project", "children", "watch", "unwatch", "events"}, "")},
 	                    {"handle", {{"type", "string"}}},
 	                    {"iids", {{"type", "array"}, {"items", {{"type", "string"}}}}},
 	                    {"first", {{"type", "integer"}}},
@@ -2562,10 +2566,57 @@ t.push_back ({"list_presets",
 		              else if (act == "create") out = I::create (a.value ("cid", ""));
 		              else if (act == "project") out = I::project ();
 		              else if (act == "children") out = I::children (h, a.value ("count", 200));
+		              else if (act == "watch") out = I::watch (h, true);
+		              else if (act == "unwatch") out = I::watch (h, false);
+		              else if (act == "events") out = I::events (a.value ("count", 200));
 		              else throw std::runtime_error ("unknown action");
 		              if (!out.is_object ())
 			              out = json {{"result", out}};
 		              return checked (out);
+	              },
+	              true});
+
+	t.push_back ({"get_events",
+	              "What happened in Cubase",
+	              "Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, "
+	              "markers, tempo; with the change sets it may conflict with), opened or closed a project, changed the "
+	              "selection; another MCP client changed something or finished a render. Without cursor: the latest "
+	              "events; with the cursor of an earlier answer: what came after it. Every other tool result already "
+	              "lists what happened since your previous call (since_your_last_call). Changes nothing.",
+	              obj ({{"cursor", str ("From an earlier get_events or wait_for_event answer: only what came after it")},
+	                    {"types", {{"type", "array"},
+	                               {"items", {{"type", "string"}, {"enum", {"project.edited", "project.opened", "project.closed", "selection.changed", "render.finished"}}}},
+	                               {"description", "Only these event types (default: all)"}}},
+	                    {"limit", integer ("Most events to return (default 20, at most 200)")}}),
+	              {true, false, true},
+	              [] (const json& a) { return getEvents (a); }});
+
+	t.push_back ({"wait_for_event",
+	              "Wait for the user",
+	              "Wait until something happens in Cubase that you did not cause: the user edits the project, selects "
+	              "something, opens another project; another client changes something or finishes a render. Use it when "
+	              "the user says they will do something in Cubase first (\"I'll select the notes\", \"tell me when I've "
+	              "recorded the take\"). Returns the event(s) and a cursor, or timed_out. Waiting changes nothing and can "
+	              "be cancelled.",
+	              obj ({{"types", {{"type", "array"},
+	                               {"items", {{"type", "string"}, {"enum", {"project.edited", "project.opened", "project.closed", "selection.changed", "render.finished"}}}},
+	                               {"description", "Only these event types (default: all)"}}},
+	                    {"cursor", str ("Wait for what comes after this cursor (from get_events or an earlier wait); default: from now")},
+	                    {"timeout_s", number ("Longest wait in seconds (default 120, at most 600)")}}),
+	              {true, false, false},
+	              [] (const json& a) { return waitForEvent (a); }});
+
+	t.push_back ({"debug_event",
+	              "Record an event (debug)",
+	              "Puts an event into the event journal as if Cubase or another client had caused it (tests of event delivery).",
+	              obj ({{"name", str ("Event type")}, {"data", {{"type", "object"}}}, {"origin", str ("\"user\" (default) or a client label")}}, {"name"}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              json d = a.value ("data", json::object ());
+		              if (!d.contains ("summary"))
+			              d["summary"] = "test event";
+		              Events::emit (a.value ("name", ""), d, a.value ("origin", "user"));
+		              return json {{"recorded", true}, {"cursor", Events::cursorNow ()}};
 	              },
 	              true});
 
@@ -3150,7 +3201,7 @@ static const std::map<std::string, Recovery>& recoveries ()
 static bool changesProject (const Tool& t)
 {
 	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "compare_reference", "list_commands", "cubase_status",
-	                                             "begin_changes", "end_changes"};
+	                                             "begin_changes", "end_changes", "debug_event"};
 	return !t.hints.readOnly && !t.debug && !no.count (t.name);
 }
 
@@ -3221,6 +3272,7 @@ static std::map<std::string, std::string> gOpenSet; // client -> named set id
 static int gSeq = 0, gSetSeq = 0;
 thread_local std::string tClient = "unknown client";
 void setClient (const std::string& name) { tClient = name.empty () ? "unknown client" : name; }
+std::string client () { return tClient; }
 
 static std::string nowIso ()
 {
@@ -3379,6 +3431,15 @@ static void recordChange (const Tool& t, const json& a, const Result& res, int u
 	}
 	r.set = set->id;
 	set->records.push_back (r.seq);
+	if (r.ok)
+	{
+		json ev = {{"by", "client"}, {"client", r.client}, {"tool", r.tool}, {"change_set", set->id}, {"summary", r.client + ": " + recordSummary (r)}};
+		if (!r.project.empty ())
+			ev["project"] = {{"id", r.project}};
+		if (set->named)
+			ev["change_set_name"] = set->name;
+		Events::emit ("project.edited", ev, r.client);
+	}
 	gHistory.push_back (std::move (r));
 	while (gHistory.size () > 500)
 		gHistory.pop_front ();
@@ -3918,6 +3979,7 @@ static Access accessFor (const AccessConfig& c, const std::string& client)
 }
 
 static bool accessPaused () { return accessConfig ().paused; }
+bool paused () { return accessPaused (); }
 
 static json accessJson ()
 {
@@ -3964,6 +4026,157 @@ static std::string accessRefusal (const Tool& t, const json& a, bool changes)
 	return "";
 }
 
+//------------------------------------------------------------------------
+// Events (events.h): what happened that the calling client did not cause
+//------------------------------------------------------------------------
+static json eventBrief (const Events::Event& e)
+{
+	json j = {{"type", e.name}, {"time", e.time}, {"by", e.origin}, {"summary", e.data.value ("summary", "")}};
+	for (const char* k : {"tracks", "may_conflict_with", "change_set", "project", "parts", "note_count", "file"})
+		if (e.data.contains (k))
+			j[k] = e.data[k];
+	return j;
+}
+
+/** Every result tells the client what happened since its previous call (the user's edits above all). */
+static void addSinceLastCall (Result& r)
+{
+	size_t total = 0;
+	auto evs = Events::unseenBy (tClient, 12, &total);
+	if (evs.empty ())
+		return;
+	json list = json::array ();
+	const Events::Event* lastSel = nullptr;
+	for (auto& e : evs)
+		if (e.name == "selection.changed")
+			lastSel = &e; // only the selection as it is now
+	for (auto& e : evs)
+		if (e.name != "selection.changed" || &e == lastSel)
+			list.push_back (eventBrief (e));
+	std::string line = "Since your last call: ";
+	for (size_t i = 0; i < list.size (); ++i)
+		line += (i ? "; " : "") + list[i].value ("summary", "");
+	if (total > evs.size ())
+		line += "; and " + std::to_string (total - evs.size ()) + " more (get_events)";
+	json since = {{"events", list}, {"note", line}};
+	if (total > evs.size ())
+		since["more"] = total - evs.size ();
+	if (r.isError)
+		r.text += "\n" + line;
+	else
+	{
+		r.structured["since_your_last_call"] = since;
+		r.text = r.structured.dump (1);
+	}
+}
+
+static std::function<bool (const Events::Event&)> eventFilter (const json& a, const std::string& client)
+{
+	std::set<std::string> types;
+	if (a.contains ("types") && a["types"].is_array ())
+		for (auto& t : a["types"])
+			if (t.is_string ())
+			{
+				if (!Events::known (t))
+					throw std::runtime_error ("unknown event type '" + t.get<std::string> () + "'");
+				types.insert (t);
+			}
+	return [types, client] (const Events::Event& e) { return (types.empty () || types.count (e.name)) && e.origin != client; };
+}
+
+static json getEvents (const json& a)
+{
+	Events::touch ();
+	auto filter = eventFilter (a, tClient);
+	size_t limit = (size_t)std::clamp (a.value ("limit", 20), 1, 200);
+	std::string cursor = a.value ("cursor", "");
+	auto b = cursor.empty () ? Events::latest (filter, limit) : Events::read (cursor, filter, limit);
+	json list = json::array ();
+	for (auto& e : b.events)
+		list.push_back (eventBrief (e));
+	Events::unseenBy (tClient, 0, nullptr); // the client has seen everything up to now
+	json r = {{"events", list}, {"cursor", b.cursor}};
+	if (b.truncated)
+		r["truncated"] = "events from before this cursor are gone (Cubase restarted or too many events since)";
+	if (b.hasMore)
+		r["more"] = true;
+	if (list.empty ())
+		r["note"] = cursor.empty () ? "nothing happened that you did not do yourself" : "nothing new since that cursor";
+	return r;
+}
+
+static json waitForEvent (const json& a)
+{
+	auto filter = eventFilter (a, tClient);
+	double timeout = std::clamp (num (a.value ("timeout_s", json (120)), 120), 1.0, 600.0);
+	std::string cursor = a.value ("cursor", "");
+	if (cursor.empty ())
+		cursor = Events::cursorNow ();
+	Events::ListenScope listening; // the selection is watched while somebody waits
+	CallContext* ctx = tCall;
+	auto start = std::chrono::steady_clock::now ();
+	int lastBeat = 0;
+	auto stop = [&] {
+		if (ctx && ctx->cancelled)
+			return true;
+		if (accessPaused ())
+			return true;
+		int s = (int)std::chrono::duration<double> (std::chrono::steady_clock::now () - start).count ();
+		if (ctx && ctx->progress && s / 10 > lastBeat)
+		{ // a heartbeat: clients keep the call open while progress comes
+			lastBeat = s / 10;
+			ctx->progress (s, timeout, "waiting for Cubase (" + std::to_string (s) + " s)");
+		}
+		return false;
+	};
+	bool got = Events::wait (cursor, (int)(timeout * 1000), filter, stop);
+	if (ctx && ctx->cancelled)
+		throw std::runtime_error ("cancelled");
+	if (accessPaused ())
+		throw std::runtime_error ("the user paused Cubase MCP while you waited");
+	if (!got)
+		return {{"timed_out", true}, {"cursor", cursor}, {"note", "nothing happened within " + std::to_string ((int)timeout) + " s"}};
+	auto b = Events::read (cursor, filter, 20);
+	json list = json::array ();
+	for (auto& e : b.events)
+		list.push_back (eventBrief (e));
+	Events::unseenBy (tClient, 0, nullptr);
+	json r = {{"timed_out", false}, {"events", list}, {"cursor", b.cursor}};
+	if (b.truncated)
+		r["truncated"] = "events from before this cursor are gone (Cubase restarted or too many events since)";
+	return r;
+}
+
+std::mutex& changeMutex () { return gChangeMutex; }
+
+json digestNow () { return P::digest (timeMap ()); }
+
+json selectionNow (int maxNotes) { return P::getSelection ({{"max_notes", maxNotes}}, timeMap ()); }
+
+json mayConflict (const std::vector<std::string>& trackIds, const std::vector<std::string>& trackNames, const std::string& project)
+{
+	json out = json::array ();
+	std::lock_guard<std::mutex> lock (gHistMutex);
+	for (auto& c : gSets)
+	{
+		if (c.status.rfind ("reverted", 0) == 0 || (!project.empty () && !c.project.empty () && c.project != project))
+			continue;
+		bool hit = false;
+		for (int seq : c.records)
+			if (auto r = findRecord (seq))
+			{
+				std::string args = r->fullArgs.dump ();
+				for (auto& id : trackIds)
+					hit = hit || (!id.empty () && args.find ("\"" + id + "\"") != std::string::npos);
+				for (auto& n : trackNames)
+					hit = hit || (!n.empty () && args.find ("\"" + n + "\"") != std::string::npos);
+			}
+		if (hit)
+			out.push_back (c.id);
+	}
+	return out;
+}
+
 Result call (const std::string& name, const json& args, CallContext* ctx)
 {
 	Result r;
@@ -3994,7 +4207,10 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 	}
 	std::unique_lock<std::mutex> changeLock (gChangeMutex, std::defer_lock);
 	if (changes)
+	{
 		changeLock.lock ();
+		Events::beforeClientChange (); // an edit the user made just before is recorded as theirs
+	}
 	int stepsBefore = P::undoStepsRecorded ();
 	const Recovery* rec = nullptr;
 	if (changes)
@@ -4070,6 +4286,22 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 		if (!dry && ((!r.isError && !kind.empty () && kind != "unchanged") || (r.isError && steps > 0)))
 			recordChange (*it, called, r, steps, afterSnap, haveAfter);
 	}
+	if (changes)
+		Events::afterClientChange (); // what Cubase reports about this change is the client's, not the user's
+	if (!r.isError && (name == "export_mix" || name == "compare_tracks" || name == "compare_reference" ||
+	                   (name == "analyze_audio" && !args.contains ("file"))) &&
+	    r.structured.contains ("file") && r.structured["file"].is_string ())
+	{
+		json ev = {{"client", tClient}, {"tool", name}, {"file", r.structured["file"]}};
+		for (const char* k : {"from", "to"})
+			if (r.structured.contains (k) && r.structured[k].is_string ())
+				ev[k] = r.structured[k];
+		ev["summary"] = tClient + " rendered " + (ev.contains ("from") ? ev["from"].get<std::string> () + "-" + ev.value ("to", "") : std::string ("a range")) +
+		                " (" + name + ")";
+		Events::emit ("render.finished", ev, tClient);
+	}
+	if (name != "get_events" && name != "wait_for_event" && !it->debug)
+		addSinceLastCall (r);
 	{
 		std::lock_guard<std::mutex> lock (gStatsMutex);
 		auto& c = gToolStats[name];
@@ -4097,7 +4329,10 @@ const char* instructions ()
 	       "plug-in or instrument) unless the call passes discard: true. For a request with several edits, call "
 	       "begin_changes with the user's words first and end_changes after; revert_changes takes the whole set back "
 	       "and keeps what the user did since. A refusal that names the access mode is the user's decision: tell them, "
-	       "do not work around it.";
+	       "do not work around it. The user works in Cubase too: a result's since_your_last_call lists what happened "
+	       "that you did not do (edits by hand, another project opened, a new selection, another client's change); "
+	       "re-read what it names before you change it again. When the user wants to do something in Cubase first, "
+	       "wait_for_event waits for it.";
 }
 
 } // namespace CubaseMcp::Tools

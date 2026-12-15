@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Johann-Peter Hartmann
+"""Events against the test host (no Cubase): the journal is fed with debug_event, then read the ways clients read it:
+since_your_last_call in tool results, get_events, wait_for_event, and the Events extension (SEP-3415) on the
+2026-07-28 endpoint (events/list, events/poll, events/stream), over HTTP and through the stdio bridge. Starts its own
+host with debug tools on and a temporary HOME.
+
+    tests/events_test.py <testhost binary> <stdio bridge binary> <port>"""
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+HOST, BRIDGE, PORT = sys.argv[1], sys.argv[2], int(sys.argv[3])
+URL = f"http://127.0.0.1:{PORT}/mcp"
+V = "2026-07-28"
+failures = 0
+
+
+def report(ok, name, detail=""):
+    global failures
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f": {detail}" if detail else ""))
+
+
+def meta(client):
+    return {"io.modelcontextprotocol/protocolVersion": V,
+            "io.modelcontextprotocol/clientInfo": {"name": client, "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/events": {}}}}
+
+
+def rpc(method, params=None, client="ev-a", name=None, timeout=30):
+    params = dict(params or {})
+    params["_meta"] = meta(client)
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": V,
+         "Mcp-Method": method}
+    if name is not None:
+        h["Mcp-Name"] = name
+    req = urllib.request.Request(URL, json.dumps(body).encode(), h)
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def tool(name, args=None, client="ev-a"):
+    r = rpc("tools/call", {"name": name, "arguments": args or {}}, client, name)["result"]
+    return r.get("isError", False), r["content"][0]["text"], r.get("structuredContent") or {}
+
+
+def emit(name, data=None, origin="user"):
+    return tool("debug_event", {"name": name, "data": data or {}, "origin": origin}, client="ev-injector")[2]
+
+
+class Stream:
+    """events/stream over a raw socket: SSE messages arrive one by one; close() cancels."""
+
+    def __init__(self, params, client="ev-a", rid=7):
+        p = dict(params)
+        p["_meta"] = meta(client)
+        body = json.dumps({"jsonrpc": "2.0", "id": rid, "method": "events/stream", "params": p}).encode()
+        self.s = socket.create_connection(("127.0.0.1", PORT))
+        head = (f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\n"
+                f"Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: {V}\r\nMcp-Method: events/stream\r\n"
+                f"Mcp-Name: {params.get('name', '')}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+        self.s.sendall(head.encode() + body)
+        self.buf = b""
+        self.headers = None
+
+    def next(self, timeout=5):
+        end = time.time() + timeout
+        while True:
+            if self.headers is None and b"\r\n\r\n" in self.buf:
+                self.headers, self.buf = self.buf.split(b"\r\n\r\n", 1)
+            if self.headers is not None and b"\n\n" in self.buf:
+                ev, self.buf = self.buf.split(b"\n\n", 1)
+                data = "".join(l[5:].strip() for l in ev.decode().split("\n") if l.startswith("data:"))
+                return json.loads(data) if data else None
+            left = end - time.time()
+            if left <= 0:
+                return None
+            r, _, _ = select.select([self.s], [], [], left)
+            if not r:
+                return None
+            chunk = self.s.recv(65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+
+    def close(self):
+        self.s.close()
+
+
+home = tempfile.mkdtemp(prefix="cubase-mcp-events-")
+env = dict(os.environ, HOME=home, CUBASE_MCP_DEBUG="1")
+env.pop("CUBASE_MCP_ACCESS", None)
+host = subprocess.Popen([HOST, str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(50):
+        try:
+            tool("cubase_status")
+            break
+        except Exception:
+            time.sleep(0.1)
+
+    # --- discovery ---
+    d = rpc("server/discover")["result"]
+    report("io.modelcontextprotocol/events" in d["capabilities"].get("extensions", {}), "server/discover declares the Events extension",
+           json.dumps(d["capabilities"]))
+    lst = rpc("events/list")["result"]
+    names = [e["name"] for e in lst["events"]]
+    report(lst["resultType"] == "complete" and names == ["project.edited", "project.opened", "project.closed", "selection.changed", "render.finished"],
+           "events/list: the five event types", str(names))
+    report(all(set(e["delivery"]) == {"poll", "push"} and "inputSchema" in e and "payloadSchema" in e for e in lst["events"]),
+           "every type: poll and push, input and payload schema")
+
+    # --- tool results: since_your_last_call ---
+    tool("cubase_status", client="ev-a")  # first call: starts at now, no backlog
+    emit("project.edited", {"by": "user", "summary": "The user edited \"Song\" in Cubase: Keys", "tracks": [{"id": "trk_1", "name": "Keys", "change": "changed"}]})
+    emit("selection.changed", {"empty": False, "summary": "The user selected 1 part(s)"})
+    emit("selection.changed", {"empty": False, "summary": "The user selected 2 part(s)"})
+    emit("project.edited", {"by": "client", "summary": "ev-a: own change"}, origin="ev-a 1")
+    _, text, st = tool("cubase_status", client="ev-a")
+    since = st.get("since_your_last_call", {})
+    sums = [e["summary"] for e in since.get("events", [])]
+    report(sums == ["The user edited \"Song\" in Cubase: Keys", "The user selected 2 part(s)"],
+           "a result lists the user's edit and the latest selection, not the client's own change", str(sums))
+    report("Since your last call" in since.get("note", "") and "Keys" in since.get("note", ""), "with a one-line note", since.get("note", ""))
+    _, _, st = tool("cubase_status", client="ev-a")
+    report("since_your_last_call" not in st, "the next result: nothing new")
+    _, _, st = tool("cubase_status", client="ev-b")
+    report("since_your_last_call" not in st, "a new client starts at now (no backlog)")
+    err, text, _ = tool("get_notes", {"track": 1}, client="ev-b")
+    emit("project.opened", {"project": {"id": "prj_2", "name": "Other"}, "summary": "\"Other\" is now the open project"})
+    err, text, _ = tool("get_notes", {"track": 1}, client="ev-b")
+    report(err and "Since your last call: \"Other\" is now the open project" in text, "an error result carries the note too", text[-120:])
+
+    # --- get_events ---
+    _, _, g = tool("get_events", {"limit": 3}, client="ev-c")
+    report(len(g["events"]) == 3 and g["events"][-1]["type"] == "project.opened" and g["cursor"], "get_events: the latest events", json.dumps(g)[:200])
+    cur = g["cursor"]
+    _, _, g2 = tool("get_events", {"cursor": cur}, client="ev-c")
+    report(g2["events"] == [] and "nothing new" in g2.get("note", ""), "get_events with a cursor: nothing new yet")
+    emit("render.finished", {"tool": "export_mix", "file": "/tmp/x.wav", "summary": "ev-d rendered 9-17 (export_mix)"}, origin="ev-d 1")
+    _, _, g3 = tool("get_events", {"cursor": cur, "types": ["render.finished"]}, client="ev-c")
+    report([e["type"] for e in g3["events"]] == ["render.finished"] and g3["events"][0]["file"] == "/tmp/x.wav", "get_events: by type after a cursor")
+    err, text, _ = tool("get_events", {"types": ["nope"]}, client="ev-c")
+    report(err and "unknown event type" in text, "an unknown type is refused", text[:100])
+    _, _, g4 = tool("get_events", {"cursor": "deadbeef-5"}, client="ev-c")
+    report("truncated" in g4, "a cursor from an earlier run: truncated", json.dumps(g4)[:150])
+
+    # --- wait_for_event ---
+    t0 = time.time()
+    _, _, w = tool("wait_for_event", {"timeout_s": 1}, client="ev-c")
+    report(w.get("timed_out") is True and 0.9 < time.time() - t0 < 3, "wait_for_event: times out", json.dumps(w)[:120])
+    threading.Timer(0.7, lambda: emit("selection.changed", {"empty": True, "summary": "The user cleared the selection"})).start()
+    t0 = time.time()
+    _, _, w = tool("wait_for_event", {"timeout_s": 10, "types": ["selection.changed"]}, client="ev-c")
+    report(w.get("timed_out") is False and w["events"][0]["summary"] == "The user cleared the selection" and time.time() - t0 < 3,
+           "wait_for_event returns when the user acts", f"{time.time() - t0:.1f} s")
+    threading.Timer(0.5, lambda: emit("project.edited", {"by": "client", "summary": "own"}, origin="ev-c 1")).start()
+    threading.Timer(1.0, lambda: emit("project.closed", {"project": {"id": "prj_2"}, "summary": "closed"})).start()
+    _, _, w = tool("wait_for_event", {"timeout_s": 10}, client="ev-c")
+    report([e["type"] for e in w.get("events", [])] == ["project.closed"], "wait_for_event ignores the client's own change", json.dumps(w)[:200])
+
+    # --- events/poll ---
+    p = rpc("events/poll", {"name": "project.edited", "arguments": {}, "cursor": None}, name="project.edited")["result"]
+    report(p["events"] == [] and p["cursor"] and p["truncated"] is False and p["hasMore"] is False and p["nextPollMs"] >= 1000,
+           "events/poll with cursor null: from now", json.dumps(p))
+    c = p["cursor"]
+    emit("project.edited", {"by": "user", "summary": "u1"})
+    emit("project.edited", {"by": "client", "summary": "other client"}, origin="ev-z 1")
+    emit("project.edited", {"by": "client", "summary": "mine"}, origin="ev-a 1")
+    emit("selection.changed", {"empty": True, "summary": "s"})
+    p = rpc("events/poll", {"name": "project.edited", "cursor": c}, name="project.edited")["result"]
+    got = [e["data"]["summary"] for e in p["events"]]
+    report(got == ["u1", "other client"], "poll: this type, not the client's own", str(got))
+    ev = p["events"][0]
+    report(ev["eventId"].startswith("evt_") and ev["name"] == "project.edited" and ev["timestamp"].endswith("Z") and "data" in ev,
+           "occurrence: eventId, name, timestamp, data", json.dumps(ev)[:200])
+    p2 = rpc("events/poll", {"name": "project.edited", "arguments": {"by": "user"}, "cursor": c}, name="project.edited")["result"]
+    report([e["data"]["summary"] for e in p2["events"]] == ["u1"], "poll with by: user")
+    p3 = rpc("events/poll", {"name": "project.edited", "arguments": {"include_own": True}, "cursor": c}, name="project.edited")["result"]
+    report(len(p3["events"]) == 3, "poll with include_own")
+    p4 = rpc("events/poll", {"name": "project.edited", "cursor": p["cursor"]}, name="project.edited")["result"]
+    report(p4["events"] == [], "poll from the returned cursor: nothing again")
+    e = rpc("events/poll", {"name": "nope"}, name="nope")
+    report(e.get("error", {}).get("code") == -32023, "unknown event: NotFound -32023", json.dumps(e))
+    e = rpc("events/poll", {"name": "project.edited", "arguments": {"by": "robot"}}, name="project.edited")
+    report(e.get("error", {}).get("code") == -32602, "bad arguments: -32602", json.dumps(e))
+    try:
+        rpc("events/poll", {"name": "project.edited"}, name="other.name")
+        report(False, "Mcp-Name must match params.name")
+    except urllib.error.HTTPError as x:
+        report(x.code == 400, "Mcp-Name must match params.name", str(x.code))
+    p5 = rpc("events/poll", {"name": "project.edited", "cursor": "abc-1"}, name="project.edited")["result"]
+    report(p5["truncated"] is True and p5["events"] == [], "poll with a cursor of an earlier run: truncated, from now")
+
+    # --- events/stream ---
+    s = Stream({"name": "selection.changed", "cursor": None, "heartbeatMs": 5000})
+    a = s.next()
+    report(a and a["method"] == "notifications/events/active" and a["params"]["heartbeatMs"] == 5000 and
+           a["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 7 and b"text/event-stream" in (s.headers or b""),
+           "stream: active first (cursor, heartbeat, subscription id)", json.dumps(a)[:200])
+    emit("project.edited", {"by": "user", "summary": "not this type"})
+    emit("selection.changed", {"empty": False, "summary": "picked"})
+    m = s.next()
+    report(m and m["method"] == "notifications/events/event" and m["params"]["data"]["summary"] == "picked" and m["params"]["cursor"],
+           "stream: the event, pushed", json.dumps(m)[:200])
+    t0 = time.time()
+    h = s.next(timeout=8)
+    report(h and h["method"] == "notifications/events/heartbeat" and 4 < time.time() - t0 < 7.5, "stream: heartbeat after heartbeatMs",
+           f"{time.time() - t0:.1f} s")
+    s.close()
+    time.sleep(0.5)
+    # replay from a cursor
+    s = Stream({"name": "selection.changed", "cursor": a["params"]["cursor"]})
+    a2, r1 = s.next(), s.next()
+    report(a2["method"] == "notifications/events/active" and r1 and r1["params"]["data"]["summary"] == "picked", "stream: replay from a cursor")
+    s.close()
+    s = Stream({"name": "nope"})
+    r = s.next() if False else None
+    s.close()
+    raw = socket.create_connection(("127.0.0.1", PORT))
+    body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "events/stream", "params": {"name": "nope", "_meta": meta("ev-a")}}).encode()
+    raw.sendall((f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+                 f"MCP-Protocol-Version: {V}\r\nMcp-Method: events/stream\r\nMcp-Name: nope\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+    resp = b""
+    while True:
+        chunk = raw.recv(65536)
+        if not chunk:
+            break
+        resp += chunk
+    raw.close()
+    report(b'"code":-32023' in resp and b"application/json" in resp, "stream of an unknown event: a JSON error, no stream", resp[-120:].decode())
+
+    # --- pause ends streams and refuses polls ---
+    cfg_dir = os.path.join(home, "Library", "Application Support", "cubase-mcp")
+    os.makedirs(cfg_dir, exist_ok=True)
+    s = Stream({"name": "project.edited"})
+    s.next()
+    with open(os.path.join(cfg_dir, "access.json"), "w") as f:
+        json.dump({"paused": True}, f)
+    t = s.next(timeout=4)
+    report(t and t["method"] == "notifications/events/terminated" and t["params"]["error"]["code"] == -32024, "pause: the stream is terminated",
+           json.dumps(t)[:200])
+    fin = s.next(timeout=2)
+    report(fin and fin.get("result", {}).get("resultType") == "complete", "then the stream's result")
+    s.close()
+    e = rpc("events/poll", {"name": "project.edited"}, name="project.edited")
+    report(e.get("error", {}).get("code") == -32024, "pause: poll is Forbidden")
+    os.remove(os.path.join(cfg_dir, "access.json"))
+    time.sleep(1.1)
+
+    # --- through the stdio bridge (2026-07-28 client) ---
+    br = subprocess.Popen([BRIDGE], env=dict(env, CUBASE_MCP_PORT=str(PORT)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    def send(o):
+        br.stdin.write(json.dumps(o) + "\n")
+        br.stdin.flush()
+    def recv(timeout=5):
+        r, _, _ = select.select([br.stdout], [], [], timeout)
+        return json.loads(br.stdout.readline()) if r else None
+    send({"jsonrpc": "2.0", "id": 1, "method": "events/list", "params": {"_meta": meta("ev-stdio")}})
+    m = recv()
+    report(m and len(m.get("result", {}).get("events", [])) == 5, "stdio: events/list")
+    send({"jsonrpc": "2.0", "id": 2, "method": "events/stream", "params": {"name": "project.opened", "cursor": None, "_meta": meta("ev-stdio")}})
+    m = recv()
+    report(m and m.get("method") == "notifications/events/active", "stdio: stream opens", json.dumps(m)[:150])
+    emit("project.opened", {"project": {"id": "prj_9", "name": "Nine"}, "summary": "\"Nine\" is now the open project"})
+    m = recv()
+    report(m and m.get("method") == "notifications/events/event" and m["params"]["data"]["project"]["name"] == "Nine", "stdio: the event arrives live",
+           json.dumps(m)[:150])
+    send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2, "_meta": meta("ev-stdio")}})
+    m = recv(timeout=2)
+    report(m is None, "stdio: cancelled, nothing more", json.dumps(m)[:150] if m else "")
+    br.stdin.close()
+    br.wait(timeout=5)
+finally:
+    host.terminate()
+    host.wait()
+
+print(f"{failures} failure(s)")
+sys.exit(1 if failures else 0)

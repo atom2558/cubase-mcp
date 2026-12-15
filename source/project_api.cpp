@@ -5150,4 +5150,108 @@ std::string fingerprint (const TimeMap& tm)
 	});
 }
 
+/** Like fingerprint, per track: which tracks, markers or the tempo map changed between two digests. */
+json digest (const TimeMap& tm)
+{
+	json r = run ([&] {
+		Session s;
+		auto fnv = [] (uint64_t& h, const void* p, size_t n) {
+			auto b = (const unsigned char*)p;
+			for (size_t i = 0; i < n; ++i)
+				h = (h ^ b[i]) * 1099511628211ull;
+		};
+		auto num = [&] (uint64_t& h, double v) {
+			long long q = std::llround (v * 100000.0);
+			fnv (h, &q, sizeof (q));
+		};
+		auto hexOf = [] (uint64_t h) {
+			char buf[24];
+			snprintf (buf, sizeof (buf), "%016llx", (unsigned long long)h);
+			return std::string (buf);
+		};
+		json tracks = json::array ();
+		int index = 0;
+		for (auto t : s.tracks ())
+		{
+			++index;
+			uint64_t h = 1469598103934665603ull;
+			std::string parent = t->parent ? idOf ("trk_", t->parent->po) : "";
+			fnv (h, parent.data (), parent.size ());
+			int parts = 0, notes = 0;
+			if (t->kind == Kind::Track)
+			{
+				auto tctx = s.context (t->po);
+				for (auto& p : t->kids)
+				{
+					if (p.kind != Kind::MidiPart && p.kind != Kind::AudioPart)
+						continue;
+					++parts;
+					std::string pid = idOf ("", p.po), pname = Session::name (p.po);
+					fnv (h, pid.data (), pid.size ());
+					fnv (h, pname.data (), pname.size ());
+					num (h, Session::start (p.po, tctx));
+					num (h, Session::end (p.po, tctx));
+					num (h, (double)(vcall<int32> (p.po, Slot::IsMuted) & 1));
+					if (p.kind == Kind::MidiPart)
+					{
+						auto pctx = partCtx (s, p.po);
+						for (auto n : notesOf (p.po))
+						{
+							auto d = readNote (n, pctx);
+							++notes;
+							num (h, d.pitch);
+							num (h, d.start);
+							num (h, d.end);
+							num (h, d.velocity);
+							num (h, d.channel);
+						}
+					}
+				}
+			}
+			tracks.push_back ({{"id", idOf ("trk_", t->po)}, {"name", Session::name (t->po)}, {"type", trackType (*t)}, {"index", index},
+			                   {"parts", parts}, {"notes", notes}, {"h", hexOf (h)}});
+		}
+		uint64_t mh = 1469598103934665603ull;
+		int markers = 0;
+		if (Node* mt = markerTrack (s, false))
+		{
+			auto ctx = s.context (mt->po);
+			for (auto m : markersOf (*mt))
+			{
+				++markers;
+				std::string n = Session::name (m);
+				fnv (mh, n.data (), n.size ());
+				num (mh, Session::start (m, ctx));
+				num (mh, Session::end (m, ctx));
+			}
+		}
+		uint64_t th = 1469598103934665603ull;
+		std::string tempo = tm.describe ().dump ();
+		fnv (th, tempo.data (), tempo.size ());
+		return json {{"project", idOf ("prj_", s.project)}, {"name", Session::name (s.rootPO)}, {"tracks", tracks},
+		             {"markers", hexOf (mh)}, {"marker_count", markers}, {"tempo", hexOf (th)}};
+	});
+	if (r.is_object () && r.contains ("error"))
+		throw std::runtime_error (r["error"].get<std::string> ());
+	return r;
+}
+
+FUnknown* projectIdentity (std::string* id)
+{
+	FUnknown* out = nullptr;
+	json r = run ([&] {
+		Session s;
+		FUnknown* ident = nullptr;
+		if (s.project->queryInterface (FUnknown::iid, (void**)&ident) == kResultOk && ident)
+			ident->release (); // owned by Cubase while the project is open
+		out = ident ? ident : s.project;
+		if (id)
+			*id = idOf ("prj_", s.project);
+		return json (true);
+	});
+	if (r.is_object () && r.contains ("error"))
+		return nullptr;
+	return out;
+}
+
 } // namespace CubaseMcp::ProjectApi

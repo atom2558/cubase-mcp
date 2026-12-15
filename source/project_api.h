@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "nlohmann/json.hpp"
+#include "pluginterfaces/base/funknown.h"
 #include <string>
 #include <vector>
 
@@ -118,6 +119,9 @@ std::string noteName (int pitch);
 nlohmann::json projectBrief ();            // {open, id, name, tracks} of the open project; open false without one
 std::string projectId ();                 // the open project (changes when another project is active)
 std::string fingerprint (const TimeMap& tm); // content hash: tracks, parts, notes, markers, tempo, signatures
+nlohmann::json digest (const TimeMap& tm);   // per-track hashes, markers, tempo: what changed between two digests
+/** The active project's object identity (the key Cubase's update handler uses), or nullptr without a project. */
+Steinberg::FUnknown* projectIdentity (std::string* id);
 double gridBeats (const nlohmann::json& g); // "1/16", "1/8T", "1/8." or beats
 int parsePitch (const nlohmann::json& v); // number or "C3", "F#2", "Bb4"; throws on bad input
 

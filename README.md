@@ -87,6 +87,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `get_chords_and_keys` | Chord track and key signature events |
 | `undo` | Undo or redo edit steps |
 | `begin_changes`, `end_changes`, `list_changes`, `revert_changes` | Name a group of changes, see what was changed by whom, take a group back while keeping later edits |
+| `get_events`, `wait_for_event` | What happened in Cubase since a cursor (the user's edits, another project, a new selection, a finished render); wait for the next such event |
 | `run_command`, `list_commands` | Any Cubase command from the Key Commands catalogue (quantize, split, …) |
 
 Full reference with all parameters: [docs/tools.md](docs/tools.md).
@@ -172,6 +173,14 @@ request carries a progress token (the answer then becomes an SSE stream of `noti
 result), and they can be cancelled: in 2026-07-28 by closing the response stream, before that by
 `notifications/cancelled`. A cancelled render stops in Cubase within about a second and leaves no file behind. Cubase has to be running with the
 extension active; `cubase_status` reports whether the extension is connected.
+
+### Events
+
+The assistant learns what you did in Cubase between its calls: every tool result says when you edited the project
+by hand (which tracks, and which of its change sets that may affect), opened another project or selected something
+else. `wait_for_event` lets it wait for your next edit or selection. Clients that support the MCP Events extension
+(SEP-3415) can subscribe instead; in Claude Code (beta) start it with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` and
+ask Claude to subscribe to `project.edited` by the user. Details and limits: [docs/events.md](docs/events.md).
 
 ## Build from source
 

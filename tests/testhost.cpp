@@ -72,6 +72,8 @@ nlohmann::json writeMemory (const std::string&, const std::string&) { return not
 nlohmann::json create (const std::string&) { return notConnected (); }
 nlohmann::json project () { return notConnected (); }
 nlohmann::json children (const std::string&, int) { return notConnected (); }
+nlohmann::json watch (const std::string&, bool) { return notConnected (); }
+nlohmann::json events (int) { return notConnected (); }
 } // namespace Introspect
 } // namespace CubaseMcp
 
