@@ -10,6 +10,7 @@
 #include "version.h"
 
 #include <sys/stat.h>
+#include <libproc.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <atomic>
@@ -320,6 +321,32 @@ static void throwIfCancelled ()
 static std::mutex gMixdownMutex;
 static std::string gMixdownDir;
 
+/** The folder of the render Cubase is writing right now, found among this process's open files (Cubase reports
+ *  the path only at the end; the first render of a session has no earlier one to learn the folder from). */
+static std::string openRenderDir ()
+{
+	int pid = getpid ();
+	int bytes = proc_pidinfo (pid, PROC_PIDLISTFDS, 0, nullptr, 0);
+	if (bytes <= 0)
+		return {};
+	std::vector<proc_fdinfo> fds ((size_t)bytes / sizeof (proc_fdinfo) + 16);
+	bytes = proc_pidinfo (pid, PROC_PIDLISTFDS, 0, fds.data (), (int)(fds.size () * sizeof (proc_fdinfo)));
+	if (bytes <= 0)
+		return {};
+	for (size_t i = 0; i < (size_t)bytes / sizeof (proc_fdinfo); ++i)
+	{
+		if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE)
+			continue;
+		vnode_fdinfowithpath vi {};
+		if (proc_pidfdinfo (pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vi, sizeof (vi)) != sizeof (vi))
+			continue;
+		std::filesystem::path path (vi.pvip.vip_path);
+		if (path.filename ().string ().rfind ("audiopreview", 0) == 0)
+			return path.parent_path ().string ();
+	}
+	return {};
+}
+
 /** How far a render is: Cubase writes the WAV header first, then the samples in order. -1 if unknown. */
 static double renderFraction (const std::string& dir, std::filesystem::file_time_type since, double seconds)
 {
@@ -408,6 +435,8 @@ private:
 				MacUI::runOnMainAnyMode ([this] { pressed = MacUI::pressSoleButtonOfNewWindow (before); }, 1000);
 			if (!ctx->progress || ctx->cancelled)
 				continue;
+			if (dir.empty ())
+				dir = openRenderDir ();
 			double f = dir.empty () ? -1 : renderFraction (dir, since, seconds);
 			double elapsed = std::chrono::duration<double> (std::chrono::steady_clock::now () - start).count ();
 			char msg[160];

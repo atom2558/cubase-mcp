@@ -1,0 +1,118 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Johann-Peter Hartmann
+#
+# Builds the release files from a finished build into dist/:
+#   CubaseMCP-macos-arm64.zip   CubaseMCP.vst3 + cubase-mcp-stdio + LICENSE/NOTICE (used by install.sh)
+#   CubaseMCP-macos-arm64.pkg   macOS installer (only when signed with a Developer ID Installer certificate)
+#   cubase-mcp.mcpb             MCP bundle for Claude Desktop and other MCPB clients (the stdio bridge)
+#   install.sh                  the installer script
+#   server.json                 MCP Registry entry for this version
+#   SHA256SUMS
+#
+#   scripts/package_release.sh [build-dir]
+#
+# Signing and notarization are used when their variables are set, otherwise the files keep the ad-hoc signature
+# of the build:
+#   CODESIGN_IDENTITY    "Developer ID Application: Name (TEAMID)"   signs bridge and extension (hardened runtime)
+#   INSTALLER_IDENTITY   "Developer ID Installer: Name (TEAMID)"     builds and signs the .pkg
+#   Notarization, one of:
+#     NOTARY_PROFILE                                   keychain profile (xcrun notarytool store-credentials)
+#     NOTARY_KEY_PATH + NOTARY_KEY_ID + NOTARY_ISSUER  App Store Connect API key (.p8)
+#     APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD    Apple ID with an app-specific password
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD="${1:-$ROOT/build}"
+DIST="$ROOT/dist"
+VST3="$BUILD/VST3/Release/CubaseMCP.vst3"
+BRIDGE="$BUILD/bin/Release/cubase-mcp-stdio"
+VERSION="$(sed -n 's/^project(CubaseMCP VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt")"
+
+[ -n "$VERSION" ] || { echo "no version in CMakeLists.txt" >&2; exit 1; }
+[ -d "$VST3" ] || { echo "missing $VST3 (build first)" >&2; exit 1; }
+[ -x "$BRIDGE" ] || { echo "missing $BRIDGE (build first)" >&2; exit 1; }
+PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$VST3/Contents/Info.plist")"
+[ "$PLIST_VERSION" = "$VERSION" ] || { echo "bundle version $PLIST_VERSION != $VERSION (rebuild)" >&2; exit 1; }
+[ "$("$BRIDGE" --version)" = "$VERSION" ] || { echo "bridge version != $VERSION (rebuild)" >&2; exit 1; }
+
+echo "Packaging Cubase MCP $VERSION"
+rm -rf "$DIST"
+mkdir -p "$DIST"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/zip"
+ditto "$VST3" "$STAGE/zip/CubaseMCP.vst3"
+ditto "$BRIDGE" "$STAGE/zip/cubase-mcp-stdio"
+cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/zip/"
+
+notarize() { # notarize one file (zip or pkg) and wait for the verdict
+    local file="$1" auth=()
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        auth=(--keychain-profile "$NOTARY_PROFILE")
+    elif [ -n "${NOTARY_KEY_PATH:-}" ]; then
+        auth=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
+    elif [ -n "${APPLE_ID:-}" ]; then
+        auth=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+    else
+        return 1
+    fi
+    echo "Notarizing $(basename "$file") ..."
+    xcrun notarytool submit "$file" "${auth[@]}" --wait --timeout 30m
+}
+
+NOTARIZED=0
+if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+    echo "Signing with $CODESIGN_IDENTITY"
+    codesign --force --timestamp --options runtime --sign "$CODESIGN_IDENTITY" "$STAGE/zip/cubase-mcp-stdio"
+    codesign --force --timestamp --options runtime --sign "$CODESIGN_IDENTITY" "$STAGE/zip/CubaseMCP.vst3"
+    codesign --verify --strict --verbose=2 "$STAGE/zip/CubaseMCP.vst3"
+    codesign --verify --strict --verbose=2 "$STAGE/zip/cubase-mcp-stdio"
+    ditto -c -k --norsrc --noextattr --keepParent "$STAGE/zip/CubaseMCP.vst3" "$STAGE/notarize.zip"
+    ditto -c -k --norsrc --noextattr "$STAGE/zip/cubase-mcp-stdio" "$STAGE/notarize-bridge.zip"
+    if notarize "$STAGE/notarize.zip" && notarize "$STAGE/notarize-bridge.zip"; then
+        xcrun stapler staple "$STAGE/zip/CubaseMCP.vst3" # bare executables cannot be stapled; Gatekeeper asks online
+        NOTARIZED=1
+    else
+        echo "Not notarized (no notarization credentials set)"
+    fi
+else
+    echo "Not signed with a Developer ID (CODESIGN_IDENTITY not set): ad-hoc signature of the build"
+fi
+
+# zip for install.sh and manual installs
+(cd "$STAGE/zip" && ditto -c -k --norsrc --noextattr --noqtn . "$DIST/CubaseMCP-macos-arm64.zip")
+
+# MCP bundle: manifest + bridge
+mkdir -p "$STAGE/mcpb/server"
+sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/mcpb/manifest.json.in" >"$STAGE/mcpb/manifest.json"
+python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$STAGE/mcpb/manifest.json"
+ditto "$STAGE/zip/cubase-mcp-stdio" "$STAGE/mcpb/server/cubase-mcp-stdio"
+cp "$ROOT/LICENSE" "$STAGE/mcpb/"
+(cd "$STAGE/mcpb" && zip -q -X -r "$DIST/cubase-mcp.mcpb" manifest.json server LICENSE)
+
+# installer package (Developer ID Installer only: an unsigned package is blocked by Gatekeeper)
+if [ -n "${INSTALLER_IDENTITY:-}" ]; then
+    mkdir -p "$STAGE/pkgroot/Library/Audio/Plug-Ins/VST3" "$STAGE/pkgroot/Library/Application Support/cubase-mcp/bin"
+    ditto "$STAGE/zip/CubaseMCP.vst3" "$STAGE/pkgroot/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3"
+    ditto "$STAGE/zip/cubase-mcp-stdio" "$STAGE/pkgroot/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio"
+    pkgbuild --root "$STAGE/pkgroot" --identifier io.github.johannhartmann.cubase-mcp --version "$VERSION" \
+        --install-location / --sign "$INSTALLER_IDENTITY" --timestamp "$DIST/CubaseMCP-macos-arm64.pkg"
+    if [ "$NOTARIZED" = 1 ] && notarize "$DIST/CubaseMCP-macos-arm64.pkg"; then
+        xcrun stapler staple "$DIST/CubaseMCP-macos-arm64.pkg"
+    fi
+fi
+
+cp "$ROOT/packaging/install.sh" "$DIST/install.sh"
+chmod 755 "$DIST/install.sh"
+
+MCPB_SHA="$(shasum -a 256 "$DIST/cubase-mcp.mcpb" | awk '{print $1}')"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@MCPB_SHA256@/$MCPB_SHA/g" "$ROOT/packaging/server.json.in" >"$DIST/server.json"
+python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$DIST/server.json"
+
+(cd "$DIST" && shasum -a 256 CubaseMCP-macos-arm64.zip cubase-mcp.mcpb install.sh $(ls CubaseMCP-macos-arm64.pkg 2>/dev/null) >SHA256SUMS)
+
+echo
+echo "dist/ (signed: $([ -n "${CODESIGN_IDENTITY:-}" ] && echo yes || echo no), notarized: $([ "$NOTARIZED" = 1 ] && echo yes || echo no))"
+ls -l "$DIST"
+cat "$DIST/SHA256SUMS"

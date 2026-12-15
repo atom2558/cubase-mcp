@@ -31,6 +31,7 @@ the same ones Cubase's editors make, so every change is undoable and shows up in
 | `source/project_api.cpp` | Musical API on Cubase's internal project model: reads the track/part/note tree and writes through edit transactions. Holds the tempo/time-signature map (`TimeMap`) and pitch names. |
 | `source/host_bridge.cpp` | Requests to Cubase's `projectplugin.bundle` service (`IProjectPluginHost::request`, JSON in and out). Used for `ExportMix`, `Locators`, `Transport`, `CreateTracks` (audio import) and `GetMusicalTrack` (tempo, signatures, chords, keys). |
 | `source/introspect.cpp` | Calls into Cubase objects with a crash guard (`runGuarded`), the Cubase command manager (`run_command`) and the debug tool `debug_inspect`. |
+| `source/stdio_bridge.cpp` | `cubase-mcp-stdio`, a separate program for clients that only start local servers as processes (Claude Desktop, `.mcpb`). It reads JSON-RPC lines from stdin, POSTs each on its own thread (with the 2026-07-28 headers or the negotiated version) and writes the JSON answer or the SSE events to stdout. `notifications/cancelled` for a 2026-07-28 request closes its HTTP stream; for the handshake era it is forwarded. While nothing listens on the port it answers `initialize` itself with an empty tool list and sends `notifications/tools/list_changed` once the extension is reachable. |
 | `source/projectplugin_iface.h` | Reconstructed declarations of the project plug-in interfaces. |
 
 ## Threading
@@ -48,7 +49,8 @@ A tool call therefore blocks its HTTP request until Cubase has done the work. Ty
 During a render Cubase's main thread runs the export loop, which pumps its progress dialog but not the main
 dispatch queue. Run loop timers in the common modes do fire there, so `macui.cpp` reaches the main thread through
 such a timer (`runOnMainAnyMode`). A `RenderWatch` thread beside each render reports progress from the growing WAV
-file (Cubase writes the header first, then the samples in order: fraction = data bytes / (seconds × byte rate)) and,
+file (Cubase writes the header first, then the samples in order: fraction = data bytes / (seconds × byte rate); the
+file is the `audiopreview*` file among the process's open files, since Cubase names its path only at the end) and,
 once the call is cancelled, presses the cancel button of the export dialog: the one window that became visible
 after the render started, with exactly one button in its accessibility tree (`accessibilityPerformPress`, in
 process, so no accessibility permission and no dependence on the button's language).
@@ -95,5 +97,7 @@ Cubase's internal times are seconds. The tools speak bars and beats:
 
 `cubase-mcp-testhost` runs the same MCP server code with Cubase stubbed out. `tests/protocol_test.py` checks the
 transport, the JSON-RPC handling, the tool list and the error paths against it, or against the real extension
-in Cubase. `scripts/gen_tool_docs.py` generates [tools.md](tools.md) from `tools/list`.
-The editing tools themselves need a running Cubase; they were verified there (see [internals.md](internals.md)).
+in Cubase. `tests/stdio_test.py` checks the stdio bridge in both protocol eras and with no server running.
+`scripts/gen_tool_docs.py` generates [tools.md](tools.md) from `tools/list`.
+The editing tools themselves need a running Cubase: `tests/live_test.py` checks them there by what they do to the
+sound. CI (GitHub Actions) runs everything that needs no Cubase on every push; see [release.md](release.md).

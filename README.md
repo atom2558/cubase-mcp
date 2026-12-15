@@ -12,7 +12,7 @@ cubase-mcp is a VST3 plug-in that Cubase loads as an extension. It drives Cubase
 edit interfaces, worked out by reverse engineering ([docs/internals.md](docs/internals.md)). It does not script
 the UI, needs no MIDI Remote scripts and opens no dialogs.
 
-> **Status:** experimental. Tested with Cubase Pro 16.0.5 on macOS (Apple Silicon). The internal interfaces are
+> **Status:** Tested with Cubase Pro 16.0.5 on macOS (Apple Silicon). The internal interfaces are
 > undocumented and may change with any Cubase update. Save your project before you let an agent loose on it.
 > The internals are not pinned to that build: cubase-mcp recognizes the code it needs at run time and follows
 > methods that moved; only what cannot be found unambiguously is refused. `cubase_status` shows how each was
@@ -75,9 +75,68 @@ and lengths are beats; pitches are MIDI numbers or names (C3 = 60). Example `wri
 ## Requirements
 
 - Cubase Pro 16 on macOS with Apple Silicon
-- To build: CMake 3.25 or newer, Ninja, Xcode Command Line Tools
 
-## Build
+## Install
+
+```bash
+curl -fsSL https://github.com/johannhartmann/cubase-mcp/releases/latest/download/install.sh | bash
+```
+
+The installer downloads the latest release, checks it against `SHA256SUMS`, and installs for the current user, without
+admin rights:
+
+- `CubaseMCP.vst3` (the extension) to `~/Library/Audio/Plug-Ins/VST3/`
+- `cubase-mcp-stdio` (the bridge for stdio clients) to `~/Library/Application Support/cubase-mcp/bin/`
+
+An earlier copy, and the `FlowMCPBridge.vst3` of versions before 0.6.0, go to the Trash. Options: `--version v1.0.0`
+for a specific release, `--from CubaseMCP-macos-arm64.zip` for a downloaded archive, `--uninstall`
+(`… | bash -s -- --uninstall`).
+
+Then start (or restart) Cubase, open the right zone and activate **Cubase MCP** as an extension (it is listed among
+the project plug-ins). Cubase loads it at every start from then on. The server listens on
+`http://127.0.0.1:7720/mcp`; set `CUBASE_MCP_PORT` for the Cubase process to use another port.
+
+All release files are on the [releases page](https://github.com/johannhartmann/cubase-mcp/releases). If you unpack
+`CubaseMCP-macos-arm64.zip` by hand from a browser download and the release is not notarized, macOS quarantines the
+plug-in and Cubase will not load it; install it with `install.sh --from` instead.
+
+## Connect a client
+
+**Claude Code** (and any client with Streamable HTTP):
+
+```bash
+claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp
+```
+
+**Claude Desktop** starts local servers as processes. Install `cubase-mcp.mcpb` from the releases page (open it, Claude
+Desktop asks to install), or add the bridge to `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "cubase-mcp": {
+      "command": "/Users/YOU/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio"
+    }
+  }
+}
+```
+
+The bridge forwards every message to the extension and passes progress and cancellation through. When Cubase is not
+running it starts anyway with an empty tool list and announces the tools as soon as the extension is reachable.
+
+### Protocol
+
+The endpoint speaks MCP's Streamable HTTP transport in both protocol eras: the stateless revision 2026-07-28
+(`server/discover`, version and standard headers per request) and the `initialize` handshake of 2024-11-05 to
+2025-11-25. Renders (`export_mix`, `analyze_audio`, `compare_tracks`, `quantize_audio`) report progress when the
+request carries a progress token (the answer then becomes an SSE stream of `notifications/progress`, ending with the
+result), and they can be cancelled: in 2026-07-28 by closing the response stream, before that by
+`notifications/cancelled`. A cancelled render stops in Cubase within about a second and leaves no file behind. Cubase has to be running with the
+extension active; `cubase_status` reports whether the extension is connected.
+
+## Build from source
+
+Needs CMake 3.25 or newer, Ninja and the Xcode Command Line Tools.
 
 ```bash
 git clone --recurse-submodules https://github.com/johannhartmann/cubase-mcp.git
@@ -95,37 +154,14 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-This builds `build/VST3/Release/CubaseMCP.vst3` and `build/bin/Release/cubase-mcp-testhost`.
-
-## Install
+This builds `build/VST3/Release/CubaseMCP.vst3`, `build/bin/Release/cubase-mcp-stdio` and
+`build/bin/Release/cubase-mcp-testhost`. To install the build:
 
 ```bash
 cp -R build/VST3/Release/CubaseMCP.vst3 ~/Library/Audio/Plug-Ins/VST3/
 ```
 
-Start Cubase, open the right zone and activate **Cubase MCP** as an extension (it is listed among the project
-plug-ins). Cubase loads it at every start from then on. The server listens on
-`http://127.0.0.1:7720/mcp`; set `CUBASE_MCP_PORT` for the Cubase process to use another port.
-
-Versions before 0.6.0 were installed as `FlowMCPBridge.vst3`. Delete that bundle when you install
-`CubaseMCP.vst3`: both contain the same plug-in class.
-
-## Connect a client
-
-The endpoint speaks MCP's Streamable HTTP transport in both protocol eras: the stateless revision 2026-07-28
-(`server/discover`, version and standard headers per request) and the `initialize` handshake of 2024-11-05 to
-2025-11-25. Renders (`export_mix`, `analyze_audio`, `compare_tracks`, `quantize_audio`) report progress when the
-request carries a progress token (the answer then becomes an SSE stream of `notifications/progress`, ending with the
-result), and they can be cancelled: in 2026-07-28 by closing the response stream, before that by
-`notifications/cancelled`. A cancelled render stops in Cubase within about a second and leaves no file behind. With
-Claude Code:
-
-```bash
-claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp
-```
-
-Any other MCP client that supports Streamable HTTP can use the same URL. Cubase has to be running with the
-extension active; `cubase_status` reports whether the extension is connected.
+Releases are built by GitHub Actions from a version tag; see [docs/release.md](docs/release.md).
 
 ## Development
 
@@ -144,7 +180,11 @@ python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
 python3 tests/audio_test.py http://127.0.0.1:7799/mcp
 ```
 
-`audio_test.py` checks `analyze_audio` against reference signals (EBU Tech 3341/3342 loudness, true peak, file formats,
+```bash
+python3 tests/stdio_test.py build/bin/Release/cubase-mcp-stdio 7799
+```
+
+`stdio_test.py` checks the stdio bridge in both protocol eras and without a server. `audio_test.py` checks `analyze_audio` against reference signals (EBU Tech 3341/3342 loudness, true peak, file formats,
 spectrum, comparison).
 
 In Cubase, with an empty scratch project open, the live suite checks every editing tool by what it does to the sound
@@ -154,7 +194,7 @@ In Cubase, with an empty scratch project open, the live suite checks every editi
 python3 tests/live_test.py
 ```
 
-The agent evaluation measures how well a model gets musicians' requests done with the tools: 16 tasks
+The agent evaluation measures how well a model gets musicians' requests done with the tools: 26 tasks
 (quantize, transpose, write a beat, mix, effects, markers, automation, presets, audio quantize, loudness ...),
 each set up in the scratch project, handed to Claude Code in print mode with only the cubase-mcp tools, and
 checked in Cubase. It reports success, tool calls, tool errors, tokens and cost per task; use it before changing

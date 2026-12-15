@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(CubaseMCP VERSION 0.6.0 LANGUAGES C CXX OBJCXX)
+project(CubaseMCP VERSION 1.0.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,6 +52,18 @@ smtg_target_set_bundle(CubaseMCP
     BUNDLE_IDENTIFIER io.github.johannhartmann.cubase-mcp
     COMPANY_NAME "cubase-mcp"
 )
+set_target_properties(CubaseMCP PROPERTIES
+    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
+    MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
+    MACOSX_BUNDLE_LONG_VERSION_STRING ${PROJECT_VERSION}
+)
+target_compile_definitions(CubaseMCP PRIVATE CUBASE_MCP_VERSION_STR="${PROJECT_VERSION}")
+
+# stdio bridge for MCP clients that only start local servers as processes (Claude Desktop, .mcpb)
+add_executable(cubase-mcp-stdio source/stdio_bridge.cpp)
+target_include_directories(cubase-mcp-stdio PRIVATE third_party)
+target_compile_definitions(cubase-mcp-stdio PRIVATE CUBASE_MCP_VERSION_STR="${PROJECT_VERSION}")
+set_target_properties(cubase-mcp-stdio PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin/Release)
 
 # The MCP server with Cubase stubbed out, for protocol and schema tests (tests/protocol_test.py)
 if(CUBASE_MCP_BUILD_TESTHOST)
@@ -67,6 +79,7 @@ if(CUBASE_MCP_BUILD_TESTHOST)
     )
     target_include_directories(cubase-mcp-testhost PRIVATE source third_party)
     target_link_libraries(cubase-mcp-testhost PRIVATE pluginterfaces sqlite3 objc "-framework CoreFoundation")
+    target_compile_definitions(cubase-mcp-testhost PRIVATE CUBASE_MCP_VERSION_STR="${PROJECT_VERSION}")
 
     # Code-fingerprint resolver against simulated Cubase updates (shifted vtables, changed code)
     add_executable(cubase-mcp-abi-test tests/abi_test.cpp)

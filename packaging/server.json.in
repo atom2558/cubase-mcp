@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.johannhartmann/cubase-mcp",
+  "title": "Cubase MCP",
+  "description": "Edit the open Cubase Pro 16 project live: MIDI, tracks, mixer, effects, renders, undo (macOS).",
+  "version": "@VERSION@",
+  "websiteUrl": "https://github.com/johannhartmann/cubase-mcp",
+  "repository": {
+    "url": "https://github.com/johannhartmann/cubase-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/johannhartmann/cubase-mcp/releases/download/v@VERSION@/cubase-mcp.mcpb",
+      "version": "@VERSION@",
+      "fileSha256": "@MCPB_SHA256@",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

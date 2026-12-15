@@ -1,0 +1,23 @@
+
+## Install
+
+Requires Cubase Pro 16 on a Mac with Apple silicon.
+
+```bash
+curl -fsSL https://github.com/johannhartmann/cubase-mcp/releases/latest/download/install.sh | bash
+```
+
+Then start (or restart) Cubase, open the right zone and activate **Cubase MCP** among the Project Plug-ins, and
+connect your client:
+
+- **Claude Code:** `claude mcp add --scope user --transport http cubase-mcp http://127.0.0.1:7720/mcp`
+- **Claude Desktop:** download `cubase-mcp.mcpb` below and open it.
+- **Other clients:** Streamable HTTP at `http://127.0.0.1:7720/mcp`, or `~/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio` as a stdio command.
+
+| File | What it is |
+|---|---|
+| `install.sh` | Installer for the current user (checks `SHA256SUMS`; `--uninstall` removes it again) |
+| `CubaseMCP-macos-arm64.zip` | Extension (`CubaseMCP.vst3`) and stdio bridge; unpacked from a browser download, install it with `install.sh --from` so macOS does not quarantine it |
+| `cubase-mcp.mcpb` | MCP bundle for Claude Desktop (the stdio bridge; the extension must be installed) |
+| `server.json` | Entry in the MCP Registry |
+| `SHA256SUMS` | Checksums |
