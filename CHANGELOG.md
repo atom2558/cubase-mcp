@@ -84,7 +84,8 @@ First official release.
   Cubase's window, with the tracks touched and the change sets that may conflict, or by another MCP client),
   `project.opened`, `project.closed`, `selection.changed`, `render.finished`. Edits by the user are detected from
   Cubase's own change notification; a client's edits are never taken for the user's.
-- `mixer.changed` (faders, pan, mute, solo, inserts, sends and the channel EQ changed by hand), `transport.started` / `transport.stopped` (by the user
+- `mixer.changed` (faders, pan, mute, solo, inserts, sends, the channel EQ and the channel strip modules with their
+  parameters changed by hand), `transport.started` / `transport.stopped` (by the user
   or a client), and the feature `events` in `diagnostics`.
 - The companion listens to `events/stream`: Activity and Listen refresh at once, list your edits in Cubase and mark
   change sets you changed by hand since.

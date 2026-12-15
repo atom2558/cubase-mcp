@@ -121,7 +121,7 @@ static const json& types ()
 		                      {"properties",
 		                       {{"id", {{"type", "string"}}},
 		                        {"track", {{"type", "string"}}},
-		                        {"changes", {{"type", "object"}, {"description", "volume_db, pan, mute, solo: {from, to}; inserts, sends: [{slot, what, from, to}] (what: added, removed or the field); eq: [{band, what, from, to}]"}}}}}};
+		                        {"changes", {{"type", "object"}, {"description", "volume_db, pan, mute, solo: {from, to}; inserts, sends: [{slot, what, from, to}] (what: added, removed or the field); eq: [{band, what, from, to}]; strip: [{slot, module, what, name, from, to}] (what: added, removed, module, bypass or param)"}}}}}};
 		return json::array ({
 		    {{"name", "project.edited"},
 		     {"title", "Project edited"},
@@ -174,8 +174,9 @@ static const json& types ()
 		     {"title", "Mixer changed by the user"},
 		     {"description", "The user changed a channel in Cubase by hand: fader, pan, mute or solo; an insert effect loaded, "
 		                     "removed, replaced or bypassed; a send added, removed, rerouted, its level, on/off or pre/post; the channel EQ "
-		                     "(band on/off, type, frequency, gain, Q, bypass). None of this is in Cubase's undo history, so project.edited "
-		                     "does not report it. Plug-in parameters inside an effect's own window are not compared. Checked every second while somebody listens, every five "
+		                     "(band on/off, type, frequency, gain, Q, bypass); a channel strip module (gate, compressor, tools, saturation, limiter) "
+		                     "loaded, removed, replaced, bypassed or one of its parameters changed. None of this is in Cubase's undo history, so project.edited "
+		                     "does not report it. Parameters inside an insert effect's own window are not compared. Checked every second while somebody listens, every five "
 		                     "seconds otherwise; reported once the value stopped moving. may_conflict_with lists change sets that set the "
 		                     "same channels."},
 		     {"delivery", {"poll", "push"}},

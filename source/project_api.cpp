@@ -4219,7 +4219,27 @@ json channelState ()
 				if (vcall<int32> (bus, MixSlot::GetValue) != 0)
 					sends.push_back (sendJson (ctl, n, bus));
 			}
-			out[idOf ("trk_", t->po)] = {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}, {"sends", sends}, {"eq", eqJson (ctl)}};
+			// channel strip: loaded modules with bypass and their parameter values as text (meters left out: they move)
+			json strip = json::array ();
+			for (int n = 1; n <= kStripSlots; ++n)
+			{
+				void* et = effectType (ctl, n, "strips");
+				if (!et || vcall<int32> (et, MixSlot::GetValue) <= 0)
+					continue;
+				json m = {{"slot", n}, {"module", valueString (et)}};
+				if (void* b = lookupValue (ctl, slotValue ("strips", n, "bypass"), nullptr))
+					m["bypass"] = switchedOn (b);
+				json ps = json::object ();
+				for (auto& p : paramsOf (ctl, n, "strips"))
+					if (!p.readOnly && !p.title.empty ())
+						ps[p.title] = valueString (p.value);
+				m["params"] = ps;
+				strip.push_back (m);
+			}
+			json c = {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}, {"sends", sends}, {"eq", eqJson (ctl)}, {"strip", strip}};
+			if (void* b = lookupValue (ctl, "strips:bypass", nullptr))
+				c["strip_bypass"] = switchedOn (b);
+			out[idOf ("trk_", t->po)] = c;
 		}
 		return out;
 	});

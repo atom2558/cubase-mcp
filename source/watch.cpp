@@ -25,6 +25,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <map>
@@ -232,7 +233,7 @@ static json mixerNow ()
 	json more = P::channelState (); // inserts, sends, channel EQ
 	for (auto& [id, c] : more.items ())
 		if (m.contains (id))
-			for (const char* k : {"inserts", "sends", "eq"})
+			for (const char* k : {"inserts", "sends", "eq", "strip", "strip_bypass"})
 				m[id][k] = c.value (k, json ());
 	return m;
 }
@@ -374,6 +375,63 @@ static void checkMixer (bool rebase, bool immediate)
 		for (auto& c : eq)
 			what += (what.empty () ? "" : ", ") + std::string ("EQ ") + (c.contains ("band") ? "band " + std::to_string (c.value ("band", 0)) + " " : std::string ()) +
 			        changeText (c.value ("what", ""), c.value ("to", json ()));
+		// channel strip modules: loaded, removed, replaced, bypassed, and each parameter as {slot, what: "param", name}
+		json strip = json::array ();
+		{
+			std::map<int, json> b, a;
+			for (auto& x : gMixer[id].value ("strip", json::array ()))
+				b[x.value ("slot", 0)] = x;
+			for (auto& x : v.value ("strip", json::array ()))
+				a[x.value ("slot", 0)] = x;
+			std::set<int> slots;
+			for (auto& [k, _] : b)
+				slots.insert (k);
+			for (auto& [k, _] : a)
+				slots.insert (k);
+			for (int k : slots)
+			{
+				auto ib = b.find (k), ia = a.find (k);
+				if (ib == b.end ())
+					strip.push_back ({{"slot", k}, {"what", "added"}, {"to", ia->second.value ("module", "")}});
+				else if (ia == a.end ())
+					strip.push_back ({{"slot", k}, {"what", "removed"}, {"from", ib->second.value ("module", "")}});
+				else if (ib->second.value ("module", "") != ia->second.value ("module", ""))
+					strip.push_back ({{"slot", k}, {"what", "module"}, {"from", ib->second.value ("module", "")}, {"to", ia->second.value ("module", "")}});
+				else
+				{
+					if (ib->second.value ("bypass", json ()) != ia->second.value ("bypass", json ()))
+						strip.push_back ({{"slot", k}, {"module", ia->second.value ("module", "")}, {"what", "bypass"},
+						                  {"from", ib->second.value ("bypass", json ())}, {"to", ia->second.value ("bypass", json ())}});
+					const json pb = ib->second.value ("params", json::object ());
+					const json pa = ia->second.value ("params", json::object ()); // a copy: items() of a temporary dangles
+					for (auto& [name, val] : pa.items ())
+						if (pb.value (name, json ()) != val && name != "Bypass") // the module's bypass, reported as such above
+							strip.push_back ({{"slot", k}, {"module", ia->second.value ("module", "")}, {"what", "param"}, {"name", name},
+							                  {"from", pb.value (name, json ())}, {"to", val}});
+				}
+			}
+			// the strip's own bypass follows a module's bypass: reported only when no module was bypassed with it
+			bool moduleBypass = std::any_of (strip.begin (), strip.end (), [] (const json& c) { return c.value ("what", "") == "bypass"; });
+			if (!moduleBypass && gMixer[id].value ("strip_bypass", json ()) != v.value ("strip_bypass", json ()))
+				strip.push_back ({{"what", "bypass"}, {"from", gMixer[id].value ("strip_bypass", json ())}, {"to", v.value ("strip_bypass", json ())}});
+		}
+		int shownParams = 0;
+		for (auto& c : strip)
+		{
+			std::string w = c.value ("what", ""), mod = c.value ("module", "");
+			std::string text = w == "added" ? "strip " + brief (c["to"]) + " loaded"
+			                 : w == "removed" ? "strip " + brief (c["from"]) + " removed"
+			                 : w == "module" ? "strip " + brief (c["from"]) + " now " + brief (c["to"])
+			                 : w == "param" ? mod + " " + c.value ("name", "") + " " + brief (c["to"])
+			                 : (mod.empty () ? "strip modules " : mod + " ") + changeText ("bypass", c["to"]);
+			if (w == "param" && ++shownParams > 4)
+				continue; // the summary stays short; every change is in `changes`
+			what += (what.empty () ? "" : ", ") + text;
+		}
+		if (shownParams > 4)
+			what += " (" + std::to_string (shownParams) + " parameters)";
+		if (!strip.empty ())
+			changes["strip"] = strip;
 		if (!ins.empty ())
 			changes["inserts"] = ins;
 		if (!sends.empty ())

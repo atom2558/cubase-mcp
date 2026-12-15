@@ -60,7 +60,7 @@ each request on a short-lived worker thread. Everything that touches Cubase runs
 The event watcher (`watch.cpp`) is one more thread. Cubase's change notification for the project only marks the
 project dirty (on the main thread, nothing else); the watcher reads the project through `onMain` like a tool, once
 it has been quiet for 400 ms, and never while a tool that changes the project runs. It also reads the transport
-state (four times a second, one field), the mixer with inserts, sends and channel EQ (one pass over the channels, every second while a client listens, otherwise every five) and
+state (four times a second, one field), the mixer with inserts, sends, channel EQ and strip modules (one pass over the channels, every second while a client listens, otherwise every five) and
 the selection (while a client listens); mixer and transport are left alone while a render runs. At shutdown `terminate()` keeps
 the main run loop turning until the watcher has left, since the watcher may be waiting for the main thread right
 then.

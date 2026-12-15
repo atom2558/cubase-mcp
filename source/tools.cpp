@@ -2642,7 +2642,7 @@ t.push_back ({"list_presets",
 	t.push_back ({"get_events",
 	              "What happened in Cubase",
 	              "Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, "
-	              "markers, tempo; with the change sets it may conflict with), moved faders, mute/solo, inserts, sends or the EQ, started or "
+	              "markers, tempo; with the change sets it may conflict with), moved faders, mute/solo, inserts, sends, the EQ or strip modules, started or "
 	              "stopped playback, opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest "
 	              "events; with the cursor of an earlier answer: what came after it. Every other tool result already "
 	              "lists what happened since your previous call (since_your_last_call). Changes nothing.",

@@ -23,7 +23,7 @@ nothing for connected clients. It talks to the extension through the same MCP en
 
 The app reads the state every 3 seconds (`cubase_status`, `list_changes`) and listens to the events
 ([events.md](events.md)): an assistant's change or your own edit in Cubase refreshes Activity and Listen at once.
-Activity lists your recent edits in Cubase (notes, tracks, markers, tempo, faders, mute, solo, inserts, sends and EQ) and marks each change
+Activity lists your recent edits in Cubase (notes, tracks, markers, tempo, faders, mute, solo, inserts, sends, EQ and strip modules) and marks each change
 set you changed by hand since; a revert keeps those edits.
 
 The menu bar symbol and the header show one of five states, always as text next to a symbol, never by color alone:

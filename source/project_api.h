@@ -103,7 +103,8 @@ nlohmann::json setChannelEq (const nlohmann::json& args);
 void releaseEqUsers ();
 nlohmann::json setChannelStrip (const nlohmann::json& args);
 nlohmann::json getSends (const nlohmann::json& args);
-/** Inserts (plug-in, bypass), active sends and channel EQ of every channel, by track id, in one pass (events). */
+/** Inserts (plug-in, bypass), active sends, channel EQ and channel strip modules (with their parameter values) of
+ *  every channel, by track id, in one pass (events). */
 nlohmann::json channelState ();
 nlohmann::json setSend (const nlohmann::json& args);
 /** side-chain input of an insert plug-in (slot) or channel-strip module (module): switch it on or off and choose the

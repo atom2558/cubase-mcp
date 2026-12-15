@@ -814,7 +814,8 @@ json probe (const std::vector<std::string>& ids)
 		// a virtual method: one state per class it was used on; the worst one counts
 		static const std::vector<std::string> order = {"exact", "moved", "similar", "missing"};
 		int worst = 0;
-		for (auto& [cls, c] : e.value ("classes", json::object ()).items ())
+		const json classes = e.value ("classes", json::object ()); // a copy: items() of a temporary dangles
+		for (auto& [cls, c] : classes.items ())
 		{
 			auto it = std::find (order.begin (), order.end (), c.value ("state", "missing"));
 			worst = std::max (worst, it == order.end () ? 3 : (int)(it - order.begin ()));
