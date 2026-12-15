@@ -33,6 +33,16 @@ First official release.
 - MCP 2026-07-28 (stateless) and the handshake revisions 2024-11-05 to 2025-11-25 on one endpoint.
 - Internals of Cubase are found at run time by their code, not by fixed addresses; `cubase_status` reports how.
 
+### Musical context
+- `get_selection`: the parts, audio events and MIDI notes selected in Cubase (with track and part ids) and the
+  locators. What cannot be read (selected tracks, editor focus, range selection, cursor) is listed as unsupported,
+  apart from an empty selection. `quantize_notes` and `humanize_notes` take the selected note ids; a note that has
+  changed since is refused instead of widening the edit.
+- `project_summary`: a bounded, deterministic summary of a large project (about a seventh of `project_overview` for
+  60 tracks) with sections, tempo and meter changes, the key when the project has a key track (otherwise marked
+  unknown, never guessed), tracks with content, selection and the active section.
+- Positions after a tempo change no longer print as the last tick of the bar before (13.1.1.0, not 12.4.4.119).
+
 ### Recovery
 - Every result of a change carries `recovery`: the undo steps the call actually recorded in Cubase (counted, also
   when a call fails half-way), the exact calls that restore mixer, send, EQ, strip, plug-in parameter, bypass,

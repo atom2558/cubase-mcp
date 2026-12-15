@@ -11,12 +11,26 @@ silent has other tracks and parts, so it is refused, whatever plays where.
 _CONTAINERS = {"folder", "output", "input", "group", "fx", "vca"}
 
 
-def disposable(overview, prefixes):
-    """(True, "") for a disposable project, else (False, reason)."""
+def _is_marker_track(t):
+    return "marker" in (t.get("type") or "").lower()
+
+
+def disposable(overview, prefixes, markers=None):
+    """(True, "") for a disposable project, else (False, reason).
+
+    markers: the get_markers list. A marker track is allowed when every marker on it was made by the checks
+    (name with one of the prefixes); without the list a marker track is refused.
+    """
     foreign = []
+    ours = lambda n: any((n or "").startswith(p) for p in prefixes)  # noqa: E731
     for t in overview.get("tracks", []):
         name = t.get("name") or ""
         if any(name.startswith(p) for p in prefixes):
+            continue
+        if _is_marker_track(t) and markers is not None:
+            other = [m.get("name") for m in markers if not ours(m.get("name"))]
+            if other:
+                foreign.append(f"the marker track has markers the checks did not make ({', '.join(map(str, other[:3]))})")
             continue
         if t.get("parts"):
             foreign.append(f"'{name}' has parts or events")

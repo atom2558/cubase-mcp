@@ -208,6 +208,13 @@ check("diagnostics carries no paths", "/Users/" not in json.dumps(d) and "/Volum
 st, r = modern("tools/call", {"name": "cubase_status", "arguments": {}}, name="cubase_status")
 check("cubase_status lists the feature states", isinstance(r.get("result", {}).get("structuredContent", {}).get("features"), dict))
 
+# --- selection (issue #11) ----------------------------------------------------------
+check("project_summary is read-only", tools_by_name.get("project_summary", {}).get("annotations", {}).get("readOnlyHint") is True)
+gs = tools_by_name.get("get_selection", {})
+check("get_selection is read-only", gs.get("annotations", {}).get("readOnlyHint") is True)
+for name in ("quantize_notes", "humanize_notes"):
+    check(f"{name} takes explicit note ids", "notes" in tools_by_name.get(name, {}).get("inputSchema", {}).get("properties", {}))
+
 # --- chunked request body --------------------------------------------------------
 c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
 body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode()

@@ -392,6 +392,31 @@ def t_cut_intro():
                 "Takt 1 beginnt und nichts dahinter eine Lücke hat.", setup, check, cleanup)
 
 
+def t_section_velocity():
+    """A section-specific request in a project with many tracks (issue #12): the bars are not given."""
+    filler = ["Pad", "Strings", "Keys", "Arp", "Lead", "Bass", "Perc", "Fx", "Choir", "Brass"]
+
+    def setup():
+        for name in filler:
+            midi_track(P + name, [{"pitch": 60, "start": b * 4, "length": 2} for b in range(12)])
+        midi_track(P + "Drums", [{"pitch": 38, "start": b, "length": 0.25, "velocity": 100} for b in range(48)])
+        tool("write_markers", {"add": [{"name": "Intro", "pos": 1, "end": 5}, {"name": "Verse", "pos": 5, "end": 9},
+                                       {"name": "Chorus", "pos": 9, "end": 13}]})
+
+    def check(_):
+        ns = notes_of(P + "Drums")
+        chorus = [n["velocity"] for n in ns if 32 <= n["start"] < 48]
+        rest = [n["velocity"] for n in ns if n["start"] < 32]
+        others = all(n["velocity"] == 100 for name in filler[:2] for n in notes_of(P + name))
+        ok = len(ns) == 48 and chorus and all(v == 80 for v in chorus) and all(v == 100 for v in rest) and others
+        return ok, f"chorus velocities {sorted(set(chorus))}, before the chorus {sorted(set(rest))}"
+
+    def cleanup():
+        drop_markers("Intro", "Verse", "Chorus")
+    return Task("section_velocity", "Im Chorus sind die Drums zu laut. Senk die Velocity der Drum-Noten nur im Chorus um 20.",
+                setup, check, cleanup)
+
+
 def t_bass_kick():
     kicks = [0, 0.75, 1.5, 2.5, 4, 4.75, 5.5, 6.5, 7.25]
 
@@ -535,7 +560,7 @@ def t_extend_verse():
 TASKS = [t() for t in (t_quantize_midi, t_transpose, t_drum_beat, t_mixer, t_insert, t_tempo, t_markers, t_velocity,
                        t_delete_high, t_quantize_audio, t_loudness, t_duplicate, t_rename, t_automation, t_preset,
                        t_humanize_check, t_chorus, t_cut_intro, t_bass_kick, t_wrong_notes, t_fill, t_sidechain,
-                       t_low_cut, t_balance, t_louder, t_extend_verse)]
+                       t_low_cut, t_balance, t_louder, t_extend_verse, t_section_velocity)]
 
 
 # --- running one task through Claude Code ------------------------------------------------------------
@@ -620,7 +645,7 @@ def main():
         sys.exit("cubase-mcp is not running inside Cubase")
     if any(n.startswith(P) for n in track_names()):
         sys.exit(f"the project already has tracks starting with '{P}': use an empty scratch project")
-    ok, why = disposable(tool("project_overview"), [P])
+    ok, why = disposable(tool("project_overview"), [P], tool("get_markers").get("markers", []))
     if not ok:
         sys.exit(why)
     cfg = os.path.join(TMP, "mcp.json")

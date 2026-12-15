@@ -139,7 +139,9 @@ double TimeMap::barStartBeats (double beats) const
 
 std::string TimeMap::format (double seconds) const
 {
-	double b = secondsToBeats (seconds);
+	// to the nearest tick (1/480 beat) first: Cubase stores tempi as floats (100 bpm reads 99.999992), so a
+	// position on a bar line can come back a hair early and would print as the last tick of the bar before
+	double b = std::round (secondsToBeats (seconds) * 480.0) / 480.0;
 	auto& s = sigAtBeats (b);
 	double len = s.num * 4.0 / s.den;
 	double rel = b - s.beat;
@@ -994,6 +996,76 @@ json overview (const TimeMap& tm)
 		}
 		json j = tm.describe ();
 		j["tracks"] = tracks;
+		return j;
+	});
+}
+
+json getSelection (const json& args, const TimeMap& tm)
+{
+	return run ([&] {
+		Session s;
+		const int maxNotes = std::clamp (args.value ("max_notes", 500), 0, 5000);
+		auto sel = [] (FUnknown* po) { return (vcall<int32> (po, Slot::IsSelected) & 1) != 0; };
+		// tracks: the event flag is not where Cubase keeps the track selection (checked live), so tracks are not read
+		json parts = json::array (), notes = json::array ();
+		std::set<std::string> touched; // names of the tracks the selection is on
+		int noteCount = 0;
+		std::map<std::string, int> nameCount;
+		for (auto t : s.tracks ())
+			++nameCount[Session::name (t->po)];
+		for (auto t : s.tracks ())
+		{
+			std::string tid = idOf ("trk_", t->po), tname = Session::name (t->po);
+			if (t->kind != Kind::Track)
+				continue;
+			auto tctx = s.context (t->po);
+			for (auto& p : t->kids)
+			{
+				if (p.kind != Kind::MidiPart && p.kind != Kind::AudioPart)
+					continue;
+				if (sel (p.po))
+				{
+					json pj = partJson (s, p, tctx, tm);
+					json brief = {{"id", pj["id"]}, {"type", pj["type"]}, {"track", tid}, {"track_name", tname}, {"start", pj["start"]}, {"end", pj["end"]}};
+					if (!pj["name"].get<std::string> ().empty ())
+						brief["name"] = pj["name"];
+					parts.push_back (brief);
+					touched.insert (tname);
+				}
+				if (p.kind != Kind::MidiPart)
+					continue;
+				PartCtx pctx {};
+				bool haveCtx = false;
+				for (auto n : notesOf (p.po))
+				{
+					if (!sel (n))
+						continue;
+					if (!haveCtx)
+					{
+						pctx = partCtx (s, p.po);
+						haveCtx = true;
+					}
+					if (++noteCount > maxNotes)
+						continue;
+					json nj = noteJson (s, n, readNote (n, pctx), tm, 0.0);
+					nj.erase ("start");
+					nj["track"] = tid;
+					nj["part"] = idOf ("prt_", p.po);
+					notes.push_back (nj);
+					touched.insert (tname);
+				}
+			}
+		}
+		json dup = json::array ();
+		for (auto& n : touched)
+			if (nameCount[n] > 1)
+				dup.push_back (n);
+		json j = {{"parts", parts}, {"notes", notes}, {"note_count", noteCount}};
+		if (noteCount > maxNotes)
+			j["notes_truncated"] = true;
+		if (!dup.empty ())
+			j["duplicate_track_names"] = dup; // address these tracks by id
+		j["empty"] = parts.empty () && noteCount == 0;
 		return j;
 	});
 }
@@ -2285,16 +2357,46 @@ std::vector<NoteRef> notesInRange (Session& s, Node& t, const json& args, const 
 	std::set<int> pitches;
 	for (auto& p : args.value ("pitches", json::array ()))
 		pitches.insert (parsePitch (p));
+	// explicit note ids (from get_selection or get_notes): exactly these, never more
+	std::set<std::string> ids;
+	const bool byId = args.contains ("notes");
+	if (byId)
+	{
+		for (auto& id : args["notes"])
+			ids.insert (id.is_string () ? id.get<std::string> () : id.dump ());
+		if (ids.empty ())
+			throw std::runtime_error ("'notes' is empty: nothing to change (leave it out to work on the whole track or range)");
+	}
 	std::vector<NoteRef> v;
+	std::set<std::string> found;
 	for (auto p : midiParts (t))
 	{
 		auto pctx = partCtx (s, p->po);
 		for (auto n : notesOf (p->po))
 		{
+			if (byId)
+			{
+				std::string id = idOf ("note_", n);
+				if (!ids.count (id))
+					continue;
+				found.insert (id);
+			}
 			auto d = readNote (n, pctx);
 			if (d.start >= from - 1e-9 && d.start < to - 1e-9 && (pitches.empty () || pitches.count (d.pitch)))
 				v.push_back ({n, p->po, d});
 		}
+	}
+	if (byId && found.size () != ids.size ())
+	{
+		std::string missing;
+		int k = 0;
+		for (auto& id : ids)
+			if (!found.count (id) && k++ < 5)
+				missing += (missing.empty () ? "" : ", ") + id;
+		throw std::runtime_error (std::to_string (ids.size () - found.size ()) + " of the given notes are not on track '" +
+		                          Session::name (t.po) + "' any more (" + missing + (k > 5 ? ", ..." : "") +
+		                          "): they were moved, replaced or deleted, or belong to another track. Nothing was changed; "
+		                          "read get_selection or get_notes again.");
 	}
 	return v;
 }

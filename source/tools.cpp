@@ -255,6 +255,10 @@ static const json kTracks = {
     {"description", "Render only these tracks (as they sound in the mix, with their effects, groups and sends), not the whole "
                     "mix. Cubase solos them for the render and restores the solo buttons after"}};
 static const json kPitch = {{"type", {"integer", "string"}}, {"description", "MIDI note number or name: 60 = \"C3\", \"F#2\", \"Bb4\""}};
+static const json kNoteIds = {{"type", "array"},
+                              {"items", {{"type", "string"}}},
+                              {"description", "Only these note ids (from get_selection or get_notes). All must still be on the track, "
+                                              "else nothing is changed."}};
 
 struct Hints
 {
@@ -623,6 +627,134 @@ static std::vector<Audio::Segment> barSegments (const P::TimeMap& tm, double fro
 //------------------------------------------------------------------------
 // Tool table
 //------------------------------------------------------------------------
+//------------------------------------------------------------------------
+// project_summary (issue #12): a bounded, deterministic overview of a large project
+//------------------------------------------------------------------------
+static json firstN (const json& list, size_t n, const char* more)
+{
+	json out = json::array ();
+	for (size_t i = 0; i < list.size () && i < n; ++i)
+		out.push_back (list[i]);
+	json j = {{"count", list.size ()}, {"items", out}};
+	if (list.size () > n)
+		j["more"] = more;
+	return j;
+}
+
+static json projectSummary (const json& a)
+{
+	const size_t maxTracks = (size_t)std::clamp (a.value ("max_tracks", 40), 1, 500);
+	auto tm = timeMap ();
+	json ov = P::overview (tm);
+	json out;
+
+	// length: the end of the last part or event
+	double end = 0;
+	std::map<std::string, int> byType;
+	int withContent = 0;
+	json rows = json::array ();
+	for (auto& t : ov["tracks"])
+	{
+		std::string type = t.value ("type", "");
+		++byType[type];
+		json parts = t.value ("parts", json::array ());
+		if (parts.empty ())
+			continue;
+		++withContent;
+		double first = 1e18, last = 0;
+		int notes = 0;
+		for (auto& p : parts)
+		{
+			double ps = p.value ("start_s", 0.0), pe = p.value ("end_s", 0.0);
+			first = std::min (first, ps);
+			last = std::max (last, pe);
+			notes += p.value ("notes", 0);
+		}
+		end = std::max (end, last);
+		json r = {{"id", t["id"]}, {"name", t["name"]}, {"type", type}, {"parts", parts.size ()}, {"from", tm.format (first)}, {"to", tm.format (last)}};
+		if (type == "midi" || type == "instrument")
+			r["notes"] = notes;
+		if (t.contains ("folder"))
+			r["folder"] = t["folder"];
+		rows.push_back (r);
+	}
+	std::string endPos = tm.format (end); // "bar.beat.sixteenth.tick"; ending on a bar line means the bar before is the last
+	int bars = std::atoi (endPos.c_str ());
+	if (endPos.size () > 2 && endPos.substr (endPos.find ('.')) == ".1.1.0")
+		--bars;
+	out["length"] = {{"end", endPos}, {"seconds", std::round (end * 10) / 10}, {"bars", std::max (0, bars)}};
+	json types = json::object ();
+	for (auto& [k, v] : byType)
+		types[k] = v;
+	out["tracks"] = {{"total", ov["tracks"].size ()}, {"with_content", withContent}, {"by_type", types},
+	                 {"list", firstN (rows, maxTracks, "more tracks with content: project_overview lists all")}};
+
+	json d = tm.describe ();
+	out["tempo"] = firstN (d["tempo"], 8, "more tempo changes: set_tempo / the tempo track");
+	out["time_signature"] = firstN (d["time_signature"], 8, "more signature changes");
+
+	// key: what the key signature track says; nothing is guessed here
+	try
+	{
+		auto r = musicalTrack ("Key Signature");
+		json keys = json::array ();
+		if (r.contains ("response") && r["response"].contains ("track"))
+			for (auto& trk : r["response"]["track"])
+				for (auto e : trk.value ("events", json::array ()))
+				{
+					if (e.contains ("start_time") && e["start_time"].is_number ())
+						e["pos"] = tm.format (e["start_time"].get<double> ());
+					e.erase ("start_time");
+					keys.push_back (e);
+				}
+		out["key"] = keys.empty () ? json {{"known", false}, {"why", "the project has no key signature events"}}
+		                           : json {{"known", true}, {"source", "key signature track"}, {"changes", firstN (keys, 8, "more key changes: get_chords_and_keys")}};
+	}
+	catch (const std::exception&)
+	{
+		out["key"] = {{"known", false}, {"why", "Cubase did not answer for the key signature track"}};
+	}
+
+	// sections: cycle markers (with their range), position markers as points
+	json mk = P::getMarkers (tm)["markers"];
+	json sections = json::array (), points = json::array ();
+	for (auto& m : mk)
+		(m["type"] == "cycle" ? sections : points).push_back (m);
+	out["sections"] = sections.empty () ? json {{"known", false}, {"why", mk.empty () ? "no markers" : "no cycle markers (only position markers)"}}
+	                                    : json {{"known", true}, {"list", firstN (sections, 32, "more sections: get_markers")}};
+	if (!points.empty ())
+		out["position_markers"] = firstN (points, 16, "more markers: get_markers");
+
+	// selection and where the user is (the left locator: the play cursor cannot be read without moving it)
+	json sel = P::getSelection ({{"max_notes", 0}}, tm);
+	json selParts = json::array ();
+	for (auto& p : sel["parts"])
+		selParts.push_back (p["id"]);
+	out["selection"] = {{"empty", sel["empty"]}, {"parts", firstN (selParts, 20, "get_selection lists all")}, {"notes", sel["note_count"]}};
+	double focus = -1;
+	try
+	{
+		auto g = cubase ({{"command", "Locators"}, {"action", "Get"}});
+		double l = g.value ("left_locator_time", 0.0), r = g.value ("right_locator_time", 0.0);
+		out["locators"] = {{"left", tm.format (l)}, {"right", tm.format (r)}};
+		focus = l;
+	}
+	catch (const std::exception&)
+	{
+		out["locators"] = nullptr;
+	}
+	if (!sel["parts"].empty ())
+		focus = tm.parsePosition (sel["parts"][0]["start"]);
+	json active = nullptr;
+	for (auto& m : sections)
+		if (focus >= 0 && tm.parsePosition (m["pos"]) <= focus + 1e-6 && focus < tm.parsePosition (m["end"]) - 1e-6)
+			active = {{"id", m["id"]}, {"name", m["name"]}, {"pos", m["pos"]}, {"end", m["end"]},
+			          {"by", sel["parts"].empty () ? "left locator" : "first selected part"}, {"at", tm.format (focus)}};
+	out["active_section"] = active;
+	out["details"] = "project_overview (every part), get_notes, get_markers, get_chords_and_keys, get_selection";
+	return out;
+}
+
 static json diagnostics ();
 static json featureReport ();
 
@@ -731,6 +863,51 @@ static std::vector<Tool> makeTools ()
 	              [] (const json& a) { return checked (P::editNotes (a, timeMap ())); }});
 
 	// --- tracks and arrangement ----------------------------------------
+	t.push_back ({"project_summary",
+	              "Short summary of the project",
+	              "A compact, bounded summary to start from in a large project instead of reading project_overview: "
+	              "length, tempo and time-signature changes, the key (from the key signature track; known: false when the "
+	              "project has none, nothing is guessed), sections (cycle markers), track counts by type and the tracks that "
+	              "have content (id, name, range, number of parts and notes; max_tracks, default 40), the current selection, "
+	              "the locators and the section the user is in (by the first selected part, else the left locator). Lists "
+	              "are cut with count and 'more' pointing to the detailed tool; ids work with every other tool. The same "
+	              "project gives the same summary. Changes nothing.",
+	              obj ({{"max_tracks", integer ("At most this many tracks in the list (default 40)")}}),
+	              {true, false, true},
+	              [] (const json& a) { return projectSummary (a); }});
+
+	t.push_back ({"get_selection",
+	              "What is selected in Cubase",
+	              "What the user has selected in Cubase right now, so \"these notes\" or \"this part\" can be worked on "
+	              "without naming tracks or bars: selected parts and audio events, and the MIDI notes selected in an editor "
+	              "(with their track and part), plus the locators (left/right, the range a user usually means by \"here\"). "
+	              "Ids are the ones project_overview and get_notes use. To edit exactly the selected notes pass their ids as "
+	              "'notes' to quantize_notes or humanize_notes, or as ids to edit_notes; parts and events go to update_events "
+	              "or edit_arrangement by id. Edits never widen to the whole track: if a note has changed since, the edit is "
+	              "refused. Several selected tracks can share a name: duplicate_track_names lists them, use the ids. "
+	              "'unsupported' lists what cubase-mcp cannot read (selected tracks, which editor has focus, the range "
+	              "tool's selection, the play cursor: read it with transport position); that is not the same as nothing "
+	              "selected, which is empty: true. Changes nothing.",
+	              obj ({{"max_notes", integer ("Return at most this many selected notes (default 500); note_count is always the total")}}),
+	              {true, false, true},
+	              [] (const json& a) {
+		              json r = P::getSelection (a, timeMap ());
+		              auto tm = timeMap ();
+		              try
+		              {
+			              auto g = cubase ({{"command", "Locators"}, {"action", "Get"}});
+			              double l = g.value ("left_locator_time", 0.0), rr = g.value ("right_locator_time", 0.0);
+			              r["locators"] = {{"left", tm.format (l)}, {"right", tm.format (rr)}, {"left_s", std::round (l * 1000) / 1000},
+			                               {"right_s", std::round (rr * 1000) / 1000}};
+		              }
+		              catch (const std::exception&)
+		              {
+			              r["locators"] = nullptr;
+		              }
+		              r["unsupported"] = {"tracks", "editor_focus", "selection_range", "cursor"};
+		              return r;
+	              }});
+
 	t.push_back ({"get_controllers",
 	              "Read MIDI controllers",
 	              "Controller events of a track, optionally only those in [from, to) and of one type/controller: CC "
@@ -793,7 +970,8 @@ static std::vector<Tool> makeTools ()
 	              "Move note starts of a track (optionally only in [from, to) and only some pitches) towards a grid. grid: "
 	              "\"1/4\", \"1/8\", \"1/16\", \"1/32\", triplets \"1/8T\", dotted \"1/8.\" or beats. strength 0-1 "
 	              "(default 1 = exactly on the grid), swing 0-1 delays every second grid step (1 = triplet feel), ends: also "
-	              "quantize note lengths. Note ids change for moved notes. One undo step.",
+	              "quantize note lengths. notes: only these note ids (e.g. what get_selection returned). Note ids change for "
+	              "moved notes. One undo step.",
 	              obj ({{"track", kTrack},
 	                    {"from", kPos},
 	                    {"to", kPos},
@@ -801,7 +979,8 @@ static std::vector<Tool> makeTools ()
 	                    {"strength", number ("0-1, default 1")},
 	                    {"swing", number ("0-1, default 0")},
 	                    {"ends", boolean ("Also quantize lengths (default false)")},
-	                    {"pitches", {{"type", "array"}, {"items", kPitch}, {"description", "Only these pitches (e.g. the hi-hat)"}}}},
+	                    {"pitches", {{"type", "array"}, {"items", kPitch}, {"description", "Only these pitches (e.g. the hi-hat)"}}},
+	                    {"notes", kNoteIds}},
 	                   {"track"}),
 	              {false, true, false},
 	              [] (const json& a) { return checked (P::quantizeNotes (a, timeMap ())); }});
@@ -849,7 +1028,8 @@ static std::vector<Tool> makeTools ()
 	              "Humanize notes",
 	              "Add small random variations to notes of a track (optionally only in [from, to) and some pitches): timing "
 	              "by up to timing_ms (default 10 ms), velocity by up to 'velocity' (default 8), length by up to length_pct "
-	              "percent (default 0). The same seed gives the same result. Note ids change for moved notes. One undo step.",
+	              "percent (default 0). notes: only these note ids (e.g. what get_selection returned). The same seed gives the "
+	              "same result. Note ids change for moved notes. One undo step.",
 	              obj ({{"track", kTrack},
 	                    {"from", kPos},
 	                    {"to", kPos},
@@ -857,7 +1037,8 @@ static std::vector<Tool> makeTools ()
 	                    {"velocity", number ("Maximum velocity change (default 8)")},
 	                    {"length_pct", number ("Maximum length change in percent (default 0)")},
 	                    {"seed", integer ("Random seed (default 1)")},
-	                    {"pitches", {{"type", "array"}, {"items", kPitch}}}},
+	                    {"pitches", {{"type", "array"}, {"items", kPitch}}},
+	                    {"notes", kNoteIds}},
 	                   {"track"}),
 	              {false, true, false},
 	              [] (const json& a) { return checked (P::humanizeNotes (a, timeMap ())); }});
@@ -2466,9 +2647,10 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 
 const char* instructions ()
 {
-	return "cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes "
-	       "-> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back "
-	       "(see recovery) if it is worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "
+	return "cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_summary (project_overview in small "
+	       "projects) -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back "
+	       "(see recovery) if it is worse. When the user says \"this\", \"these notes\" or \"here\", read get_selection and "
+	       "pass the ids it returns. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "
 	       "\"bar.beat.sixteenth.tick\" (\"5.3.1.0\", 120 ticks per sixteenth), seconds (\"12.5s\") or a marker "
 	       "(\"marker:Chorus\" = its start, \"marker:Chorus@end\" = the end of a cycle marker). A track is its id from "
 	       "project_overview (\"trk_...\"), its 1-based index or its exact name. Note starts and lengths are in beats "

@@ -4,7 +4,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 
 ## Server instructions
 
-> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true.
+> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_summary (project_overview in small projects) -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. When the user says "this", "these notes" or "here", read get_selection and pass the ids it returns. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true.
 
 ## Conventions
 
@@ -24,6 +24,8 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`create_part`](#create_part) | Create an empty MIDI part |  |
 | [`write_notes`](#write_notes) | Write MIDI notes | destructive |
 | [`edit_notes`](#edit_notes) | Edit or delete MIDI notes | destructive |
+| [`project_summary`](#project_summary) | Short summary of the project | read-only, idempotent |
+| [`get_selection`](#get_selection) | What is selected in Cubase | read-only, idempotent |
 | [`get_controllers`](#get_controllers) | Read MIDI controllers | read-only, idempotent |
 | [`write_controllers`](#write_controllers) | Write MIDI controllers | destructive |
 | [`quantize_notes`](#quantize_notes) | Quantize notes | destructive |
@@ -66,6 +68,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`run_command`](#run_command) | Run a Cubase command | destructive |
 | [`list_commands`](#list_commands) | Search Cubase commands | read-only, idempotent |
 | [`cubase_status`](#cubase_status) | Connection status | read-only, idempotent |
+| [`diagnostics`](#diagnostics) | Diagnostic report | read-only, idempotent |
 | [`debug_runloop`](#debug_runloop) | Main run loop mode (debug) | read-only |
 | [`debug_inspect`](#debug_inspect) | Inspect host objects (debug) | destructive |
 | [`raw_request`](#raw_request) | Raw project plug-in request (debug) | destructive |
@@ -154,6 +157,26 @@ Change or delete existing notes by id (from get_notes) in one undo step. Per cha
 | `changes[].velocity` | integer |  | 1-127 |
 | `delete` | array of string |  | Ids of notes to delete |
 
+## project_summary
+
+**Short summary of the project**
+
+A compact, bounded summary to start from in a large project instead of reading project_overview: length, tempo and time-signature changes, the key (from the key signature track; known: false when the project has none, nothing is guessed), sections (cycle markers), track counts by type and the tracks that have content (id, name, range, number of parts and notes; max_tracks, default 40), the current selection, the locators and the section the user is in (by the first selected part, else the left locator). Lists are cut with count and 'more' pointing to the detailed tool; ids work with every other tool. The same project gives the same summary. Changes nothing.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `max_tracks` | integer |  | At most this many tracks in the list (default 40) |
+
+## get_selection
+
+**What is selected in Cubase**
+
+What the user has selected in Cubase right now, so "these notes" or "this part" can be worked on without naming tracks or bars: selected parts and audio events, and the MIDI notes selected in an editor (with their track and part), plus the locators (left/right, the range a user usually means by "here"). Ids are the ones project_overview and get_notes use. To edit exactly the selected notes pass their ids as 'notes' to quantize_notes or humanize_notes, or as ids to edit_notes; parts and events go to update_events or edit_arrangement by id. Edits never widen to the whole track: if a note has changed since, the edit is refused. Several selected tracks can share a name: duplicate_track_names lists them, use the ids. 'unsupported' lists what cubase-mcp cannot read (selected tracks, which editor has focus, the range tool's selection, the play cursor: read it with transport position); that is not the same as nothing selected, which is empty: true. Changes nothing.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `max_notes` | integer |  | Return at most this many selected notes (default 500); note_count is always the total |
+
 ## get_controllers
 
 **Read MIDI controllers**
@@ -209,13 +232,14 @@ Write controller data onto a MIDI or instrument track: single events (CC, pitch 
 
 **Quantize notes**
 
-Move note starts of a track (optionally only in [from, to) and only some pitches) towards a grid. grid: "1/4", "1/8", "1/16", "1/32", triplets "1/8T", dotted "1/8." or beats. strength 0-1 (default 1 = exactly on the grid), swing 0-1 delays every second grid step (1 = triplet feel), ends: also quantize note lengths. Note ids change for moved notes. One undo step.
+Move note starts of a track (optionally only in [from, to) and only some pitches) towards a grid. grid: "1/4", "1/8", "1/16", "1/32", triplets "1/8T", dotted "1/8." or beats. strength 0-1 (default 1 = exactly on the grid), swing 0-1 delays every second grid step (1 = triplet feel), ends: also quantize note lengths. notes: only these note ids (e.g. what get_selection returned). Note ids change for moved notes. One undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `ends` | boolean |  | Also quantize lengths (default false) |
 | `from` | number or string |  | Position (format: see instructions) |
 | `grid` | string or number |  | default "1/16" |
+| `notes` | array of string |  | Only these note ids (from get_selection or get_notes). All must still be on the track, else nothing is changed. |
 | `pitches` | array of ['integer', 'string'] |  | Only these pitches (e.g. the hi-hat) |
 | `section` | string |  | Cycle marker name: its range instead of from/to |
 | `strength` | number |  | 0-1, default 1 |
@@ -246,12 +270,13 @@ Tighten the timing of an audio track: finds the attacks (drum hits, picked notes
 
 **Humanize notes**
 
-Add small random variations to notes of a track (optionally only in [from, to) and some pitches): timing by up to timing_ms (default 10 ms), velocity by up to 'velocity' (default 8), length by up to length_pct percent (default 0). The same seed gives the same result. Note ids change for moved notes. One undo step.
+Add small random variations to notes of a track (optionally only in [from, to) and some pitches): timing by up to timing_ms (default 10 ms), velocity by up to 'velocity' (default 8), length by up to length_pct percent (default 0). notes: only these note ids (e.g. what get_selection returned). The same seed gives the same result. Note ids change for moved notes. One undo step.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `from` | number or string |  | Position (format: see instructions) |
 | `length_pct` | number |  | Maximum length change in percent (default 0) |
+| `notes` | array of string |  | Only these note ids (from get_selection or get_notes). All must still be on the track, else nothing is changed. |
 | `pitches` | array of ['integer', 'string'] |  |  |
 | `section` | string |  | Cycle marker name: its range instead of from/to |
 | `seed` | integer |  | Random seed (default 1) |
@@ -764,7 +789,15 @@ Search the Key Commands catalogue (category + name) for run_command.
 
 **Connection status**
 
-Version of the extension, whether it is connected to Cubase, which Cubase build runs, and how the Cubase internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing).
+Version of the extension, whether it is connected to Cubase, which Cubase build runs, how the Cubase internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing), and per feature whether it is verified, untested or unavailable on this build (details: diagnostics).
+
+No parameters.
+
+## diagnostics
+
+**Diagnostic report**
+
+A report to attach to a bug or compatibility report: extension, Cubase and macOS versions, which features are verified, untested or unavailable on this Cubase build (with the reason and what to do), how the Cubase internals were found, and how often each tool was called and failed. It contains no project or track names, file paths, musical content, tool arguments or error texts. Show it to the user before they share it. Changes nothing.
 
 No parameters.
 

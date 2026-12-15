@@ -73,6 +73,7 @@ METHODS = [
     ("IProjectObject2::end", "N9Steinberg15IProjectObject2E", 24),
     ("IProjectObject2::setEnd", "N9Steinberg15IProjectObject2E", 25),
     ("IProjectObject2::children", "N9Steinberg15IProjectObject2E", 28),
+    ("IProjectObject2::isSelected", "N9Steinberg15IProjectObject2E", 12),
     ("IProjectObject2::isMuted", "N9Steinberg15IProjectObject2E", 14),
     ("IProjectObject2::setMuted", "N9Steinberg15IProjectObject2E", 15),
     ("IProjectObject2::offset", "N9Steinberg15IProjectObject2E", 26),

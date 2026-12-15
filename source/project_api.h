@@ -48,6 +48,7 @@ private:
 
 nlohmann::json overview (const TimeMap& tm);
 nlohmann::json getNotes (const nlohmann::json& args, const TimeMap& tm);
+nlohmann::json getSelection (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json createPart (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json listPresets (const nlohmann::json& args);
 nlohmann::json loadPreset (const nlohmann::json& args);

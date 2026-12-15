@@ -26,6 +26,8 @@ from scratch_guard import disposable  # noqa: E402
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 URL = ARGS[0] if ARGS else "http://127.0.0.1:7720/mcp"
 KEEP = "--keep" in sys.argv
+# --only=a,b runs just these steps (by the names given to step(); for debugging one area)
+ONLY = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
 PREFIX = "LiveTest"
 failures = 0
 warnings = 0
@@ -62,6 +64,8 @@ def warn(name, detail):
 
 def step(name, fn):
     """Run one check; a tool error fails the check instead of stopping the suite."""
+    if ONLY and name not in ONLY:
+        return
     try:
         fn()
     except Exception as e:  # noqa: BLE001 - report and go on
@@ -122,7 +126,7 @@ def main():
         return
 
     # --- only in a disposable scratch project: the suite adds and deletes tracks and changes the mixer ---
-    ok, why = disposable(tool("project_overview"), [PREFIX])
+    ok, why = disposable(tool("project_overview"), [PREFIX], tool("get_markers").get("markers", []))
     if not report(ok, "the open project is a disposable scratch project", why):
         return
 
@@ -431,6 +435,107 @@ def main():
         tool("update_track", {"track": R, "delete": True})
         created.remove(R)
     step("recovery", recovery)
+
+    def selection():
+        def cmd(name, category="Edit"):
+            # Cubase runs menu commands through its UI; right after an edit one can be dropped, so give it a moment
+            tool("run_command", {"category": category, "name": name})
+            time.sleep(0.3)
+
+        S1, S2 = PREFIX + "Sel", PREFIX + "Sel"  # two tracks with the same name: addressed by id
+        a = tool("add_track", {"type": "midi", "name": S1})["id"]
+        b = tool("add_track", {"type": "midi", "name": S2})["id"]
+        created.extend([a, b])
+        tool("write_notes", {"track": a, "start": 1, "notes": [{"pitch": 60}, {"pitch": 64, "start": 1}, {"pitch": 67, "start": 2}]})
+        tool("write_notes", {"track": b, "start": 3, "notes": [{"pitch": 48, "length": 2}]})
+        # Edit commands act on the window that has the focus: an instrument editor opened by an earlier step would
+        # take them, so plug-in windows are closed first
+        tool("run_command", {"category": "Mixer", "name": "Windows: Close All Plug-Ins"})
+        editor = []  # holds True while the key editor is open
+        try:
+            selection_checks(a, b, S1, cmd, editor)
+        finally:
+            cmd("Select None")
+            if editor:
+                cmd("Open/Close Editor")  # closes the key editor again; its cursor would otherwise be the one Cubase uses
+            for t in (a, b):
+                tool("update_track", {"track": t, "delete": True})
+                created.remove(t)
+
+    def selection_checks(a, b, S1, cmd, editor):
+        cmd("Select None")
+        s = tool("get_selection")
+        report(s["empty"] and s["parts"] == [] and s["note_count"] == 0 and "tracks" in s["unsupported"],
+               "selection: nothing selected is empty (and unsupported data is listed apart)", json.dumps(s)[:160])
+        for _ in range(3):
+            cmd("Select All")
+            s = tool("get_selection")
+            mine = [p for p in s["parts"] if p["track"] in (a, b)]
+            if len(mine) == 2:
+                break
+        report(len(mine) == 2 and S1 in s.get("duplicate_track_names", []),
+               "selection: Select All gives both parts, with their track ids and the duplicate name flagged", json.dumps(mine)[:200])
+        # in a window of its own: the lower zone would keep the focus (and its cursor) after the test
+        cmd("Open Key Editor in Window", "Editors")
+        editor.append(True)
+        time.sleep(0.7)
+        for _ in range(3):
+            cmd("Select All")
+            if tool("get_selection")["note_count"] == 4:
+                break
+        s = tool("get_selection")
+        na = [n for n in s["notes"] if n["track"] == a]
+        nb = [n for n in s["notes"] if n["track"] == b]
+        report(len(na) == 3 and len(nb) == 1, "selection: notes selected in the editor, across two parts", f"{len(na)} + {len(nb)}")
+        before = {n["id"]: n["velocity"] for n in tool("get_notes", {"track": a})["parts"][0]["notes"]}
+        r = tool("humanize_notes", {"track": a, "notes": [na[0]["id"], na[1]["id"]], "timing_ms": 0, "velocity": 30, "seed": 5})
+        after = {n["id"]: n["velocity"] for n in tool("get_notes", {"track": a})["parts"][0]["notes"]}
+        report(r["notes"] == 2 and after.get(na[2]["id"]) == before[na[2]["id"]],
+               "selection: humanize_notes with the selected ids changes only those notes", json.dumps(r)[:120])
+        tool("undo", {"steps": r["recovery"]["undo_steps"]})
+        for args, what in (({"track": a, "notes": [nb[0]["id"]]}, "a note of the other track"),
+                           ({"track": a, "notes": ["note_0"]}, "a stale id")):
+            try:
+                tool("quantize_notes", args)
+                report(False, f"selection: {what} is refused")
+            except ToolError as e:
+                report("Nothing was changed" in str(e), f"selection: {what} is refused, the edit is not widened", str(e)[:100])
+    step("selection", selection)
+
+    def summary():
+        tool("run_command", {"category": "Edit", "name": "Select None"})
+        s0 = tool("project_summary")
+        report(s0["key"]["known"] is False and "why" in s0["key"], "summary: no key track is 'unknown', not guessed", json.dumps(s0["key"]))
+        ids = []
+        for i in range(12):
+            t = tool("add_track", {"type": "midi", "name": f"{PREFIX}Sum{i}"})["id"]
+            ids.append(t)
+            created.append(t)
+            tool("write_notes", {"track": t, "start": 1 + 4 * (i % 3), "notes": [{"pitch": 60, "start": b} for b in range(8)]})
+        tool("write_markers", {"add": [{"name": PREFIX + "Verse", "pos": 1, "end": 5}, {"name": PREFIX + "Chorus", "pos": 5, "end": 9}]})
+        l0 = tool("locators")
+        tool("locators", {"left": 6, "right": 8})
+        s = tool("project_summary", {"max_tracks": 5})
+        names = [m["name"] for m in s["sections"]["list"]["items"]] if s["sections"]["known"] else []
+        act = s["active_section"] or {}
+        # "here" is the first selected part if there is a selection (new parts come selected), else the left locator
+        want = PREFIX + "Chorus" if act.get("by") == "left locator" else (PREFIX + "Verse" if int(act.get("at", "0").split(".")[0]) < 5 else PREFIX + "Chorus")
+        report(PREFIX + "Chorus" in names and act.get("name") == want,
+               "summary: sections from cycle markers, the active section is where the user is", json.dumps(act))
+        report(len(s["tracks"]["list"]["items"]) == 5 and s["tracks"]["list"]["count"] >= 12 and "more" in s["tracks"]["list"],
+               "summary: the track list is bounded and says where the rest is", json.dumps(s["tracks"]["list"])[:120])
+        report(s["sections"]["list"]["items"][0]["pos"].endswith(".1.1.0") and s == tool("project_summary", {"max_tracks": 5}),
+               "summary: deterministic, positions on bar lines", s["sections"]["list"]["items"][0]["pos"])
+        ov = len(json.dumps(tool("project_overview")))
+        sm = len(json.dumps(tool("project_summary")))
+        report(sm < ov, "summary: smaller than project_overview", f"{sm} vs {ov} bytes")
+        tool("locators", {"left": l0["left"], "right": l0["right"]})
+        mk = [m["id"] for m in tool("get_markers")["markers"] if m["name"].startswith(PREFIX)]
+        tool("write_markers", {"delete": mk})
+        for t in ids:
+            tool("update_track", {"track": t, "delete": True})
+            created.remove(t)
+    step("project_summary", summary)
 
     def plugins():
         fx = tool("list_plugins", {"track": A})
