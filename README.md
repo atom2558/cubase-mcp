@@ -202,8 +202,9 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-This builds `build/VST3/Release/CubaseMCP.vst3`, `build/bin/Release/cubase-mcp-stdio` and
-`build/bin/Release/cubase-mcp-testhost`. To install the build:
+This builds `build/VST3/Release/CubaseMCP.vst3`, `build/bin/Release/cubase-mcp-stdio`,
+`build/bin/Release/cubase-mcp-testhost` and the tests that need no Cubase; `scripts/build_companion.sh` builds the
+menu bar companion. To install the build:
 
 ```bash
 cp -R build/VST3/Release/CubaseMCP.vst3 ~/Library/Audio/Plug-Ins/VST3/
@@ -254,7 +255,9 @@ more rights; changes apply to the next call without a restart):
 
 Clients are matched by the start of their name (from `initialize` `clientInfo`, otherwise the HTTP User-Agent),
 the longest match wins. `"paused": true` stops every client and cancels a render that is running (Cubase removes
-the partial file). A file that is not valid JSON lets clients only read. `cubase_status` shows each client its
+the partial file) and stops delivering events. A file that is not valid JSON lets clients only read. Events
+([docs/events.md](docs/events.md)) tell every client that is not paused what you and other clients did in the open
+project, with track and client names. `cubase_status` shows each client its
 mode; `CUBASE_MCP_ACCESS=observe` (etc.) sets the default for headless setups. The debug tools that can call
 arbitrary code in Cubase are off by default ([docs/internals.md](docs/internals.md#8-debug-tools)).
 

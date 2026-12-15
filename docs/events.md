@@ -22,9 +22,10 @@ plain summary.
 
 **Three ways to receive them:**
 
-1. **Every client, nothing to set up**: every tool result carries `since_your_last_call` (in `structuredContent`,
-   and as a sentence after the text) when something happened since this client's previous call: at most 10 events,
-   only the latest selection, with `more` when there were more.
+1. **Every client, nothing to set up**: every tool result carries `since_your_last_call` (`events`, a one-line
+   `note`; in an error result only the note, after the error text) when something happened since this client's
+   previous call: at most 12 events, only the latest selection, with `more` when there were more. `get_events` and
+   `wait_for_event` do not carry it; they mark everything up to now as seen.
 2. **Tools**: `get_events {cursor, types, limit}` reads the journal; `wait_for_event {types, cursor, timeout_s}`
    returns on the first matching event (at most 600 s, default 120; progress every 10 s, cancellable), e.g. "wait
    until I've played something in, then quantize it".

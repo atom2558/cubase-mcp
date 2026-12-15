@@ -74,7 +74,8 @@ cid up in a global hash table of 253 classes (registry static 0x1049f6bf0; list 
 | `838CF1B8-1800-4443-8CA7-96B53B9E1238` | `MMidiNote` | New note (returns `IMidiEvent`, at +64). |
 | `762F3F61-11D1-4115-92F9-7AC6F239460F` | `GCommandManager` | Singleton; returns `IActionManager2`. |
 | `6B73C0E8-5531-44F3-A9BB-4038949E9F95` | `MAudioPartEvent` | Audio part (not used yet). |
-| `C0227FE4-0BEB-4AF2-950C-1B813D20E779` | `SelectionProvider` | `ISelectionProvider` (not used yet). |
+| `C0227FE4-0BEB-4AF2-950C-1B813D20E779` | `SelectionProvider` | `ISelectionProvider` (not used; sends no change notification). |
+| `F5246D56-86544D60-B026AFB5-7B697B37` | `Steinberg::UpdateHandler` | `IUpdateHandler` (also `IUpdateManager`): change notifications, see [section 6b](#6b-change-notifications--verified). |
 | `D9014178-1B1A-4C99-961F-84B8035F8E09` | `PTrackCreator` | `ITrackCreator` (not used yet). |
 
 IIDs live in Cubase as global `FUID` objects that are filled at start-up; [re/iid_names.txt](re/iid_names.txt)
@@ -483,6 +484,28 @@ The index is 0-based, so insert slot = index + 1. Verified on REV-X Plate "Femal
 
 Like set_insert, this is not an undo step.
 
+## 6b. Change notifications — verified
+
+What `watch.cpp` uses for events ([events.md](events.md)). `IHostClasses::createInstance(IUpdateHandler IID)`
+returns Cubase's `Steinberg::UpdateHandler`, the dependency mechanism of the VST3 SDK's Base library
+(`pluginterfaces/base/iupdatehandler.h`): slot 3 `addDependent(FUnknown* object, IDependent*)`, slot 4
+`removeDependent`. The `object` must be the identity (`queryInterface(FUnknown::iid)`) of the active project's
+`IProject4`, which is the `MRoot`.
+
+| Dependent on | What arrives |
+|---|---|
+| the active project (`MRoot` identity) | `IDependent::update(obj, kChanged)` twice per undoable edit, on the main thread: edits in Cubase's window, edits through `IProjectEdit`, undo and redo. Nothing while idle. |
+| the same, non-undoable changes (mute button, mixer, selection, transport) | nothing |
+| a project that is closed | no `kWillDestroy` / `kDestroyed`; Cubase stays stable, the dependency stays (it is never removed for a closed project) |
+| track objects, the folder track | nothing for rename or notes (only the root reports) |
+| `Transport::TransportDevice` (singleton via host classes), `SelectionProvider` | nothing for play, stop, cycle, locate or selection; `IController::lookup` on the transport device found none of 239 candidate value names |
+
+The notification says only that something changed; what changed comes from comparing a digest of the project
+(tracks, parts, note count and hash, markers, tempo) with the one taken after the last tool call. Not explored yet:
+`IProjectNotification`, `IProjectStorageNotification` and `IApplicationEventHook` / `IEventHookRegistry`
+(`PlugEventHandler`), probably how Cubase announces open, close and save itself; decompile the registry before any
+call.
+
 ## 6. Commands — verified
 
 `GCommandManager` (singleton, `*0x104b585d0 + 0x18`) returns `IActionManager2`:
@@ -510,7 +533,7 @@ bundles load.
 
 ## 8. Debug tools
 
-`debug_inspect` and `raw_request` are hidden unless debug mode is on:
+The debug tools (`debug_inspect`, `raw_request`, `debug_runloop`, `debug_event`) are hidden unless debug mode is on:
 
 ```bash
 mkdir -p ~/Library/Application\ Support/cubase-mcp && touch ~/Library/Application\ Support/cubase-mcp/debug
@@ -518,6 +541,8 @@ mkdir -p ~/Library/Application\ Support/cubase-mcp && touch ~/Library/Applicatio
 
 Then restart Cubase. `debug_inspect` actions: `describe` (class, bases, RTTI), `qi`, `vtable`, `call` (vtable
 slot or static `function` address; arguments: numbers, `'#N'` handles, `'str:..'`, `'str16:..'`, `'buf:N'`,
-`'f:1.0'`), `adopt` (raw pointer → handle) and `read` (memory). Roots: `context`, `host`, `plugin`, `handler`.
+`'f:1.0'`), `adopt` (raw pointer → handle), `read` (memory), and `watch` / `unwatch` / `events` (register a
+probe dependent on a handle through the update handler and list the notifications it received). `debug_event`
+puts an event into the journal, for testing clients. Roots: `context`, `host`, `plugin`, `handler`.
 Calls are guarded against `SIGSEGV`/`SIGBUS`, but a wrong call can still corrupt Cubase's state or delete
 objects. [re/insp.py](re/insp.py) is a small Python client.

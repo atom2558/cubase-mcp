@@ -88,15 +88,21 @@ this very build. Nothing is switched on or off by it. Bug reports name the build
   updates. A method is inserted or removed (methods are found at their new slots, trivial ones via anchors).
   Code is replaced (refused). One instruction changes (accepted as similar). A function moves (found) or
   appears twice (refused). A data address is decoded.
-- Live regression suite on a scratch project, `python3 tests/live_test.py` (about a minute): every mutating tool, checked by
+- Live regression suite on a scratch project, `python3 tests/live_test.py` (about four minutes): every mutating tool, checked by
   its **audible** result with `analyze_audio` (mute → silence, −6 dB → −26 LUFS, pan, plug-in cut, bypass,
-  send to a new group, automation, undo/redo), plus the `cubase_status` resolution table. Run it on each
+  send to a new group, automation, undo/redo), events (no tool edit taken for the user's), plus the
+  `cubase_status` resolution table. Run it on each
   Cubase update, ideally on beta builds.
 
 ## 7. Crash containment
 
 `runGuarded` turns SIGSEGV into an error. Calls only go to code that was positively recognized (§2, §3), so a
 changed layout leads to "missing", not to a call into the wrong method.
+
+Events ([events.md](events.md)) need no fingerprint: the change notification comes through the VST3 SDK's
+documented `IUpdateHandler`, which Cubase hands out by interface id. If Cubase stopped handing it out, the log says
+`watch: cannot register for change notifications`, edits by hand are no longer reported, and everything else
+(including the events of tool calls, renders and project switches) keeps working.
 
 ## 8. Platforms
 

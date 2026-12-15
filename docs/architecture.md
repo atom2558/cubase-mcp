@@ -15,8 +15,12 @@ the same ones Cubase's editors make and show up in the UI at once; each result s
                                   │      │     (tracks, parts, notes, edit transactions)     │
                                   │      ├─► host_bridge.cpp ──► projectplugin.bundle        │
                                   │      │     (export mix, locators, transport, tempo map)  │
-                                  │      └─► introspect.cpp  ──► command manager, debugging  │
+                                  │      ├─► introspect.cpp  ──► command manager, debugging  │
+                                  │      └─► audio_analysis / music_analysis (no Cubase)     │
                                   │                                                          │
+                                  │ events.cpp       event journal ◄── watch.cpp (watcher    │
+                                  │                  thread, Cubase's change notifications)  │
+                                  │ abi_resolver.cpp finds Cubase internals by their code    │
                                   │ plugin.cpp       VST3 entry; gets the host context       │
                                   └──────────────────────────────────────────────────────────┘
 ```
@@ -34,7 +38,15 @@ the same ones Cubase's editors make and show up in the UI at once; each result s
 | `source/events.cpp` | The event journal ([events.md](events.md)): the last 2000 events with cursors, filters per type and client, waiting for the next event, what each client has not seen yet (`since_your_last_call`), and the event types with their schemas for `events/list`. |
 | `source/watch.cpp` | Plug-in only: registers as a dependent of the active project's root through Cubase's `UpdateHandler` (`IHostClasses`), and a watcher thread that turns its change notifications into `project.edited` by the user (by comparing the project with the state after the last tool call), notices another project, and reads the selection while a client listens. |
 | `source/stdio_bridge.cpp` | `cubase-mcp-stdio`, a separate program for clients that only start local servers as processes (Claude Desktop, `.mcpb`). It reads JSON-RPC lines from stdin, POSTs each on its own thread (with the 2026-07-28 headers or the negotiated version) and writes the JSON answer or the SSE events to stdout. `notifications/cancelled` for a 2026-07-28 request closes its HTTP stream; for the handshake era it is forwarded. While nothing listens on the port it answers `initialize` itself with an empty tool list and sends `notifications/tools/list_changed` once the extension is reachable. |
+| `source/audio_analysis.cpp` | Analysis of rendered files without Cubase: loudness (BS.1770 / EBU R128), true peak, spectrum, stereo image, timeline, A/B and reference comparison, masking per band, onsets for `quantize_audio`. |
+| `source/music_analysis.cpp` | Analysis of notes without Cubase: chords, keys and modulations, timing and groove (`analyze_harmony`, `analyze_timing`, `transfer_groove`). Every result says how sure it is. |
+| `source/macui.cpp` | Main-thread access while Cubase's export runs its modal loop, progress from the growing render file, and pressing the export dialog's cancel button. |
+| `source/abi_resolver.cpp`, `source/cubase_abi.h`, `source/abi_fingerprints.inc` | Every Cubase internal the extension uses (vtable slots, field offsets, functions), located at run time by its code instead of fixed addresses ([robustness.md](robustness.md)). |
+| `source/compat.cpp` | Which build runs, how each internal was found, and per feature whether it is verified, untested or unavailable (`cubase_status`, `diagnostics`, [compatibility.md](compatibility.md)). |
+| `source/iids.cpp` | Interface ids of the VST3 and Cubase interfaces the extension uses. |
+| `source/version.h` | The version (from `project(VERSION)` in `CMakeLists.txt`) and the project plug-in class category. |
 | `source/projectplugin_iface.h` | Reconstructed declarations of the project plug-in interfaces. |
+| `companion/` | The optional menu bar app `Cubase MCP.app` (Swift, [companion.md](companion.md)): it talks to the extension only over MCP, like any client. |
 
 ## Threading
 
@@ -44,6 +56,12 @@ each request on a short-lived worker thread. Everything that touches Cubase runs
 - `project_api` and `introspect` run their work through `onMain` (a synchronous dispatch to the main queue)
   inside `runGuarded`, which also catches `SIGSEGV`/`SIGBUS` raised by a bad call and turns it into an error.
 - `host_bridge` posts the request to the main queue and waits for Cubase's callback (with a timeout).
+
+The event watcher (`watch.cpp`) is one more thread. Cubase's change notification for the project only marks the
+project dirty (on the main thread, nothing else); the watcher reads the project through `onMain` like a tool, once
+it has been quiet for 400 ms, and never while a tool that changes the project runs. At shutdown `terminate()` keeps
+the main run loop turning until the watcher has left, since the watcher may be waiting for the main thread right
+then.
 
 A tool call therefore blocks its HTTP request until Cubase has done the work. Typical calls take about 15 ms;
 `export_mix` takes as long as the render.
@@ -111,7 +129,10 @@ Cubase's internal times are seconds. The tools speak bars and beats:
 - Requests with a non-local `Host` header or a non-local `Origin` (including `null`) are rejected with 403. This
   protects against DNS rebinding: a web page in a browser cannot drive Cubase through the local port.
 - There is no authentication: every local process can use the endpoint, as with other local MCP servers.
-- The debug tools (`debug_inspect`, `raw_request`) can call arbitrary code in Cubase. They are off unless
+- What each client may do is set by the user in `access.json` (`paused`, `observe`, `assist`, `full`; matched by
+  the client's name), checked in `Tools::call` before every tool. No tool writes that file. `paused` also stops
+  the delivery of events.
+- The debug tools (`debug_inspect`, `raw_request`, `debug_runloop`, `debug_event`) can call arbitrary code in Cubase or fake events. They are off unless
   `CUBASE_MCP_DEBUG=1` is set for the Cubase process or the file
   `~/Library/Application Support/cubase-mcp/debug` exists.
 
@@ -119,7 +140,10 @@ Cubase's internal times are seconds. The tools speak bars and beats:
 
 `cubase-mcp-testhost` runs the same MCP server code with Cubase stubbed out. `tests/protocol_test.py` checks the
 transport, the JSON-RPC handling, the tool list and the error paths against it, or against the real extension
-in Cubase. `tests/stdio_test.py` checks the stdio bridge in both protocol eras and with no server running.
+in Cubase. `tests/stdio_test.py` checks the stdio bridge in both protocol eras and with no server running;
+`tests/access_test.py` the access modes, `tests/events_test.py` the events (both with their own test host and a
+temporary home folder), `tests/audio_test.py` and `cubase-mcp-music-test` the analysis, `cubase-mcp-abi-test` the
+resolver ([CONTRIBUTING.md](../CONTRIBUTING.md) lists all suites).
 `scripts/gen_tool_docs.py` generates [tools.md](tools.md) from `tools/list`.
 The editing tools themselves need a running Cubase: `tests/live_test.py` checks them there by what they do to the
 sound. CI (GitHub Actions) runs everything that needs no Cubase on every push; see [release.md](release.md).

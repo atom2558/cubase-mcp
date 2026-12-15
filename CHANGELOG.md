@@ -110,6 +110,9 @@ First official release.
 
 ### Tested with
 - Cubase Pro 16.0.5, macOS 27 on Apple silicon.
-- Agent evaluation: 26 musician tasks, 52/52 runs solved with Claude Sonnet ([docs/evaluation.md](docs/evaluation.md)).
+- Agent evaluation with Claude Sonnet: 29 musician tasks, 52/52 runs of the first 26 and 3/3 of the musical-context
+  tasks solved ([docs/evaluation.md](docs/evaluation.md)).
+- Live suite: 211 checks in Cubase, including events; edits by hand, selection and project open and close checked as
+  events ([docs/compatibility.md](docs/compatibility.md)).
 
 [1.0.0]: https://github.com/johannhartmann/cubase-mcp/releases/tag/v1.0.0

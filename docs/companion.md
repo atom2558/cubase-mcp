@@ -21,6 +21,10 @@ nothing for connected clients. It talks to the extension through the same MCP en
 | Connect | Install in Claude Desktop (the bundled `.mcpb`), add the bridge to Claude Desktop's configuration (other servers and settings are kept; an existing Cubase MCP entry is detected; a copy of the old file is kept as `claude_desktop_config.json.before-cubase-mcp`), the Claude Code command, HTTP and stdio configurations to copy, and a test of both transports |
 | Updates | Installed and loaded versions, the version kept for rollback, the latest release and its notes on request, **Roll back** |
 
+The app reads the state every 3 seconds (`cubase_status`, `list_changes`). It does not use the events
+([events.md](events.md)) yet; an edit you make by hand in Cubase shows up in Activity only when it conflicts with a
+change set at revert time.
+
 The menu bar symbol and the header show one of five states, always as text next to a symbol, never by color alone:
 Cubase is not running, extension not active (Cubase runs, nothing answers), connection problem (with the reason),
 no project open, ready. Every control has a VoiceOver label; the pages follow the system's light or dark appearance

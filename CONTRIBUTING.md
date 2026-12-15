@@ -20,8 +20,8 @@ git clone --recurse-submodules https://github.com/johannhartmann/cubase-mcp.git
 cd cubase-mcp && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release
 ```
 
-This builds the extension (`build/VST3/Release/CubaseMCP.vst3`), the stdio bridge, the test host and the ABI test
-(`build/bin/Release/`).
+This builds the extension (`build/VST3/Release/CubaseMCP.vst3`), the stdio bridge, the test host, the ABI test and
+the music analysis test (`build/bin/Release/`).
 
 ## Tests that need no Cubase
 
@@ -62,8 +62,9 @@ you close it without saving. Never run the suites in a real song: they add and d
    ```
 
 2. Create an empty project and activate **Cubase MCP** under Project Plug-ins (right zone).
-3. Run the live suite. It needs bars 1-3 to be silent and 120 BPM (a new project), renders the mix to check every change by its sound, and
-   removes what it created:
+3. Run the live suite (about four minutes; keep Cubase in front, some Cubase commands only run in the active app).
+   It needs bars 1-3 to be silent and 120 BPM (a new project), renders the mix to check every change by its sound,
+   checks the events (no tool edit may come out as the user's), and removes what it created:
 
    ```bash
    python3 tests/live_test.py
@@ -86,7 +87,7 @@ you close it without saving. Never run the suites in a real song: they add and d
 
 ### Agent evaluation (optional, costs model usage)
 
-`tests/agent_eval.py` hands 26 musicians' requests to Claude Code with only the cubase-mcp tools and checks the
+`tests/agent_eval.py` hands 29 musicians' requests to Claude Code with only the cubase-mcp tools and checks the
 result in Cubase. Run it before you change tool descriptions or merge tools; compare success, tool calls and errors
 with the previous run. It needs a signed-in Claude Code CLI and spends model usage (`--max-budget` caps each task):
 
@@ -118,7 +119,7 @@ python3 tests/agent_eval.py --model sonnet --out eval.json
   damage an open project.
 - New internals are located by fingerprints (`scripts/gen_abi_fingerprints.py`, `source/abi_resolver.cpp`), not by
   fixed addresses, so they survive Cubase updates. `cubase_status` shows how each one was found.
-- The debug tools (`debug_inspect`, `raw_request`) are for this work only and are off unless enabled
+- The debug tools (`debug_inspect`, `raw_request`, `debug_runloop`, `debug_event`) are for this work only and are off unless enabled
   ([internals.md](docs/internals.md#8-debug-tools)).
 
 ## Pull requests
@@ -132,10 +133,15 @@ python3 tests/agent_eval.py --model sonnet --out eval.json
 
 These need no new Cubase internals and can be worked on independently:
 
-- [#17](https://github.com/johannhartmann/cubase-mcp/issues/17) chords and keys from MIDI (analysis of notes `get_notes` already returns)
-- [#18](https://github.com/johannhartmann/cubase-mcp/issues/18) comparing a mix with a reference track (extends `audio_analysis.cpp`, testable in the test host)
-- [#12](https://github.com/johannhartmann/cubase-mcp/issues/12) a compact project summary
+- The companion's Activity and Listen pages from `events/stream` instead of polling, with "changed by hand" next to
+  a change set ([docs/events.md](docs/events.md), step 4 of the proposal; Swift, testable against the test host
+  with `debug_event`)
 - Tests and docs: more reference signals in `tests/audio_test.py`, clearer tool descriptions measured with the agent evaluation
+
+These need reverse engineering first ([docs/internals.md](docs/internals.md)):
+
+- Transport events (play, stop, locate) and mixer changes: Cubase sends no change notification for them that the
+  extension receives; `IProjectNotification` and `IEventHookRegistry` are unexplored (section 6b)
 
 ## Questions and reports
 
