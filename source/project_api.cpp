@@ -3131,7 +3131,7 @@ Steinberg::Vst::IEditController* editControllerOf (void* v, int32& index)
 }
 
 /** Name and units from the plug-in itself (IEditController::getParameterInfo). */
-bool vst3ParamInfo (void* v, std::string& title, std::string& units)
+bool vst3ParamInfo (void* v, std::string& title, std::string& units, bool* readOnly = nullptr)
 {
 	int32 index = -1;
 	auto* ec = editControllerOf (v, index);
@@ -3148,10 +3148,12 @@ bool vst3ParamInfo (void* v, std::string& title, std::string& units)
 	};
 	title = str (info.title);
 	units = str (info.units);
+	if (readOnly)
+		*readOnly = (info.flags & Steinberg::Vst::ParameterInfo::kIsReadOnly) != 0; // meters, displays
 	return !title.empty ();
 }
 
-struct Param { int index; void* value; std::string title, units; };
+struct Param { int index; void* value; std::string title, units; bool readOnly = false; };
 
 std::vector<Param> paramsOf (void* ctl, int slot, const char* group = "inserts")
 {
@@ -3167,7 +3169,7 @@ std::vector<Param> paramsOf (void* ctl, int slot, const char* group = "inserts")
 		bool viaVst3 = false;
 		try
 		{
-			viaVst3 = vst3ParamInfo (v, p.title, p.units);
+			viaVst3 = vst3ParamInfo (v, p.title, p.units, &p.readOnly);
 		}
 		catch (const std::exception&) // a field not found in this build: use Cubase's own copy below
 		{
@@ -3186,6 +3188,8 @@ json paramJson (const Param& p)
 	          {"normalized", std::round (vcall<float> (p.value, MixSlot::GetNormalized) * 10000.0) / 10000.0}};
 	if (!p.units.empty ())
 		j["units"] = p.units;
+	if (p.readOnly)
+		j["read_only"] = true; // a meter or display: the plug-in sets it, a write has no effect
 	return j;
 }
 
@@ -3228,6 +3232,8 @@ json applyParams (const std::vector<Param>& params, const json& changes)
 		}
 		if (!p)
 			throw std::runtime_error ("no parameter " + c.dump () + " (see the parameter list)");
+		if (p->readOnly)
+			throw std::runtime_error ("parameter '" + p->title + "' is read-only (a meter or display the plug-in sets itself). Nothing was changed.");
 		if (c.contains ("normalized"))
 			editValue (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
 		else if (c.contains ("value"))
@@ -5037,6 +5043,93 @@ json setTimeSignature (const json& a, const TimeMap& tm)
 		}
 		e.commit ("MCP: Taktart");
 		return json {{"undo_steps", 1}};
+	});
+}
+
+//========================================================================
+// Project identity and content fingerprint (change sets, issue #9/#10)
+//========================================================================
+static std::string runString (const std::function<json ()>& fn)
+{
+	json r = run (fn);
+	if (r.is_object () && r.contains ("error"))
+		throw std::runtime_error (r["error"].get<std::string> ());
+	return r.get<std::string> ();
+}
+
+std::string projectId ()
+{
+	return runString ([&] {
+		Session s;
+		return json (idOf ("prj_", s.project));
+	});
+}
+
+/** A hash of what Cubase's undo history covers that cubase-mcp can read: tracks (order, names, folders), parts and
+ *  audio events (position, length, mute, name), notes (pitch, position, length, velocity, channel), markers, tempo
+ *  and time signatures. Equal before and after = nothing of that changed in between. */
+std::string fingerprint (const TimeMap& tm)
+{
+	return runString ([&] {
+		Session s;
+		uint64_t h = 1469598103934665603ull;
+		auto mix = [&] (const void* p, size_t n) {
+			auto b = (const unsigned char*)p;
+			for (size_t i = 0; i < n; ++i)
+				h = (h ^ b[i]) * 1099511628211ull;
+		};
+		auto num = [&] (double v) {
+			long long q = std::llround (v * 100000.0); // 10 us: below what an edit moves
+			mix (&q, sizeof (q));
+		};
+		auto str = [&] (const std::string& v) { mix (v.data (), v.size ()); mix ("|", 1); };
+		for (auto t : s.tracks ())
+		{
+			str (idOf ("", t->po));
+			str (Session::name (t->po));
+			str (t->type);
+			str (t->parent ? idOf ("", t->parent->po) : "");
+			if (t->kind != Kind::Track)
+				continue;
+			auto tctx = s.context (t->po);
+			for (auto& p : t->kids)
+			{
+				if (p.kind != Kind::MidiPart && p.kind != Kind::AudioPart)
+					continue;
+				str (idOf ("", p.po));
+				num (Session::start (p.po, tctx));
+				num (Session::end (p.po, tctx));
+				num ((double)(vcall<int32> (p.po, Slot::IsMuted) & 1));
+				str (Session::name (p.po));
+				if (p.kind == Kind::MidiPart)
+				{
+					auto pctx = partCtx (s, p.po);
+					for (auto n : notesOf (p.po))
+					{
+						auto d = readNote (n, pctx);
+						num (d.pitch);
+						num (d.start);
+						num (d.end);
+						num (d.velocity);
+						num (d.channel);
+					}
+				}
+			}
+		}
+		if (Node* mt = markerTrack (s, false))
+		{
+			auto ctx = s.context (mt->po);
+			for (auto m : markersOf (*mt))
+			{
+				str (Session::name (m));
+				num (Session::start (m, ctx));
+				num (Session::end (m, ctx));
+			}
+		}
+		str (tm.describe ().dump ());
+		char buf[24];
+		snprintf (buf, sizeof (buf), "%016llx", (unsigned long long)h);
+		return json (std::string (buf));
 	});
 }
 

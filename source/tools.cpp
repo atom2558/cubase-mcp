@@ -11,6 +11,7 @@
 #include "project_api.h"
 #include "version.h"
 
+#include <fstream>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <libproc.h>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <deque>
 #include <set>
 #include <mutex>
 #include <optional>
@@ -276,6 +278,14 @@ struct Tool
 	bool rangeRequired = false; // from/to (left/right) or a section must be given
 };
 
+// change sets (defined near call ())
+static json beginChanges (const json& a);
+static json endChanges (const json& a);
+static json listChanges (const json& a);
+static json revertChanges (const json& a);
+static bool accessPaused ();
+static json accessJson ();
+
 //------------------------------------------------------------------------
 // Instruments load their samples in the background after load_preset / set_instrument (Groove Agent kits:
 // about 15 s); a render before that is silent. Results say so, so an agent waits instead of giving up.
@@ -440,6 +450,8 @@ private:
 			std::this_thread::sleep_for (std::chrono::milliseconds (250));
 			if (stop)
 				break;
+			if (!ctx->cancelled && accessPaused ())
+				ctx->cancelled = true; // the user paused cubase-mcp: stop the render (Cubase removes the partial file)
 			if (ctx->cancelled && !pressed && ++attempts <= 40)
 				MacUI::runOnMainAnyMode ([this] { pressed = MacUI::pressSoleButtonOfNewWindow (before); }, 1000);
 			if (!ctx->progress || ctx->cancelled)
@@ -1432,6 +1444,47 @@ static std::vector<Tool> makeTools ()
 	              {false, false, false},
 	              [] (const json& a) { return transferGroove (a); }});
 
+	t.push_back ({"begin_changes",
+	              "Start a named change set",
+	              "Group the following changes under one name, e.g. \"Punchier chorus\", so they can be listed and taken "
+	              "back together (revert_changes). Every change by this client goes into it until end_changes; a call "
+	              "outside a named set is a change set of its own. Opening a new set finishes the open one.",
+	              obj ({{"name", str ("What the changes are for, in the user's words")}}, {"name"}),
+	              {false, false, true},
+	              [] (const json& a) { return beginChanges (a); }});
+
+	t.push_back ({"end_changes",
+	              "Finish the change set",
+	              "Finish the open change set of this client and summarize it: each change with its recovery kind and undo "
+	              "steps, failures included.",
+	              obj (json::object ()),
+	              {false, false, true},
+	              [] (const json& a) { return endChanges (a); }});
+
+	t.push_back ({"list_changes",
+	              "What was changed",
+	              "The recent change sets, newest first: name, client, status (open, finished, reverted, partly "
+	              "reverted, closed when another project was opened), each change in a short line with its recovery kind "
+	              "and the undo steps it recorded, failures. change_set: all details of one set (arguments, recovery). "
+	              "Kept in memory until Cubase quits (last 100 sets). Changes nothing.",
+	              obj ({{"change_set", str ("Id of one change set for its details")}, {"limit", integer ("Number of sets (default 10)")}}),
+	              {true, false, true},
+	              [] (const json& a) { return listChanges (a); }});
+
+	t.push_back ({"revert_changes",
+	              "Take a change set back",
+	              "Take back a change set while keeping what the user did since. First call without confirm: a plan, "
+	              "per change: restore (mixer, sends, EQ, plug-in values: only where the value is still what the set "
+	              "left; a value the user changed since is a conflict and stays), undo (only if nothing else changed "
+	              "since: the project's content is compared with how the set left it, and later cubase-mcp undo steps "
+	              "block it; never a guessed number of steps), or, when the undo history has other edits on top, "
+	              "deleting just the notes, parts and tracks the set created. Discarded plug-in settings cannot come "
+	              "back. confirm: true applies the plan and reports what was done, refused or skipped.",
+	              obj ({{"change_set", str ("Id from begin_changes, a change result or list_changes")}, {"confirm", boolean ("Apply the plan (default false: only show it)")}},
+	                   {"change_set"}),
+	              {false, true, false},
+	              [] (const json& a) { return revertChanges (a); }});
+
 	t.push_back ({"get_selection",
 	              "What is selected in Cubase",
 	              "What the user has selected in Cubase right now, so \"these notes\" or \"this part\" can be worked on "
@@ -2409,6 +2462,7 @@ t.push_back ({"list_presets",
 		              for (auto& f : featureReport ())
 			              feats[f["id"].get<std::string> ()] = f["status"];
 		              r["features"] = feats;
+		              r["access"] = accessJson ();
 		              return r;
 	              }});
 
@@ -3093,7 +3147,8 @@ static const std::map<std::string, Recovery>& recoveries ()
 /** Tools that never change the project (renders restore what they solo; transport only plays and moves the cursor). */
 static bool changesProject (const Tool& t)
 {
-	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "compare_reference", "list_commands", "cubase_status"};
+	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "compare_reference", "list_commands", "cubase_status",
+	                                             "begin_changes", "end_changes"};
 	return !t.hints.readOnly && !t.debug && !no.count (t.name);
 }
 
@@ -3134,6 +3189,776 @@ json list ()
 	return out;
 }
 
+//------------------------------------------------------------------------
+// Change sets and activity history (issues #9, #10). Local, in memory, bounded; nothing leaves the machine.
+//------------------------------------------------------------------------
+struct ChangeRecord
+{
+	int seq = 0;
+	std::string time, client, project, tool, title, set;
+	json args, fullArgs, recovery, result; // result: ids the call created (note_ids, part_id, id)
+	json afterSnap;               // the values the call left (for restore-kind records), to spot later hand edits
+	bool hasAfter = false, ok = true, reverted = false;
+	std::string error;
+	int undo = 0;
+	std::string fpAfter;          // project content fingerprint after the call
+};
+
+struct ChangeSet
+{
+	std::string id, name, client, project, status = "open", started, finished;
+	bool named = false;
+	std::vector<int> records; // seqs
+};
+
+static std::mutex gHistMutex;
+static std::deque<ChangeRecord> gHistory;
+static std::deque<ChangeSet> gSets;
+static std::map<std::string, std::string> gOpenSet; // client -> named set id
+static int gSeq = 0, gSetSeq = 0;
+thread_local std::string tClient = "unknown client";
+void setClient (const std::string& name) { tClient = name.empty () ? "unknown client" : name; }
+
+static std::string nowIso ()
+{
+	time_t t = time (nullptr);
+	char b[32];
+	strftime (b, sizeof (b), "%Y-%m-%dT%H:%M:%S", localtime (&t));
+	return b;
+}
+
+static ChangeSet* findSet (const std::string& id)
+{
+	for (auto& c : gSets)
+		if (c.id == id)
+			return &c;
+	return nullptr;
+}
+static ChangeRecord* findRecord (int seq)
+{
+	for (auto& r : gHistory)
+		if (r.seq == seq)
+			return &r;
+	return nullptr;
+}
+
+/** compact, musician-readable arguments: big lists are counted, not copied */
+static json briefArgs (const json& a)
+{
+	json o = json::object ();
+	for (auto& [k, v] : a.items ())
+		if (v.is_array () && v.size () > 4)
+			o[k] = std::to_string (v.size ()) + " items";
+		else if (v.is_object () && v.dump ().size () > 120)
+			o[k] = "{...}";
+		else
+			o[k] = v;
+	return o;
+}
+
+static std::string recordSummary (const ChangeRecord& r)
+{
+	std::string s = r.title;
+	for (const char* k : {"track", "name", "tracks", "bpm", "volume_db", "pan", "from", "to", "start", "plugin", "slot", "strength", "grid"})
+		if (r.args.contains (k))
+			s += std::string (" ") + k + "=" + (r.args[k].is_string () ? r.args[k].get<std::string> () : r.args[k].dump ());
+	if (!r.ok)
+		s += " (failed)";
+	return s;
+}
+
+static json setJson (const ChangeSet& c, bool details)
+{
+	json recs = json::array ();
+	int undo = 0;
+	std::set<std::string> kinds;
+	for (int seq : c.records)
+		if (auto r = findRecord (seq))
+		{
+			undo += r->undo;
+			kinds.insert (r->recovery.value ("kind", r->ok ? "unknown" : "failed"));
+			json j = {{"seq", r->seq}, {"summary", recordSummary (*r)}, {"recovery", r->recovery.value ("kind", "")}, {"undo_steps", r->undo}};
+			if (!r->ok)
+				j["error"] = r->error;
+			if (r->reverted)
+				j["reverted"] = true;
+			if (details)
+			{
+				j["tool"] = r->tool;
+				j["arguments"] = r->args;
+				j["time"] = r->time;
+				if (!r->recovery.is_null ())
+					j["recovery_details"] = r->recovery;
+			}
+			recs.push_back (j);
+		}
+	json j = {{"change_set", c.id}, {"name", c.name}, {"status", c.status}, {"client", c.client}, {"started", c.started}, {"changes", recs.size ()},
+	          {"undo_steps", undo}, {"recovery_kinds", kinds}};
+	if (!c.finished.empty ())
+		j["finished"] = c.finished;
+	j["records"] = recs;
+	return j;
+}
+
+/** Called for every call that can change the project, after it ran. */
+static void recordChange (const Tool& t, const json& a, const Result& res, int undo, const json& afterSnap, bool hasAfter)
+{
+	ChangeRecord r;
+	r.time = nowIso ();
+	r.client = tClient;
+	r.tool = t.name;
+	r.title = t.title;
+	r.args = briefArgs (a);
+	std::string full = a.dump ();
+	r.fullArgs = full.size () <= 4000 ? a : r.args;
+	r.ok = !res.isError;
+	r.error = res.isError ? res.text.substr (0, 300) : "";
+	r.undo = undo;
+	r.afterSnap = afterSnap;
+	r.hasAfter = hasAfter;
+	if (!res.isError)
+	{
+		r.recovery = res.structured.value ("recovery", json ());
+		for (const char* k : {"note_ids", "part_id", "part_created", "id", "mode", "removed"})
+			if (res.structured.contains (k))
+				r.result[k] = res.structured[k];
+	}
+	try
+	{
+		r.project = P::projectId ();
+		auto tm = timeMap ();
+		r.fpAfter = P::fingerprint (tm);
+		if (r.ok && t.name == "write_notes" && res.structured.contains ("note_ids"))
+		{ // what was written, so a revert finds the notes after Cubase gave them new ids (undo/redo recreates them)
+			std::set<std::string> ids;
+			for (auto& i : res.structured["note_ids"])
+				ids.insert (i.get<std::string> ());
+			json content = json::array ();
+			json got = P::getNotes ({{"track", a.value ("track", json ())}}, tm);
+			for (auto& p : got.value ("parts", json::array ()))
+				for (auto& n : p.value ("notes", json::array ()))
+					if (ids.count (n.value ("id", "")))
+						content.push_back ({{"pitch", n["pitch"]}, {"pos", n["pos"]}, {"length", n["length"]}, {"velocity", n["velocity"]}, {"channel", n["channel"]}});
+			r.result["notes"] = content;
+			r.result["track"] = got.value ("track_id", "");
+		}
+	}
+	catch (const std::exception&)
+	{
+	}
+	std::lock_guard<std::mutex> lock (gHistMutex);
+	r.seq = ++gSeq;
+	ChangeSet* set = nullptr;
+	if (auto o = gOpenSet.find (r.client); o != gOpenSet.end ())
+	{
+		set = findSet (o->second);
+		if (set && set->project != r.project && !r.project.empty ())
+		{ // another project is open now: the set ends with the project it was made in
+			set->status = "closed: another project was opened";
+			set->finished = r.time;
+			gOpenSet.erase (o);
+			set = nullptr;
+		}
+	}
+	if (!set)
+	{ // a call outside a named set is a change set of its own
+		ChangeSet c;
+		c.id = "cs_" + std::to_string (++gSetSeq);
+		c.name = t.title;
+		c.client = r.client;
+		c.project = r.project;
+		c.started = c.finished = r.time;
+		c.status = "finished";
+		gSets.push_back (c);
+		set = &gSets.back ();
+	}
+	r.set = set->id;
+	set->records.push_back (r.seq);
+	gHistory.push_back (std::move (r));
+	while (gHistory.size () > 500)
+		gHistory.pop_front ();
+	while (gSets.size () > 100)
+	{
+		if (gSets.front ().status == "open")
+			gOpenSet.erase (gSets.front ().client);
+		gSets.pop_front ();
+	}
+}
+
+static json beginChanges (const json& a)
+{
+	std::string name = a.value ("name", "");
+	if (name.empty ())
+		throw std::runtime_error ("'name': what the changes are for, e.g. \"Punchier chorus\"");
+	std::string project;
+	try
+	{
+		project = P::projectId ();
+	}
+	catch (const std::exception&)
+	{
+	}
+	std::lock_guard<std::mutex> lock (gHistMutex);
+	json out;
+	if (auto o = gOpenSet.find (tClient); o != gOpenSet.end ())
+		if (auto prev = findSet (o->second))
+		{
+			prev->status = "finished";
+			prev->finished = nowIso ();
+			out["finished_previous"] = prev->id;
+		}
+	ChangeSet c;
+	c.id = "cs_" + std::to_string (++gSetSeq);
+	c.name = name;
+	c.client = tClient;
+	c.project = project;
+	c.started = nowIso ();
+	c.named = true;
+	gSets.push_back (c);
+	gOpenSet[tClient] = c.id;
+	out["change_set"] = c.id;
+	out["name"] = name;
+	out["note"] = "Changes by this client now go into this set until end_changes. revert_changes takes the set back as a whole.";
+	return out;
+}
+
+static json endChanges (const json&)
+{
+	std::lock_guard<std::mutex> lock (gHistMutex);
+	auto o = gOpenSet.find (tClient);
+	if (o == gOpenSet.end ())
+		throw std::runtime_error ("no change set is open for this client (begin_changes starts one)");
+	ChangeSet* c = findSet (o->second);
+	gOpenSet.erase (o);
+	if (!c)
+		throw std::runtime_error ("the change set was dropped from the history (too old)");
+	c->status = "finished";
+	c->finished = nowIso ();
+	return setJson (*c, false);
+}
+
+static json listChanges (const json& a)
+{
+	std::lock_guard<std::mutex> lock (gHistMutex);
+	if (a.contains ("change_set"))
+	{
+		ChangeSet* c = findSet (a["change_set"].get<std::string> ());
+		if (!c)
+			throw std::runtime_error ("unknown change set " + a["change_set"].dump ());
+		return setJson (*c, true);
+	}
+	int limit = std::clamp (a.value ("limit", 10), 1, 100);
+	json sets = json::array ();
+	for (auto it = gSets.rbegin (); it != gSets.rend () && (int)sets.size () < limit; ++it)
+	{
+		json j = setJson (*it, false);
+		if (j["records"].size () > 6)
+		{
+			json first = json::array ();
+			for (size_t i = 0; i < 6; ++i)
+				first.push_back (j["records"][i]);
+			j["records"] = first;
+			j["more_records"] = "list_changes with change_set for all";
+		}
+		sets.push_back (j);
+	}
+	return {{"change_sets", sets}, {"total", gSets.size ()}, {"kept", "the last 100 change sets and 500 changes, in memory until Cubase quits"}};
+}
+
+/** runs a tool's handler directly: no recording, no lock (the revert holds it) */
+static const std::vector<Tool>& tools ();
+static json runDirect (const std::string& name, const json& args)
+{
+	auto it = std::find_if (tools ().begin (), tools ().end (), [&] (const Tool& t) { return t.name == name; });
+	if (it == tools ().end ())
+		throw std::runtime_error ("internal: no tool " + name);
+	checkArgs (*it, args);
+	return it->run (withMarkers (*it, args));
+}
+
+static json revertChanges (const json& a);
+
+static json revertChanges (const json& a)
+{
+	std::string id = a.value ("change_set", "");
+	const bool confirm = a.value ("confirm", false);
+	auto tm = timeMap ();
+	std::string projectNow = P::projectId ();
+	std::string fpNow = P::fingerprint (tm);
+	std::vector<ChangeRecord> recs;
+	bool laterUndo = false;
+	std::string laterSet;
+	{
+		std::lock_guard<std::mutex> lock (gHistMutex);
+		ChangeSet* c = findSet (id);
+		if (!c)
+			throw std::runtime_error ("unknown change set '" + id + "' (list_changes shows them)");
+		if (c->status == "reverted")
+			throw std::runtime_error ("change set " + id + " is already reverted");
+		if (!c->project.empty () && c->project != projectNow)
+			throw std::runtime_error ("change set " + id + " was made in another project (or this one was closed and opened "
+			                          "again): nothing was changed. Its edits can only be taken back in that project.");
+		if (c->status == "open")
+		{
+			c->status = "finished";
+			c->finished = nowIso ();
+			gOpenSet.erase (c->client);
+		}
+		int last = 0;
+		for (int seq : c->records)
+			if (auto r = findRecord (seq))
+			{
+				recs.push_back (*r);
+				last = std::max (last, seq);
+			}
+		for (auto& r : gHistory)
+			if (r.seq > last && r.undo > 0 && !r.reverted && r.project == projectNow && r.set != id)
+				laterUndo = true, laterSet = r.set;
+	}
+	int undoSteps = 0;
+	std::string fpEnd;
+	for (auto& r : recs)
+		if (!r.reverted)
+		{
+			undoSteps += r.undo;
+			if (!r.fpAfter.empty ())
+				fpEnd = r.fpAfter;
+		}
+	const bool historyClean = !laterUndo && !fpEnd.empty () && fpEnd == fpNow;
+	std::string whyNotUndo = laterUndo ? "later changes by cubase-mcp (" + laterSet + ") put undo steps on top of this set's"
+	                                   : "the project changed since this change set (a hand edit or another program): Cubase's "
+	                                     "undo history ends with those edits, and undoing would take them back";
+
+	// the plan, newest change first
+	struct Item
+	{
+		int seq;
+		std::string summary, action, status, why;
+		std::vector<json> calls; // tool calls that do it (restore, delete)
+	};
+	std::vector<Item> plan;
+	std::set<std::string> createdParts;
+	for (auto& r : recs)
+		if (r.result.value ("part_created", false))
+			createdParts.insert (r.result.value ("part_id", ""));
+	for (auto it = recs.rbegin (); it != recs.rend (); ++it)
+	{
+		auto& r = *it;
+		Item item {r.seq, recordSummary (r), "", "", "", {}};
+		std::string kind = r.recovery.value ("kind", r.ok ? "unknown" : "failed");
+		if (r.reverted)
+			continue;
+		if (kind == "restore" || (kind == "lost" && r.recovery.contains ("restore")) || (r.recovery.contains ("restore") && r.undo == 0))
+		{
+			item.action = "restore the values before the change";
+			bool same = true;
+			if (r.hasAfter)
+				if (auto f = recoveries ().find (r.tool); f != recoveries ().end () && f->second.before)
+				{
+					try
+					{
+						same = f->second.before (r.fullArgs) == r.afterSnap;
+					}
+					catch (const std::exception&)
+					{
+						same = false;
+					}
+				}
+			if (!same)
+			{
+				item.status = "conflict";
+				item.why = "changed again since (by hand or by another call): the current value is kept";
+			}
+			else
+			{
+				item.status = "will do";
+				for (auto& c : r.recovery.value ("restore", json::array ()))
+					item.calls.push_back (c);
+			}
+			plan.push_back (item);
+			if (kind == "lost")
+				plan.push_back ({r.seq, item.summary, "settings that were discarded", "unsupported",
+				                 "Cubase keeps no copy of them: " + r.recovery.value ("lost", json::array ()).dump (), {}});
+			continue;
+		}
+		if (kind == "undo" || (!r.ok && r.undo > 0))
+		{
+			if (historyClean)
+			{
+				item.action = "undo (" + std::to_string (r.undo) + " step" + (r.undo == 1 ? "" : "s") + ")";
+				item.status = "will do";
+				plan.push_back (item);
+				continue;
+			}
+			// the undo history has other edits on top: take back only what this call created, if it is still as it was
+			if (r.tool == "write_notes" && r.result.contains ("note_ids") && r.result.value ("removed", 0) == 0)
+			{
+				item.action = "delete the notes it wrote";
+				item.status = "will do";
+				item.calls.push_back ({{"tool", "edit_notes"},
+				                       {"arguments", {{"delete", r.result["note_ids"]}}},
+				                       {"optional", true},
+				                       {"content", r.result.value ("notes", json::array ())},
+				                       {"track", r.result.value ("track", "")}});
+				if (r.result.value ("part_created", false))
+					item.calls.push_back ({{"tool", "#delete_part_if_empty"}, {"arguments", {{"part", r.result["part_id"]}}}});
+				item.why = whyNotUndo + "; so only the notes it wrote are deleted (notes changed since stay)";
+			}
+			else if (r.tool == "add_track" && r.result.contains ("id"))
+			{
+				item.action = "delete the track it added";
+				item.status = "will do";
+				item.calls.push_back ({{"tool", "#delete_track_if_ours"}, {"arguments", {{"track", r.result["id"]}}}});
+				item.why = whyNotUndo + "; the track is deleted only if nothing but this change set's parts are on it";
+			}
+			else if (r.tool == "create_part" && r.result.contains ("id"))
+			{
+				item.action = "delete the part it created";
+				item.status = "will do";
+				item.calls.push_back ({{"tool", "#delete_part_if_empty"}, {"arguments", {{"part", r.result["id"]}}}});
+			}
+			else
+			{
+				item.action = "undo";
+				item.status = "refused";
+				item.why = whyNotUndo + ". Nothing is undone by guessing; take it back in Cubase (Edit > History) if you want";
+			}
+			plan.push_back (item);
+			continue;
+		}
+		if (kind == "unchanged")
+			continue;
+		plan.push_back ({r.seq, item.summary, "", "unsupported", kind == "failed" ? "the call failed before it changed anything"
+		                                                                          : "cubase-mcp cannot tell what this changed (" + kind + ")", {}});
+	}
+
+	json items = json::array ();
+	int doable = 0;
+	for (auto& i : plan)
+	{
+		json j = {{"seq", i.seq}, {"change", i.summary}, {"status", i.status}};
+		if (!i.action.empty ())
+			j["action"] = i.action;
+		if (!i.why.empty ())
+			j["why"] = i.why;
+		items.push_back (j);
+		doable += i.status == "will do";
+	}
+	json out = {{"change_set", id}, {"plan", items}};
+	if (!confirm)
+	{
+		out["applied"] = false;
+		out["note"] = std::string ("Nothing changed yet. confirm: true applies the ") + std::to_string (doable) +
+		              " items marked 'will do'; conflicts, refused and unsupported items stay as they are. "
+		              "To be safe with discarded settings, save a new version of the project first (File > Save New Version).";
+		return out;
+	}
+
+	// apply: restores and selective deletions first (they keep later edits), the undo last
+	int done = 0, failed = 0;
+	std::vector<int> revertedSeqs;
+	bool undoPlanned = false;
+	for (size_t k = 0; k < plan.size (); ++k)
+	{
+		auto& i = plan[k];
+		if (i.status != "will do")
+			continue;
+		if (i.calls.empty () && i.action.rfind ("undo", 0) == 0)
+		{
+			undoPlanned = true;
+			continue;
+		}
+		try
+		{
+			for (auto& c : i.calls)
+			{
+				std::string tool = c["tool"];
+				json args = c["arguments"];
+				if (tool == "edit_notes" && c.value ("optional", false))
+				{ // only notes that are still there and unchanged (an edited note has a new id)
+					// the notes it wrote: by id, or (after undo/redo gave them new ids) by identical content on the
+					// same track, each written note matching at most one note there
+					json have = json::array ();
+					std::string track = c.value ("track", "");
+					json content = c.value ("content", json::array ());
+					std::vector<json> now;
+					if (!track.empty ())
+						for (auto& p : P::getNotes ({{"track", track}}, tm).value ("parts", json::array ()))
+							for (auto& n : p.value ("notes", json::array ()))
+								now.push_back (n);
+					std::set<std::string> ids, used;
+					for (auto& nid : args["delete"])
+						ids.insert (nid.get<std::string> ());
+					for (auto& n : now)
+						if (ids.count (n.value ("id", "")))
+						{
+							have.push_back (n["id"]);
+							used.insert (n["id"]);
+						}
+					if ((int)have.size () < (int)ids.size ())
+						for (auto& w : content)
+						{
+							bool byId = false;
+							for (auto& n : now)
+								if (used.count (n.value ("id", "")) && n["pitch"] == w["pitch"] && n["pos"] == w["pos"])
+									byId = true;
+							if (byId)
+								continue;
+							for (auto& n : now)
+								if (!used.count (n.value ("id", "")) && n["pitch"] == w["pitch"] && n["pos"] == w["pos"] &&
+								    n["length"] == w["length"] && n["velocity"] == w["velocity"] && n["channel"] == w["channel"])
+								{
+									have.push_back (n["id"]);
+									used.insert (n["id"]);
+									break;
+								}
+						}
+					if (!have.empty ())
+						runDirect ("edit_notes", {{"delete", have}});
+					continue;
+				}
+				if (tool == "#delete_part_if_empty")
+				{
+					std::string part = args["part"];
+					for (auto& t : P::overview (tm)["tracks"])
+						for (auto& p : t.value ("parts", json::array ()))
+							if (p["id"] == part && p.value ("notes", 0) == 0 && p.value ("controller_events", 0) == 0)
+								checked (P::deleteEvents (json::array ({part})));
+					continue;
+				}
+				if (tool == "#delete_track_if_ours")
+				{
+					json t = findTrack (args["track"], tm);
+					for (auto& p : t.value ("parts", json::array ()))
+						if (!createdParts.count (p["id"].get<std::string> ()))
+							throw std::runtime_error ("the track has parts this change set did not make; it stays");
+					runDirect ("update_track", {{"track", args["track"]}, {"delete", true}});
+					continue;
+				}
+				runDirect (tool, args);
+			}
+			i.status = "done";
+			++done;
+			revertedSeqs.push_back (i.seq);
+		}
+		catch (const std::exception& e)
+		{
+			i.status = "failed";
+			i.why = e.what ();
+			++failed;
+		}
+	}
+	if (undoPlanned)
+	{
+		// check again right before: nothing may have changed while the restores ran (they are not undo steps)
+		if (P::fingerprint (tm) != fpNow)
+		{
+			for (auto& i : plan)
+				if (i.status == "will do")
+					i.status = "refused", i.why = "the project changed while reverting", ++failed;
+		}
+		else
+		{
+			runDirect ("undo", {{"steps", undoSteps}});
+			for (auto& i : plan)
+				if (i.status == "will do")
+				{
+					i.status = "done";
+					++done;
+					revertedSeqs.push_back (i.seq);
+				}
+		}
+	}
+	items = json::array ();
+	for (auto& i : plan)
+	{
+		json j = {{"seq", i.seq}, {"change", i.summary}, {"status", i.status}};
+		if (!i.action.empty ())
+			j["action"] = i.action;
+		if (!i.why.empty ())
+			j["why"] = i.why;
+		items.push_back (j);
+	}
+	bool complete = true;
+	for (auto& i : plan)
+		complete &= i.status == "done";
+	{
+		std::lock_guard<std::mutex> lock (gHistMutex);
+		for (int seq : revertedSeqs)
+			if (auto r = findRecord (seq))
+				r->reverted = true;
+		if (auto c = findSet (id))
+			c->status = complete ? "reverted" : (done ? "partly reverted" : c->status);
+	}
+	out["applied"] = true;
+	out["plan"] = items;
+	out["done"] = done;
+	if (failed)
+		out["failed"] = failed;
+	out["complete"] = complete;
+	return out;
+}
+
+//------------------------------------------------------------------------
+// Access modes (issue #8). The user sets them in ~/Library/Application Support/cubase-mcp/access.json; no tool
+// writes that file, so a client cannot raise its own rights. Checked on every call, for HTTP and stdio alike.
+//------------------------------------------------------------------------
+enum class Access { Paused, Observe, Assist, Full };
+
+static const char* accessName (Access a)
+{
+	switch (a)
+	{
+		case Access::Paused: return "paused";
+		case Access::Observe: return "observe";
+		case Access::Assist: return "assist";
+		default: return "full";
+	}
+}
+
+struct AccessConfig
+{
+	bool paused = false;
+	Access fallback = Access::Full;
+	std::vector<std::pair<std::string, Access>> clients; // lower-case name prefix -> mode
+	std::set<std::string> allow;                         // consent in assist: "run_command", "record", "discard"
+	std::string source = "default (no access.json)", error;
+};
+
+static std::string accessPath ()
+{
+	const char* home = getenv ("HOME");
+	return std::string (home ? home : "") + "/Library/Application Support/cubase-mcp/access.json";
+}
+
+static std::optional<Access> parseAccess (const std::string& v)
+{
+	if (v == "paused") return Access::Paused;
+	if (v == "observe") return Access::Observe;
+	if (v == "assist") return Access::Assist;
+	if (v == "full") return Access::Full;
+	return std::nullopt;
+}
+
+static std::string lower (std::string v)
+{
+	for (auto& c : v)
+		c = (char)tolower ((unsigned char)c);
+	return v;
+}
+
+/** read again when the file changes (mtime), at most every call */
+static AccessConfig accessConfig ()
+{
+	static std::mutex m;
+	static AccessConfig cached;
+	static struct timespec seen {-1, 0};
+	static bool existed = false;
+	std::lock_guard<std::mutex> lock (m);
+	struct stat st {};
+	std::string path = accessPath ();
+	bool exists = stat (path.c_str (), &st) == 0;
+	if (exists == existed && (!exists || (st.st_mtimespec.tv_sec == seen.tv_sec && st.st_mtimespec.tv_nsec == seen.tv_nsec)) && seen.tv_sec != -1)
+		return cached;
+	existed = exists;
+	seen = exists ? st.st_mtimespec : timespec {0, 0};
+	AccessConfig c;
+	if (exists)
+	{
+		std::ifstream f (path);
+		json j = json::parse (f, nullptr, false);
+		c.source = path;
+		if (j.is_discarded () || !j.is_object ())
+		{ // a broken file must not open everything: observe until it is fixed
+			c.fallback = Access::Observe;
+			c.error = "access.json is not valid JSON: every client may only read until it is fixed";
+		}
+		else
+		{
+			c.paused = j.value ("paused", false);
+			if (auto d = parseAccess (j.value ("default", "full")))
+				c.fallback = *d;
+			else
+				c.fallback = Access::Observe, c.error = "unknown default mode '" + j.value ("default", "") + "' (paused, observe, assist, full): observe";
+			if (j.contains ("clients") && j["clients"].is_object ())
+				for (auto& [k, v] : j["clients"].items ())
+					if (v.is_string ())
+					{
+						auto a = parseAccess (v.get<std::string> ());
+						c.clients.push_back ({lower (k), a ? *a : Access::Observe});
+					}
+			// longest prefix first
+			std::sort (c.clients.begin (), c.clients.end (), [] (auto& x, auto& y) { return x.first.size () > y.first.size (); });
+			for (auto& a : j.value ("allow", json::array ()))
+				if (a.is_string ())
+					c.allow.insert (a.get<std::string> ());
+		}
+	}
+	if (const char* e = getenv ("CUBASE_MCP_ACCESS")) // headless setups and tests: overrides the default mode
+		if (auto a = parseAccess (e))
+			c.fallback = *a, c.source += " + CUBASE_MCP_ACCESS";
+	cached = c;
+	return cached;
+}
+
+static Access accessFor (const AccessConfig& c, const std::string& client)
+{
+	if (c.paused)
+		return Access::Paused;
+	std::string l = lower (client);
+	for (auto& [k, a] : c.clients)
+		if (l.rfind (k, 0) == 0)
+			return a;
+	return c.fallback;
+}
+
+static bool accessPaused () { return accessConfig ().paused; }
+
+static json accessJson ()
+{
+	auto c = accessConfig ();
+	json j = {{"client", tClient}, {"mode", accessName (accessFor (c, tClient))}, {"paused", c.paused}, {"set_in", c.source},
+	          {"modes", {{"paused", "nothing but cubase_status and diagnostics"},
+	                     {"observe", "read and listen (renders, analysis); no changes"},
+	                     {"assist", "changes that can be taken back (undo or restore); arbitrary Cubase commands, recording "
+	                                "and throwing settings away (discard) only with the user's consent in 'allow'"},
+	                     {"full", "everything"}}}};
+	if (!c.allow.empty ())
+		j["allow"] = c.allow;
+	if (!c.error.empty ())
+		j["error"] = c.error;
+	return j;
+}
+
+/** empty: allowed; otherwise why not */
+static std::string accessRefusal (const Tool& t, const json& a, bool changes)
+{
+	if (t.name == "cubase_status" || t.name == "diagnostics")
+		return "";
+	auto c = accessConfig ();
+	Access mode = accessFor (c, tClient);
+	std::string who = "the access mode '" + std::string (accessName (mode)) + "' the user set for this client (" + tClient + ")";
+	std::string fix = " Nothing was changed. The user decides this in " + accessPath () + ".";
+	if (mode == Access::Paused)
+		return std::string ("cubase-mcp is paused") + (c.paused ? " by the user" : " for this client (" + tClient + ")") + "." + fix;
+	bool reads = !changes || t.name == "list_changes";
+	if (mode == Access::Observe && !reads)
+		return "Refused by " + who + ": " + t.name + " changes the project; this client may only read and listen." + fix;
+	if (mode == Access::Assist)
+	{
+		std::string need;
+		if (t.name == "run_command")
+			need = "run_command";
+		else if (t.name == "transport" && a.value ("action", "") == "record")
+			need = "record";
+		else if (a.value ("discard", false))
+			need = "discard";
+		if (!need.empty () && !c.allow.count (need))
+			return "Refused by " + who + ": '" + need + "' needs the user's consent (add \"" + need + "\" to \"allow\", or mode full)." + fix;
+	}
+	return "";
+}
+
 Result call (const std::string& name, const json& args, CallContext* ctx)
 {
 	Result r;
@@ -3155,6 +3980,13 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 		return r;
 	}
 	bool changes = changesProject (*it);
+	if (std::string why = accessRefusal (*it, args, changes); !why.empty ())
+	{
+		r.isError = true;
+		r.text = why;
+		log ("tool %s refused: access mode", name.c_str ());
+		return r;
+	}
 	std::unique_lock<std::mutex> changeLock (gChangeMutex, std::defer_lock);
 	if (changes)
 		changeLock.lock ();
@@ -3163,13 +3995,14 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 	if (changes)
 		if (auto f = recoveries ().find (name); f != recoveries ().end ())
 			rec = &f->second;
-	json before;
-	bool haveBefore = false;
+	json before, afterSnap, called = args;
+	bool haveBefore = false, haveAfter = false;
 	try
 	{
 		if (!it->debug)
 			checkArgs (*it, args);
 		json a = it->debug ? args : withMarkers (*it, args);
+		called = a;
 		if (rec && rec->before)
 		{
 			try
@@ -3183,6 +4016,17 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 		}
 		json out = it->run (a);
 		r.structured = out.is_object () ? out : json {{"result", out}};
+		if (changes && rec && rec->before)
+		{
+			try
+			{
+				afterSnap = rec->before (a);
+				haveAfter = true;
+			}
+			catch (const std::exception&)
+			{
+			}
+		}
 		if (changes)
 		{
 			int steps = P::undoStepsRecorded () - stepsBefore;
@@ -3212,6 +4056,15 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 				r.text += "\nRecovery: no undo step was recorded. If anything changed, these were the values before the call: " + before.dump ();
 		}
 	}
+	if (changes && name != "revert_changes")
+	{
+		int steps = P::undoStepsRecorded () - stepsBefore;
+		bool dry = called.value ("dry_run", false) || called.value ("check_only", false);
+		std::string kind = r.isError ? "" : r.structured.value ("recovery", json::object ()).value ("kind", "");
+		// a refused call, a dry run, a call that only read or changed nothing are not changes
+		if (!dry && ((!r.isError && !kind.empty () && kind != "unchanged") || (r.isError && steps > 0)))
+			recordChange (*it, called, r, steps, afterSnap, haveAfter);
+	}
 	{
 		std::lock_guard<std::mutex> lock (gStatsMutex);
 		auto& c = gToolStats[name];
@@ -3236,7 +4089,10 @@ const char* instructions ()
 	       "Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, "
 	       "effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in "
 	       "'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a "
-	       "plug-in or instrument) unless the call passes discard: true.";
+	       "plug-in or instrument) unless the call passes discard: true. For a request with several edits, call "
+	       "begin_changes with the user's words first and end_changes after; revert_changes takes the whole set back "
+	       "and keeps what the user did since. A refusal that names the access mode is the user's decision: tell them, "
+	       "do not work around it.";
 }
 
 } // namespace CubaseMcp::Tools

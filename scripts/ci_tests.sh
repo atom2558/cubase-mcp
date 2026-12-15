@@ -4,7 +4,8 @@
 #
 # Runs every test that needs no Cubase against a build and writes one log per suite:
 #   scripts/ci_tests.sh [build-dir] [results-dir] [port]
-# ABI resolver, the scratch-project guard, then protocol, audio and stdio bridge tests against the test host.
+# ABI resolver, the scratch-project guard, music analysis, then protocol, audio, stdio bridge and access-mode tests
+# against the test host (the access test starts its own host on port+1 with a temporary HOME).
 set -uo pipefail
 BUILD="${1:-build}"; OUT="${2:-test-results}"; PORT="${3:-7799}"
 BIN="$BUILD/bin/Release"
@@ -27,5 +28,6 @@ kill -0 $HOST 2>/dev/null || { echo "test host did not start:"; cat "$OUT/testho
 run protocol_test python3 tests/protocol_test.py "http://127.0.0.1:$PORT/mcp"
 run audio_test python3 tests/audio_test.py "http://127.0.0.1:$PORT/mcp"
 run stdio_test python3 tests/stdio_test.py "$BIN/cubase-mcp-stdio" "$PORT"
+run access_test python3 tests/access_test.py "$BIN/cubase-mcp-testhost" "$BIN/cubase-mcp-stdio" "$((PORT + 1))"
 echo
 if [ ${#FAILED[@]} -eq 0 ]; then echo "all suites passed"; else echo "failed: ${FAILED[*]}"; exit 1; fi

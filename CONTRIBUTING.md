@@ -36,7 +36,10 @@ It runs, against a test host on port 7799 (third argument to change it), and wri
 | `cubase-mcp-abi-test` | the resolver that finds Cubase's internal methods, on recorded code samples |
 | `tests/protocol_test.py` | MCP transport, both protocol eras, JSON-RPC errors, the tool list, honest descriptions |
 | `tests/audio_test.py` | `analyze_audio` against reference signals it generates itself (EBU Tech 3341/3342 loudness, true peak, file formats, spectrum, comparison); there are no binary fixtures |
+| `tests/scratch_guard_test.py` | the check that refuses to run the live tests on anything but a disposable scratch project |
+| `cubase-mcp-music-test` | chord, key, percussion and groove analysis on constructed note lists (inversions, relative keys, modulation, swing, missing beats) |
 | `tests/stdio_test.py` | the stdio bridge in both protocol eras and with no server running |
+| `tests/access_test.py` | access modes from `access.json` (own test host with a temporary HOME, port + 1): every mode, consent in assist, per-client prefixes, pause, a broken file, HTTP and stdio |
 
 CI runs the same script on every push and pull request, then packages the release files and checks them
 (`scripts/package_release.sh`, `scripts/verify_release.sh`) and tests the installer in a throwaway home folder.

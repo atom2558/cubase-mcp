@@ -37,9 +37,12 @@ class ToolError(RuntimeError):
     pass
 
 
-def tool(name, args=None, timeout=180):
+def tool(name, args=None, timeout=180, client=None):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args or {}}}
-    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if client:
+        headers["User-Agent"] = client
+    req = urllib.request.Request(URL, json.dumps(body).encode(), headers)
     r = json.load(urllib.request.urlopen(req, timeout=timeout))
     if "error" in r:
         raise ToolError(f"{name}: {r['error']}")
@@ -398,7 +401,14 @@ def main():
         p0 = tool("get_plugin_params", {"track": A, "slot": 1})["params"]
         restore(tool("set_plugin_params", {"track": A, "slot": 1, "params": [{"name": "MidGain", "value": -12}]}))
         p1 = tool("get_plugin_params", {"track": A, "slot": 1})["params"]
-        report([p["normalized"] for p in p0] == [p["normalized"] for p in p1], "recovery: set_plugin_params restore")
+        settings = lambda ps: [p["normalized"] for p in ps if not p.get("read_only")]
+        report(any(p.get("read_only") for p in p0), "get_plugin_params marks meters read-only", ", ".join(p["name"] for p in p0 if p.get("read_only"))[:80])
+        report(settings(p0) == settings(p1), "recovery: set_plugin_params restore")
+        try:
+            tool("set_plugin_params", {"track": A, "slot": 1, "params": [{"name": "OutVu Max", "normalized": 0.1}]})
+            report(False, "writing a meter is refused")
+        except ToolError as e:
+            report("read-only" in str(e), "writing a meter is refused", str(e)[:100])
         e = refused("set_insert", {"track": A, "slot": 1, "plugin": "Compressor"})
         report("discard" in e and "DJ-Eq" in json.dumps(tool("get_inserts", {"track": A})),
                "recovery: replacing a plug-in is refused without discard and changes nothing", e[:120])
@@ -589,6 +599,85 @@ def main():
             tool("update_track", {"track": tid, "delete": True})
             created.remove(tid)
     step("music", music)
+
+    def change_sets():
+        # issue #10: a change set by one client, then a manual-style edit on another track and a fader change by
+        # someone else; reverting the set keeps both and takes back only what the set made
+        acc = tool("cubase_status").get("access", {})
+        report(acc.get("mode") in ("full", "assist") and acc.get("client"), "cubase_status names the client and its access mode", json.dumps({k: acc.get(k) for k in ("client", "mode", "set_in")}))
+        X, Y = PREFIX + "CsNew", PREFIX + "CsOther"
+        other = "cubase-mcp live test (someone else)"
+        y = tool("add_track", {"type": "midi", "name": Y})["id"]
+        created.append(y)
+        vol0 = tool("get_mixer", {"track": A})["channels"][0]["volume_db"]
+        cs = tool("begin_changes", {"name": "LiveTest bass idea"})["change_set"]
+        x = tool("add_track", {"type": "midi", "name": X})["id"]
+        created.append(x)
+        tool("write_notes", {"track": X, "start": 1, "notes": [{"pitch": "E1", "start": i, "length": 0.5} for i in range(4)]})
+        tool("set_mixer", {"track": A, "volume_db": vol0 - 6})
+        done = tool("end_changes")
+        report(done["changes"] == 3 and done["undo_steps"] >= 3 and done["client"].startswith("Python"), "change set: three changes under one name",
+               json.dumps({k: done[k] for k in ("changes", "undo_steps", "client", "recovery_kinds")}))
+        listed = tool("list_changes", {"limit": 5})["change_sets"]
+        report(listed[0]["change_set"] == cs and listed[0]["name"] == "LiveTest bass idea", "list_changes: newest set first", listed[0]["name"])
+        # someone else: notes on another track (undo steps on top of the set's) and the same fader again
+        tool("write_notes", {"track": Y, "start": 1, "notes": [{"pitch": 60, "length": 1}]}, client=other)
+        tool("set_mixer", {"track": A, "volume_db": vol0 - 3}, client=other)
+        theirs = tool("list_changes", {"limit": 3})["change_sets"]
+        report(theirs[0]["client"] == other and theirs[0]["change_set"] != cs, "a call outside a named set is its own set, with its client",
+               theirs[0]["client"])
+        plan = tool("revert_changes", {"change_set": cs})
+        st = {p["change"].split(" ")[0] + "/" + p.get("action", ""): p["status"] for p in plan["plan"]}
+        report(not plan["applied"] and tool("get_mixer", {"track": A})["channels"][0]["volume_db"] == vol0 - 3,
+               "revert plan changes nothing", json.dumps(st))
+        report(any(p["status"] == "conflict" for p in plan["plan"]), "revert: the fader moved since is a conflict, not overwritten", json.dumps(st))
+        report(not any(p.get("action", "").startswith("undo") and p["status"] == "will do" for p in plan["plan"]),
+               "revert: no undo while other undo steps lie on top", json.dumps(st))
+        r = tool("revert_changes", {"change_set": cs, "confirm": True})
+        names = [t["name"] for t in tool("project_overview")["tracks"]]
+        theirs_notes = [n["pitch"] for p in tool("get_notes", {"track": Y})["parts"] for n in p["notes"]]
+        report(X not in names and Y in names, "revert: the set's track is gone, the other track stays", json.dumps(r["plan"])[:300])
+        report(theirs_notes == [60], "revert: the other client's notes survive", json.dumps(theirs_notes))
+        report(tool("get_mixer", {"track": A})["channels"][0]["volume_db"] == vol0 - 3, "revert: the later fader value stays")
+        if X not in names:
+            created.remove(x)
+        again = tool("revert_changes", {"change_set": cs})
+        report(not again["plan"] or all(p["status"] in ("conflict",) for p in again["plan"]) or r["complete"], "a reverted change set has nothing left to do",
+               json.dumps(again["plan"])[:200])
+        tool("set_mixer", {"track": A, "volume_db": vol0})
+        # a clean set: nothing after it, so it is taken back with Cubase's own undo
+        cs2 = tool("begin_changes", {"name": "LiveTest clean"})["change_set"]
+        tool("write_notes", {"track": Y, "start": 3, "notes": [{"pitch": 62, "length": 1}]})
+        tool("end_changes")
+        r2 = tool("revert_changes", {"change_set": cs2, "confirm": True})
+        pitches = [n["pitch"] for p in tool("get_notes", {"track": Y})["parts"] for n in p["notes"]]
+        report(r2["complete"] and any(p.get("action", "").startswith("undo") for p in r2["plan"]) and pitches == [60],
+               "revert of a clean set uses undo", json.dumps(r2["plan"]))
+        # a fader nobody touched since is restored
+        cs3 = tool("begin_changes", {"name": "LiveTest fader"})["change_set"]
+        tool("set_mixer", {"track": A, "volume_db": vol0 - 4})
+        tool("end_changes")
+        r3 = tool("revert_changes", {"change_set": cs3, "confirm": True})
+        report(r3["complete"] and abs(tool("get_mixer", {"track": A})["channels"][0]["volume_db"] - vol0) < 0.01,
+               "revert restores a mixer value nobody changed since", json.dumps(r3["plan"]))
+        # the project changed outside cubase-mcp's record (here: an undo of half the set): no undo by count
+        cs4 = tool("begin_changes", {"name": "LiveTest outside"})["change_set"]
+        tool("write_notes", {"track": Y, "start": 3, "notes": [{"pitch": 64, "length": 1}]})
+        tool("end_changes")
+        tool("undo", {"steps": 1})
+        tool("undo", {"steps": 1, "redo": True})
+        tool("write_notes", {"track": Y, "start": 5, "notes": [{"pitch": 65, "length": 1}]}, client=other)
+        tool("undo", {"steps": 2})  # takes the other client's note back: the content is no longer what cs4 left
+        p4 = tool("revert_changes", {"change_set": cs4})
+        report(not any(p.get("action", "").startswith("undo") and p["status"] == "will do" for p in p4["plan"]),
+               "revert: no undo after the project changed outside the record", json.dumps(p4["plan"])[:300])
+        tool("revert_changes", {"change_set": cs4, "confirm": True})
+        pitches = sorted(n["pitch"] for p in tool("get_notes", {"track": Y})["parts"] for n in p["notes"])
+        report(64 not in pitches and 60 in pitches, "revert deletes just the set's notes", json.dumps(pitches))
+        tid = next(t["id"] for t in tool("project_overview")["tracks"] if t["name"] == Y)
+        tool("update_track", {"track": tid, "delete": True})
+        created.remove(y)
+    step("change_sets", change_sets)
 
     def plugins():
         fx = tool("list_plugins", {"track": A})

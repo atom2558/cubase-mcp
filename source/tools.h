@@ -32,6 +32,9 @@ struct CallContext
 /** ctx may be null. A cancelled call returns isError with "cancelled" (renders stop as soon as Cubase allows). */
 Result call (const std::string& name, const nlohmann::json& args, CallContext* ctx = nullptr);
 
+/** Names the client of the calls on this thread (for change sets and the activity history). */
+void setClient (const std::string& name);
+
 /** Server instructions returned by initialize. */
 const char* instructions ();
 

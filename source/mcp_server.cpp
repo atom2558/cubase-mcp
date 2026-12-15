@@ -47,6 +47,19 @@ static int gPort = kDefaultPort;
 // the client closing that stream (2026-07-28) or from notifications/cancelled (earlier revisions).
 //------------------------------------------------------------------------
 static thread_local Tools::CallContext* tCallCtx = nullptr;
+
+// Who is calling: the clientInfo name of the last initialize from the same User-Agent (the protocol before
+// 2026-07-28 has no sessions), or clientInfo in _meta, or the User-Agent itself. Change sets are kept per client.
+static std::mutex gClientsMutex;
+static std::map<std::string, std::string> gClientNames; // user agent -> "name version"
+static thread_local std::string tUserAgent;
+
+static std::string clientLabel (const json& clientInfo)
+{
+	std::string n = clientInfo.value ("name", "");
+	std::string v = clientInfo.value ("version", "");
+	return v.empty () ? n : n + " " + v;
+}
 static std::mutex gCallsMutex;
 static std::map<std::string, Tools::CallContext*> gLegacyCalls; // JSON-RPC id -> running call (handshake revisions)
 
@@ -150,6 +163,12 @@ static json handleMessage (const json& msg)
 		std::string asked = params.value ("protocolVersion", "");
 		auto client = params.value ("clientInfo", json::object ());
 		log ("initialize from %s %s, protocol %s", client.value ("name", "?").c_str (), client.value ("version", "").c_str (), asked.c_str ());
+		if (client.is_object () && client.contains ("name"))
+		{
+			std::lock_guard<std::mutex> l (gClientsMutex);
+			gClientNames[tUserAgent] = clientLabel (client);
+			Tools::setClient (clientLabel (client));
+		}
 		return rpcResult (id, {{"protocolVersion", supportedVersion (asked) ? asked : kProtocolVersions[0]},
 		                       {"capabilities", {{"tools", {{"listChanged", false}}}}},
 		                       {"serverInfo", serverInfo ()},
@@ -498,6 +517,21 @@ static void handleConnection (int fd)
 	else
 	{
 		auto msg = json::parse (req.body, nullptr, false);
+		tUserAgent = req.header ("user-agent");
+		{
+			std::string label;
+			if (msg.is_object () && msg.contains ("params") && msg["params"].is_object () && msg["params"].contains ("_meta") &&
+			    msg["params"]["_meta"].is_object () && msg["params"]["_meta"].contains ("io.modelcontextprotocol/clientInfo") &&
+			    msg["params"]["_meta"]["io.modelcontextprotocol/clientInfo"].is_object ())
+				label = clientLabel (msg["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]);
+			if (label.empty ())
+			{
+				std::lock_guard<std::mutex> l (gClientsMutex);
+				auto it = gClientNames.find (tUserAgent);
+				label = it != gClientNames.end () ? it->second : (tUserAgent.empty () ? "unknown client" : tUserAgent);
+			}
+			Tools::setClient (label);
+		}
 		std::string headerVersion = req.header ("mcp-protocol-version");
 		std::string metaVersion;
 		if (msg.is_object () && msg.contains ("params") && msg["params"].is_object () && msg["params"].contains ("_meta") &&

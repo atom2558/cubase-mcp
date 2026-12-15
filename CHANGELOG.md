@@ -41,6 +41,15 @@ First official release.
 - `project_summary`: a bounded, deterministic summary of a large project (about a seventh of `project_overview` for
   60 tracks) with sections, tempo and meter changes, the key when the project has a key track (otherwise marked
   unknown, never guessed), tracks with content, selection and the active section.
+- Change sets: `begin_changes` / `end_changes` name a group of changes, `list_changes` shows them per client with
+  recovery kind and real undo counts (in memory, last 100 sets), `revert_changes` plans and then takes a set back:
+  restores where the value is still what the set left (a value changed since is a conflict and stays), Cubase undo
+  only when the project's content is exactly as the set left it and no later undo steps exist, otherwise deleting
+  only the notes (found by id, or by content after undo/redo renumbered them), parts and tracks the set created. A
+  set from another project is refused.
+- Access modes in `~/Library/Application Support/cubase-mcp/access.json`: paused, observe, assist, full, per client
+  (by name prefix), with consent for `run_command`, recording and `discard` in assist; a global pause that also
+  cancels a running render. Enforced in the extension for HTTP and stdio; `cubase_status` reports the mode.
 - `analyze_harmony`: chords per bar (or half bar, beat) estimated from the notes, with inversions, confidence and
   alternatives (C6 / Am7/C), and the key with candidates, ambiguity (relative keys) and modulations. Drum tracks
   are left out; too little material is reported as insufficient evidence. The chord and key signature tracks are

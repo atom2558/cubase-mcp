@@ -16,6 +16,13 @@ Changes appear in Cubase's editors immediately. Every result of a change says ho
 | Replacing or removing a plug-in, a strip module or an instrument | Its settings are lost for good: refused unless the call says `discard: true` |
 | `run_command` | Depends on the Cubase command: reported as unknown |
 
+Changes are grouped into change sets: `begin_changes` / `end_changes` give a request like "make the chorus
+punchier" a name, and every call outside a named set is a set of its own. `list_changes` shows what was changed,
+by which client, with what recovery. `revert_changes` takes a set back without taking your own work with it: it
+shows a plan first, restores mixer values only where nobody changed them since, uses Cubase's undo only when
+nothing else happened after the set (it compares the project's content, never undoes a guessed number of steps),
+and otherwise deletes just the notes, parts and tracks the set created.
+
 cubase-mcp is a VST3 plug-in that Cubase loads as an extension. It drives Cubase's own internal project and
 edit interfaces, worked out by reverse engineering ([docs/internals.md](docs/internals.md)). It does not script
 the UI, needs no MIDI Remote scripts and opens no dialogs.
@@ -64,6 +71,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `locators`, `transport` | Locators; play/stop/record/cycle; read and move the project cursor |
 | `get_chords_and_keys` | Chord track and key signature events |
 | `undo` | Undo or redo edit steps |
+| `begin_changes`, `end_changes`, `list_changes`, `revert_changes` | Name a group of changes, see what was changed by whom, take a group back while keeping later edits |
 | `run_command`, `list_commands` | Any Cubase command from the Key Commands catalogue (quantize, split, …) |
 
 Full reference with all parameters: [docs/tools.md](docs/tools.md).
@@ -198,8 +206,31 @@ Cubase internals and the reverse-engineering tools: [docs/internals.md](docs/int
 ## Security
 
 The server listens on 127.0.0.1 only and rejects requests from web pages (DNS-rebinding protection). It has no
-authentication: any local process can edit the open project. The debug tools that can call arbitrary code in
-Cubase are off by default ([docs/internals.md](docs/internals.md#8-debug-tools)).
+authentication: any local process can reach it. What a client may do is your decision, in
+`~/Library/Application Support/cubase-mcp/access.json` (no tool writes this file, so a client cannot give itself
+more rights; changes apply to the next call without a restart):
+
+```json
+{
+  "paused": false,
+  "default": "assist",
+  "clients": {"claude-code": "full", "some-experiment": "observe", "old-script": "paused"},
+  "allow": ["run_command"]
+}
+```
+
+| Mode | The client may |
+|---|---|
+| `paused` | nothing but `cubase_status` and `diagnostics` (a revoked client) |
+| `observe` | read, render and analyze; no changes |
+| `assist` | changes that can be taken back (undo or restore); `run_command`, recording and `discard: true` only if listed in `allow` |
+| `full` | everything (the default without the file, as before 1.0) |
+
+Clients are matched by the start of their name (from `initialize` `clientInfo`, otherwise the HTTP User-Agent),
+the longest match wins. `"paused": true` stops every client and cancels a render that is running (Cubase removes
+the partial file). A file that is not valid JSON lets clients only read. `cubase_status` shows each client its
+mode; `CUBASE_MCP_ACCESS=observe` (etc.) sets the default for headless setups. The debug tools that can call
+arbitrary code in Cubase are off by default ([docs/internals.md](docs/internals.md#8-debug-tools)).
 
 ## License
 

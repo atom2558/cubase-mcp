@@ -4,7 +4,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 
 ## Server instructions
 
-> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_summary (project_overview in small projects) -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. When the user says "this", "these notes" or "here", read get_selection and pass the ids it returns. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true.
+> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_summary (project_overview in small projects) -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. When the user says "this", "these notes" or "here", read get_selection and pass the ids it returns. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true. For a request with several edits, call begin_changes with the user's words first and end_changes after; revert_changes takes the whole set back and keeps what the user did since. A refusal that names the access mode is the user's decision: tell them, do not work around it.
 
 ## Conventions
 
@@ -28,6 +28,10 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`analyze_harmony`](#analyze_harmony) | Chords and key from the notes | read-only, idempotent |
 | [`analyze_timing`](#analyze_timing) | Timing and velocity of a passage | read-only, idempotent |
 | [`transfer_groove`](#transfer_groove) | Make notes follow another track's groove |  |
+| [`begin_changes`](#begin_changes) | Start a named change set | idempotent |
+| [`end_changes`](#end_changes) | Finish the change set | idempotent |
+| [`list_changes`](#list_changes) | What was changed | read-only, idempotent |
+| [`revert_changes`](#revert_changes) | Take a change set back | destructive |
 | [`get_selection`](#get_selection) | What is selected in Cubase | read-only, idempotent |
 | [`get_controllers`](#get_controllers) | Read MIDI controllers | read-only, idempotent |
 | [`write_controllers`](#write_controllers) | Write MIDI controllers | destructive |
@@ -226,6 +230,46 @@ Move the notes of a MIDI track (or only the given note ids, or [from, to)) towar
 | `to` | number or string |  | Position (format: see instructions) |
 | `track` | string or integer | yes | Track id, index or name |
 | `velocity` | boolean |  | Also follow the source's accents (default false) |
+
+## begin_changes
+
+**Start a named change set**
+
+Group the following changes under one name, e.g. "Punchier chorus", so they can be listed and taken back together (revert_changes). Every change by this client goes into it until end_changes; a call outside a named set is a change set of its own. Opening a new set finishes the open one.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | What the changes are for, in the user's words |
+
+## end_changes
+
+**Finish the change set**
+
+Finish the open change set of this client and summarize it: each change with its recovery kind and undo steps, failures included.
+
+No parameters.
+
+## list_changes
+
+**What was changed**
+
+The recent change sets, newest first: name, client, status (open, finished, reverted, partly reverted, closed when another project was opened), each change in a short line with its recovery kind and the undo steps it recorded, failures. change_set: all details of one set (arguments, recovery). Kept in memory until Cubase quits (last 100 sets). Changes nothing.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `change_set` | string |  | Id of one change set for its details |
+| `limit` | integer |  | Number of sets (default 10) |
+
+## revert_changes
+
+**Take a change set back**
+
+Take back a change set while keeping what the user did since. First call without confirm: a plan, per change: restore (mixer, sends, EQ, plug-in values: only where the value is still what the set left; a value the user changed since is a conflict and stays), undo (only if nothing else changed since: the project's content is compared with how the set left it, and later cubase-mcp undo steps block it; never a guessed number of steps), or, when the undo history has other edits on top, deleting just the notes, parts and tracks the set created. Discarded plug-in settings cannot come back. confirm: true applies the plan and reports what was done, refused or skipped.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `change_set` | string | yes | Id from begin_changes, a change result or list_changes |
+| `confirm` | boolean |  | Apply the plan (default false: only show it) |
 
 ## get_selection
 
