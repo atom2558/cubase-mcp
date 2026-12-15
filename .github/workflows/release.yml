@@ -1,7 +1,9 @@
 name: Release
 
 # Push a tag vX.Y.Z (the version in CMakeLists.txt) to build, sign, notarize and publish a release.
-# Signing and notarization use these repository secrets when they are set (otherwise ad-hoc signed):
+# Signing and notarization use these repository secrets. With them the release is signed, notarized (a failed
+# notarization stops the release), published and listed in the MCP Registry. Without them it is published ad-hoc
+# signed as a prerelease and not listed in the registry.
 #   MACOS_CERTIFICATE_P12        base64 of a .p12 with "Developer ID Application" (and optionally
 #                                "Developer ID Installer") certificate and private key
 #   MACOS_CERTIFICATE_PASSWORD   password of the .p12
@@ -21,6 +23,7 @@ jobs:
       contents: write # create the GitHub release
     outputs:
       version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.certs.outputs.signed }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -40,15 +43,10 @@ jobs:
           cmake --build build --config Release -j 4
 
       - name: Tests (test host, no Cubase)
-        run: |
-          build/bin/Release/cubase-mcp-abi-test
-          build/bin/Release/cubase-mcp-testhost 7799 > testhost.log 2>&1 &
-          sleep 1
-          python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
-          python3 tests/audio_test.py http://127.0.0.1:7799/mcp
-          python3 tests/stdio_test.py build/bin/Release/cubase-mcp-stdio 7799
+        run: scripts/ci_tests.sh build test-results
 
       - name: Import signing certificates
+        id: certs
         env:
           P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -56,7 +54,8 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
         run: |
-          if [ -z "$P12" ]; then echo "No signing certificate: ad-hoc signed release"; exit 0; fi
+          if [ -z "$P12" ]; then echo "No signing certificate: ad-hoc signed prerelease"; echo "signed=0" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [ -n "$NOTARY_KEY_P8" ] || { echo "MACOS_CERTIFICATE_P12 is set but NOTARY_KEY_P8 is not"; exit 1; }
           kc="$RUNNER_TEMP/signing.keychain-db"; kcpw="$(uuidgen)"
           security create-keychain -p "$kcpw" "$kc"
           security set-keychain-settings -lut 21600 "$kc"
@@ -74,9 +73,14 @@ jobs:
             echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
             { echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8"; echo "NOTARY_KEY_ID=$NOTARY_KEY_ID"; echo "NOTARY_ISSUER=$NOTARY_ISSUER"; } >> "$GITHUB_ENV"
           fi
+          echo "REQUIRE_NOTARIZATION=1" >> "$GITHUB_ENV"
+          echo "signed=1" >> "$GITHUB_OUTPUT"
 
       - name: Package
         run: scripts/package_release.sh build
+
+      - name: Verify release files
+        run: scripts/verify_release.sh dist $([ "${{ steps.certs.outputs.signed }}" = 1 ] && echo --signed)
 
       - name: Installer test (throwaway home folder)
         run: |
@@ -94,8 +98,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          prerelease=""
+          if [ "${{ steps.certs.outputs.signed }}" != 1 ]; then
+            prerelease="--prerelease"
+            printf '\n> This release is not notarized. Install it with `install.sh`; macOS blocks a browser-downloaded copy.\n' >> notes.md
+          fi
           gh release create "$GITHUB_REF_NAME" --title "Cubase MCP ${{ steps.version.outputs.version }}" \
-            --notes-file notes.md --verify-tag \
+            --notes-file notes.md --verify-tag $prerelease \
             dist/CubaseMCP-macos-arm64.zip dist/cubase-mcp.mcpb dist/install.sh dist/server.json dist/SHA256SUMS \
             $(ls dist/CubaseMCP-macos-arm64.pkg 2>/dev/null)
 
@@ -104,10 +113,18 @@ jobs:
           name: server-json
           path: dist/server.json
 
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results/
+
   mcp-registry:
     # Lists the release in the official MCP Registry (registry.modelcontextprotocol.io), authenticated with this
     # repository's GitHub OIDC token: the name io.github.johannhartmann/* belongs to this GitHub account.
+    # Only signed and notarized releases are listed.
     needs: release
+    if: needs.release.outputs.signed == '1'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -118,6 +135,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: server-json
+
+      - name: Check the published bundle against server.json
+        run: |
+          url="$(jq -r '.packages[0].identifier' server.json)"; want="$(jq -r '.packages[0].fileSha256' server.json)"
+          curl --fail --location --silent --show-error --output bundle.mcpb "$url"
+          got="$(sha256sum bundle.mcpb | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "published $url has sha256 $got, server.json says $want"; exit 1; }
+          echo "$url matches server.json"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2

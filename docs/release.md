@@ -24,10 +24,24 @@ version tag. Every push to `main` runs the same build, the tests that need no Cu
    git push origin main vx.y.z
    ```
 
-The workflow checks that the tag matches the version and that the changelog has the section, builds, runs the tests,
-packages (`scripts/package_release.sh`), creates the GitHub release with the files, and then lists the version in
-the [MCP Registry](https://registry.modelcontextprotocol.io) (job `mcp-registry`, authenticated by the
-repository's GitHub OIDC token, no secret needed).
+The workflow checks that the tag matches the version and that the changelog has the section (a mismatch stops it
+before anything is published), builds, runs the tests (`scripts/ci_tests.sh`), packages
+(`scripts/package_release.sh`), checks the files (`scripts/verify_release.sh`: checksums, zip contents, signatures,
+versions of bundle, bridge, `.mcpb` and `server.json`, the `.mcpb` checksum in `server.json`) and creates the GitHub
+release.
+
+- **With the signing secrets** (below) the files are signed and notarized; a rejected notarization stops the
+  release. After the GitHub release exists, the job `mcp-registry` downloads the published `.mcpb`, compares it
+  with the checksum in `server.json` and lists the version in the [MCP Registry](https://registry.modelcontextprotocol.io)
+  (authenticated by the repository's GitHub OIDC token, no secret needed).
+- **Without them** the release is published ad-hoc signed as a **prerelease** (`releases/latest` keeps pointing at
+  the last signed release) and is not listed in the registry.
+
+Every CI run and release keeps the test logs as the artifact `test-results`. The tests that need Cubase are not
+part of CI; see [CONTRIBUTING.md](../CONTRIBUTING.md#tests-that-need-cubase).
+
+To check packaged files locally: `scripts/package_release.sh && scripts/verify_release.sh` (add `--signed` for a
+signed build).
 
 ## Release files
 
@@ -66,7 +80,8 @@ With an Apple Developer account:
    | `NOTARY_ISSUER` | the issuer id (UUID above the key list) |
 
 From then on the release workflow signs the bridge and the extension with the hardened runtime, notarizes them,
-staples the ticket to the extension, and builds, signs and notarizes the `.pkg`.
+staples the ticket to the extension, and builds, signs and notarizes the `.pkg` (`REQUIRE_NOTARIZATION=1`: a
+missing certificate or a notarization Apple does not accept fails the release).
 
 To sign locally instead, with the certificates in the login keychain:
 

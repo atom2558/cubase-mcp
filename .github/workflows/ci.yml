@@ -23,19 +23,14 @@ jobs:
       - name: Build
         run: cmake --build build --config Release -j 4
 
-      - name: ABI resolver test
-        run: build/bin/Release/cubase-mcp-abi-test
-
       - name: Protocol, audio and stdio bridge tests (test host, no Cubase)
-        run: |
-          build/bin/Release/cubase-mcp-testhost 7799 > testhost.log 2>&1 &
-          sleep 1
-          python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
-          python3 tests/audio_test.py http://127.0.0.1:7799/mcp
-          python3 tests/stdio_test.py build/bin/Release/cubase-mcp-stdio 7799
+        run: scripts/ci_tests.sh build test-results
 
       - name: Package (ad-hoc signed)
         run: scripts/package_release.sh build
+
+      - name: Verify release files
+        run: scripts/verify_release.sh dist | tee -a test-results/verify_release.log
 
       - name: Installer test (throwaway home folder)
         run: |
@@ -45,6 +40,13 @@ jobs:
           "$home/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio" --version
           HOME="$home" bash dist/install.sh --uninstall
           test ! -e "$home/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3"
+      # The tests that need Cubase (tests/live_test.py, tests/agent_eval.py) run on a Mac with Cubase; see CONTRIBUTING.md.
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results/
 
       - uses: actions/upload-artifact@v4
         with:

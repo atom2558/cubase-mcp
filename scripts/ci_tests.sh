@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Johann-Peter Hartmann
+#
+# Runs every test that needs no Cubase against a build and writes one log per suite:
+#   scripts/ci_tests.sh [build-dir] [results-dir] [port]
+# ABI resolver, then protocol, audio and stdio bridge tests against the test host.
+set -uo pipefail
+BUILD="${1:-build}"; OUT="${2:-test-results}"; PORT="${3:-7799}"
+BIN="$BUILD/bin/Release"
+mkdir -p "$OUT"
+FAILED=()
+run() { # run name command...
+    local name="$1"; shift
+    echo "== $name"
+    if "$@" 2>&1 | tee "$OUT/$name.log"; then :; else FAILED+=("$name"); fi
+}
+run abi_test "$BIN/cubase-mcp-abi-test"
+"$BIN/cubase-mcp-testhost" "$PORT" >"$OUT/testhost.log" 2>&1 &
+HOST=$!
+trap 'kill $HOST 2>/dev/null' EXIT
+for _ in $(seq 50); do nc -z 127.0.0.1 "$PORT" 2>/dev/null && break; sleep 0.1; done
+sleep 0.2
+kill -0 $HOST 2>/dev/null || { echo "test host did not start:"; cat "$OUT/testhost.log"; exit 1; }
+run protocol_test python3 tests/protocol_test.py "http://127.0.0.1:$PORT/mcp"
+run audio_test python3 tests/audio_test.py "http://127.0.0.1:$PORT/mcp"
+run stdio_test python3 tests/stdio_test.py "$BIN/cubase-mcp-stdio" "$PORT"
+echo
+if [ ${#FAILED[@]} -eq 0 ]; then echo "all suites passed"; else echo "failed: ${FAILED[*]}"; exit 1; fi

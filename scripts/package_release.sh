@@ -20,6 +20,8 @@
 #     NOTARY_PROFILE                                   keychain profile (xcrun notarytool store-credentials)
 #     NOTARY_KEY_PATH + NOTARY_KEY_ID + NOTARY_ISSUER  App Store Connect API key (.p8)
 #     APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD    Apple ID with an app-specific password
+#   REQUIRE_NOTARIZATION=1   fail unless everything is signed and notarized (set by the release workflow when it
+#                            has a certificate): a failed or missing notarization never yields a public release
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,6 +38,14 @@ PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 
 [ "$PLIST_VERSION" = "$VERSION" ] || { echo "bundle version $PLIST_VERSION != $VERSION (rebuild)" >&2; exit 1; }
 [ "$("$BRIDGE" --version)" = "$VERSION" ] || { echo "bridge version != $VERSION (rebuild)" >&2; exit 1; }
 
+have_notary() { [ -n "${NOTARY_PROFILE:-}${NOTARY_KEY_PATH:-}${APPLE_ID:-}" ]; }
+die() { echo "error: $*" >&2; exit 1; }
+if [ "${REQUIRE_NOTARIZATION:-0}" = 1 ]; then
+    [ -n "${CODESIGN_IDENTITY:-}" ] || die "REQUIRE_NOTARIZATION: CODESIGN_IDENTITY not set"
+    [ -n "${INSTALLER_IDENTITY:-}" ] || die "REQUIRE_NOTARIZATION: INSTALLER_IDENTITY not set"
+    have_notary || die "REQUIRE_NOTARIZATION: no notarization credentials"
+fi
+
 echo "Packaging Cubase MCP $VERSION"
 rm -rf "$DIST"
 mkdir -p "$DIST"
@@ -46,8 +56,8 @@ ditto "$VST3" "$STAGE/zip/CubaseMCP.vst3"
 ditto "$BRIDGE" "$STAGE/zip/cubase-mcp-stdio"
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/zip/"
 
-notarize() { # notarize one file (zip or pkg) and wait for the verdict
-    local file="$1" auth=()
+notarize() { # notarize one file (zip or pkg) and wait for the verdict; fails unless Apple accepts it
+    local file="$1" auth=() out id
     if [ -n "${NOTARY_PROFILE:-}" ]; then
         auth=(--keychain-profile "$NOTARY_PROFILE")
     elif [ -n "${NOTARY_KEY_PATH:-}" ]; then
@@ -58,7 +68,13 @@ notarize() { # notarize one file (zip or pkg) and wait for the verdict
         return 1
     fi
     echo "Notarizing $(basename "$file") ..."
-    xcrun notarytool submit "$file" "${auth[@]}" --wait --timeout 30m
+    out="$(xcrun notarytool submit "$file" "${auth[@]}" --wait --timeout 30m --output-format json)" || true
+    echo "$out"
+    if ! echo "$out" | grep -q '"status" *: *"Accepted"'; then
+        id="$(echo "$out" | sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' | head -1)"
+        [ -n "$id" ] && xcrun notarytool log "$id" "${auth[@]}" || true
+        die "notarization of $(basename "$file") was not accepted"
+    fi
 }
 
 NOTARIZED=0
@@ -70,8 +86,11 @@ if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     codesign --verify --strict --verbose=2 "$STAGE/zip/cubase-mcp-stdio"
     ditto -c -k --norsrc --noextattr --keepParent "$STAGE/zip/CubaseMCP.vst3" "$STAGE/notarize.zip"
     ditto -c -k --norsrc --noextattr "$STAGE/zip/cubase-mcp-stdio" "$STAGE/notarize-bridge.zip"
-    if notarize "$STAGE/notarize.zip" && notarize "$STAGE/notarize-bridge.zip"; then
+    if have_notary; then
+        notarize "$STAGE/notarize.zip"
+        notarize "$STAGE/notarize-bridge.zip"
         xcrun stapler staple "$STAGE/zip/CubaseMCP.vst3" # bare executables cannot be stapled; Gatekeeper asks online
+        xcrun stapler validate "$STAGE/zip/CubaseMCP.vst3"
         NOTARIZED=1
     else
         echo "Not notarized (no notarization credentials set)"
@@ -98,8 +117,10 @@ if [ -n "${INSTALLER_IDENTITY:-}" ]; then
     ditto "$STAGE/zip/cubase-mcp-stdio" "$STAGE/pkgroot/Library/Application Support/cubase-mcp/bin/cubase-mcp-stdio"
     pkgbuild --root "$STAGE/pkgroot" --identifier io.github.johannhartmann.cubase-mcp --version "$VERSION" \
         --install-location / --sign "$INSTALLER_IDENTITY" --timestamp "$DIST/CubaseMCP-macos-arm64.pkg"
-    if [ "$NOTARIZED" = 1 ] && notarize "$DIST/CubaseMCP-macos-arm64.pkg"; then
+    if [ "$NOTARIZED" = 1 ]; then
+        notarize "$DIST/CubaseMCP-macos-arm64.pkg"
         xcrun stapler staple "$DIST/CubaseMCP-macos-arm64.pkg"
+        xcrun stapler validate "$DIST/CubaseMCP-macos-arm64.pkg"
     fi
 fi
 

@@ -1,0 +1,116 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Johann-Peter Hartmann
+#
+# Checks the release files in dist/ before they are published:
+#   checksums, zip contents, code signatures, versions (bundle, bridge, .mcpb manifest, server.json),
+#   the .mcpb entry point and the checksum server.json gives for the .mcpb.
+#
+#   scripts/verify_release.sh [dist-dir] [--signed]
+#
+# --signed also requires Developer ID signatures, a stapled notarization ticket on the extension, a Gatekeeper
+# assessment that accepts it, and a signed, notarized .pkg. Exits non-zero on the first failed check.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DIST="$ROOT/dist"
+SIGNED=0
+for a in "$@"; do
+    case "$a" in
+    --signed) SIGNED=1 ;;
+    *) DIST="$a" ;;
+    esac
+done
+VERSION="$(sed -n 's/^project(CubaseMCP VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt")"
+FAILS=0
+ok() { echo "ok    $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
+check() { # check "label" command...
+    local label="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "$label"; else fail "$label"; fi
+}
+
+echo "Verifying $DIST for version $VERSION"
+for f in CubaseMCP-macos-arm64.zip cubase-mcp.mcpb install.sh server.json SHA256SUMS; do
+    check "$f present" test -s "$DIST/$f"
+done
+[ "$FAILS" = 0 ] || exit 1
+
+(cd "$DIST" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) && ok "SHA256SUMS match" || fail "SHA256SUMS match"
+for f in CubaseMCP-macos-arm64.zip cubase-mcp.mcpb install.sh; do
+    check "SHA256SUMS lists $f" grep -q " $f\$" "$DIST/SHA256SUMS"
+done
+check "install.sh is valid bash" bash -n "$DIST/install.sh"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# zip
+mkdir "$WORK/zip"
+ditto -x -k "$DIST/CubaseMCP-macos-arm64.zip" "$WORK/zip"
+VST3="$WORK/zip/CubaseMCP.vst3"
+BRIDGE="$WORK/zip/cubase-mcp-stdio"
+check "zip: extension binary" test -f "$VST3/Contents/MacOS/CubaseMCP"
+check "zip: bridge executable" test -x "$BRIDGE"
+check "zip: LICENSE and NOTICE" test -f "$WORK/zip/LICENSE" -a -f "$WORK/zip/NOTICE"
+check "zip: no __MACOSX entries" bash -c "! unzip -l '$DIST/CubaseMCP-macos-arm64.zip' | grep -q __MACOSX"
+check "extension is arm64" bash -c "lipo -archs '$VST3/Contents/MacOS/CubaseMCP' | grep -qw arm64"
+check "bridge is arm64" bash -c "lipo -archs '$BRIDGE' | grep -qw arm64"
+PLIST="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$VST3/Contents/Info.plist" 2>/dev/null || true)"
+[ "$PLIST" = "$VERSION" ] && ok "bundle version $PLIST" || fail "bundle version '$PLIST' != $VERSION"
+BV="$("$BRIDGE" --version 2>/dev/null || true)"
+[ "$BV" = "$VERSION" ] && ok "bridge version $BV" || fail "bridge version '$BV' != $VERSION"
+check "extension signature valid" codesign --verify --deep --strict "$VST3"
+check "bridge signature valid" codesign --verify --strict "$BRIDGE"
+
+# .mcpb
+mkdir "$WORK/mcpb"
+unzip -q "$DIST/cubase-mcp.mcpb" -d "$WORK/mcpb"
+python3 - "$WORK/mcpb" "$VERSION" <<'EOF' && ok "mcpb manifest (version, entry point, command, port)" || fail "mcpb manifest"
+import json, os, sys
+d, v = sys.argv[1], sys.argv[2]
+m = json.load(open(os.path.join(d, "manifest.json")))
+assert m["version"] == v, ("version", m["version"])
+assert m["manifest_version"] == "0.3"
+s = m["server"]
+assert s["type"] == "binary"
+entry = os.path.join(d, s["entry_point"])
+assert os.path.isfile(entry) and os.access(entry, os.X_OK), entry
+assert s["mcp_config"]["command"] == "${__dirname}/" + s["entry_point"]
+assert "port" in m.get("user_config", {})
+EOF
+MB="$("$WORK/mcpb/server/cubase-mcp-stdio" --version 2>/dev/null || true)"
+[ "$MB" = "$VERSION" ] && ok "mcpb bridge version $MB" || fail "mcpb bridge version '$MB' != $VERSION"
+check "mcpb bridge identical to zip bridge" cmp "$BRIDGE" "$WORK/mcpb/server/cubase-mcp-stdio"
+
+# server.json
+MCPB_SHA="$(shasum -a 256 "$DIST/cubase-mcp.mcpb" | awk '{print $1}')"
+python3 - "$DIST/server.json" "$VERSION" "$MCPB_SHA" <<'EOF' && ok "server.json (name, version, mcpb URL and checksum)" || fail "server.json"
+import json, sys
+s = json.load(open(sys.argv[1])); v, sha = sys.argv[2], sys.argv[3]
+assert s["name"] == "io.github.johannhartmann/cubase-mcp"
+assert s["version"] == v
+assert len(s["description"]) <= 100
+assert "@" not in json.dumps(s), "unreplaced placeholder"
+(p,) = s["packages"]
+assert p["registryType"] == "mcpb" and p["transport"]["type"] == "stdio"
+assert p["version"] == v
+assert p["identifier"] == f"https://github.com/johannhartmann/cubase-mcp/releases/download/v{v}/cubase-mcp.mcpb", p["identifier"]
+assert p["fileSha256"] == sha, "fileSha256 does not match cubase-mcp.mcpb"
+EOF
+
+if [ "$SIGNED" = 1 ]; then
+    check "extension: Developer ID signature" bash -c "codesign -dvv '$VST3' 2>&1 | grep -q 'Authority=Developer ID Application'"
+    check "bridge: Developer ID signature" bash -c "codesign -dvv '$BRIDGE' 2>&1 | grep -q 'Authority=Developer ID Application'"
+    check "extension: hardened runtime" bash -c "codesign -dvv '$VST3' 2>&1 | grep -q 'flags=.*runtime'"
+    check "extension: notarization ticket stapled" xcrun stapler validate "$VST3"
+    check "extension: Gatekeeper accepts it" spctl --assess --type install -v "$VST3"
+    PKG="$DIST/CubaseMCP-macos-arm64.pkg"
+    check "pkg present" test -s "$PKG"
+    check "pkg: Developer ID Installer signature" bash -c "pkgutil --check-signature '$PKG' | grep -q 'Developer ID Installer'"
+    check "pkg: notarization ticket stapled" xcrun stapler validate "$PKG"
+    check "pkg: Gatekeeper accepts it" spctl --assess --type install -v "$PKG"
+fi
+
+echo
+if [ "$FAILS" = 0 ]; then echo "release files OK"; else echo "$FAILS check(s) failed"; exit 1; fi
