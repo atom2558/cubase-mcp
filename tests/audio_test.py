@@ -164,5 +164,57 @@ try:
 except RuntimeError as e:
     check_true("missing file is an error", "cannot open" in str(e), str(e))
 
+# --- compare_reference (issue #18): known gain and EQ differences ---------------------------------
+def compare_ref(**args):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "compare_reference", "arguments": args}}
+    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    r = json.load(urllib.request.urlopen(req, timeout=120))["result"]
+    if r.get("isError"):
+        raise RuntimeError(r["content"][0]["text"])
+    return r["structuredContent"]
+
+
+def tones(levels, seconds=6, rate=48000):
+    """sum of sines: {freq: dBFS}"""
+    parts = [sine(f, d, seconds, rate, phase=0.3 * k) for k, (f, d) in enumerate(levels.items())]
+    return [sum(v) for v in zip(*parts)]
+
+
+def band_diff(r, name):
+    return next((b["difference_db"] for b in r["level_matched"]["tonal_balance"]["bands"] if b["band"] == name), None)
+
+
+base = {40: -24, 100: -20, 400: -22, 1000: -22, 3000: -26, 5000: -28, 10000: -32}  # every band has its own tone
+mixf = write("ref-mix.wav", [tones(base)] * 2)
+quiet = write("ref-quiet.wav", [tones({f: d - 6 for f, d in base.items()})] * 2)
+r = compare_ref(file=mixf, reference=quiet)
+check("reference 6 dB quieter: loudness difference", r["raw"]["loudness_lu"], 6.0, 0.2)
+check("gain only: no tonal difference in the bass", band_diff(r, "bass"), 0.0, 0.2)
+check("gain only: no tonal difference in the mids", band_diff(r, "mid"), 0.0, 0.2)
+check_true("gain only: no band singled out", "largest" not in r["level_matched"]["tonal_balance"])
+check("gain only: crest factor equal", r["level_matched"]["dynamics"]["crest_db"]["difference"], 0.0, 0.2)
+boosted = write("ref-bass.wav", [tones({**base, 100: -14})] * 2)
+r = compare_ref(file=mixf, reference=boosted)
+check("reference with 6 dB more bass: the mix has 6 dB less bass", band_diff(r, "bass"), -6.0, 0.5)
+check("... the other bands stay at 0", band_diff(r, "mid"), 0.0, 0.3)
+check_true("... and that is the largest tonal difference", r["level_matched"]["tonal_balance"].get("largest") == "bass",
+           r["level_matched"]["tonal_balance"].get("largest", ""))
+r441 = write("ref-441.wav", [tones(base, rate=44100)] * 2, rate=44100)
+r = compare_ref(file=mixf, reference=r441)
+check("44.1 kHz reference of the same signal: same loudness", r["raw"]["loudness_lu"], 0.0, 0.2)
+check("... and the same tonal balance", band_diff(r, "bass"), 0.0, 0.3)
+check_true("... the sample rates are named in limits", any("sample rates" in x for x in r["limits"]))
+long = [v for v in [0.0] * (48000 * 4)] + tones(base, seconds=6)
+r = compare_ref(file=mixf, reference=write("ref-offset.wav", [long, long]), reference_from=4, reference_to="0:10")
+check("reference_from/to pick the excerpt", r["raw"]["loudness_lu"], 0.0, 0.2)
+z = [0.0] * 48000 * 2
+r = compare_ref(file=mixf, reference=write("ref-silent.wav", [z, z]))
+check_true("silent reference: not comparable, with the reason", r["comparable"] is False and "silent" in r["why"], r.get("why", ""))
+try:
+    compare_ref(file=mixf, reference=quiet, reference_from=60)
+    check_true("reference_from beyond the file is refused", False)
+except RuntimeError as e:
+    check_true("reference_from beyond the file is refused", "outside" in str(e), str(e)[:80])
+
 print(f"\n{failures} failure(s)")
 sys.exit(1 if failures else 0)

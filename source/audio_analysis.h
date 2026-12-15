@@ -36,6 +36,13 @@ nlohmann::json analyze (const Buffer& b, const std::vector<Segment>& timeline = 
 nlohmann::json compare (const Buffer& before, const nlohmann::json& beforeResult, const Buffer& after,
                         nlohmann::json& afterResult, const std::vector<Segment>& timeline = {});
 
+/** [from, to) seconds of a buffer (clamped to its length). */
+Buffer slice (const Buffer& b, double from, double to);
+
+/** A mix against a reference excerpt (issue #18): raw loudness and peak differences, then, with the reference
+    matched to the mix's loudness, the tonal balance per band, dynamics and stereo, and what limits the comparison. */
+nlohmann::json compareReference (const Buffer& mix, const nlohmann::json& mixResult, const Buffer& ref, const nlohmann::json& refResult);
+
 /** Equal segments for a file without musical positions: about 'count' pieces of at least 0.5 s. */
 std::vector<Segment> evenSegments (double seconds, int count = 16);
 

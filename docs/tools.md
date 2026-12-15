@@ -25,6 +25,9 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`write_notes`](#write_notes) | Write MIDI notes | destructive |
 | [`edit_notes`](#edit_notes) | Edit or delete MIDI notes | destructive |
 | [`project_summary`](#project_summary) | Short summary of the project | read-only, idempotent |
+| [`analyze_harmony`](#analyze_harmony) | Chords and key from the notes | read-only, idempotent |
+| [`analyze_timing`](#analyze_timing) | Timing and velocity of a passage | read-only, idempotent |
+| [`transfer_groove`](#transfer_groove) | Make notes follow another track's groove |  |
 | [`get_selection`](#get_selection) | What is selected in Cubase | read-only, idempotent |
 | [`get_controllers`](#get_controllers) | Read MIDI controllers | read-only, idempotent |
 | [`write_controllers`](#write_controllers) | Write MIDI controllers | destructive |
@@ -62,6 +65,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`undo`](#undo) | Undo or redo | destructive |
 | [`export_mix`](#export_mix) | Render audio to listen |  |
 | [`analyze_audio`](#analyze_audio) | Measure how it sounds |  |
+| [`compare_reference`](#compare_reference) | Compare with a reference track | idempotent |
 | [`compare_tracks`](#compare_tracks) | Compare tracks by frequency | idempotent |
 | [`locators`](#locators) | Get or set the locators | destructive, idempotent |
 | [`transport`](#transport) | Transport and play position |  |
@@ -166,6 +170,62 @@ A compact, bounded summary to start from in a large project instead of reading p
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `max_tracks` | integer |  | At most this many tracks in the list (default 40) |
+
+## analyze_harmony
+
+**Chords and key from the notes**
+
+Estimate chords and key from the MIDI notes of a passage, for projects whose chord track is empty. tracks (default: every MIDI and instrument track with notes), from/to, resolution: bar (default), half, beat or a number of beats per chord. Each chord comes with confidence 0-1, its bass (inversions such as Am/C) and alternatives that fit nearly as well (C6 / Am7/C). The key comes with candidates and ambiguous: true when e.g. C major and A minor fit almost equally; segments when it modulates (key_window_bars, default 4). Drum tracks (channel 10, short hits on drum-map pitches) are left out and listed under excluded. Windows with fewer than three pitch classes say why there is no chord; status insufficient_evidence when the passage has none at all. What the chord and key signature tracks say is returned apart under authored. Changes nothing.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `from` | number or string |  | Position (format: see instructions) |
+| `include_unpitched` | boolean |  | Also use tracks that look like drums (default false) |
+| `key_window_bars` | integer |  | Bars per window when looking for modulations (default 4) |
+| `resolution` | string or number |  | bar (default), half, beat, or beats per chord |
+| `section` | string |  | Cycle marker name: its range instead of from/to |
+| `to` | number or string |  | Position (format: see instructions) |
+| `tracks` | array of ['string', 'integer'] |  | Tracks to read (default: all with notes) |
+
+## analyze_timing
+
+**Timing and velocity of a passage**
+
+How a MIDI or audio track sits against the grid in [from, to): mean offset and spread in ms, how many notes are early, late or within 5 ms, swing (50 = straight, 66.7 = triplet), the velocity range, and the groove: per grid step of the bar the mean offset (ticks, 480 per beat, and ms), its spread, hits and mean velocity, with a confidence. Audio tracks are measured by their attacks (as quantize_audio finds them; sensitivity). notes / pitches limit it to the selected notes or e.g. the kick. Changes nothing.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `from` | number or string |  | Position (format: see instructions) |
+| `grid` | string or number |  | default "1/16" |
+| `notes` | array of string |  | Only these note ids (from get_selection or get_notes). All must still be on the track, else nothing is changed. |
+| `pitches` | array of ['integer', 'string'] |  | Only these pitches (MIDI) |
+| `section` | string |  | Cycle marker name: its range instead of from/to |
+| `sensitivity` | number |  | Audio: 0-1, default 0.5 |
+| `to` | number or string |  | Position (format: see instructions) |
+| `track` | string or integer | yes | Track id, index or name |
+
+## transfer_groove
+
+**Make notes follow another track's groove**
+
+Move the notes of a MIDI track (or only the given note ids, or [from, to)) towards the groove of a source track, e.g. the bass onto the drums: every note goes to the source hit on the same grid position, or, where the source plays nothing there, to that grid step's average offset; steps the source never plays stay as they are. strength 0-1 (default 1), velocity: also take over the source's accents. Pitch and length stay. The source is MIDI (source_pitches: e.g. only the kick) or audio (its attacks). dry_run shows the moves first. One undo step; note ids change for moved notes.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `dry_run` | boolean |  | Only show the moves (default false) |
+| `from` | number or string |  | Position (format: see instructions) |
+| `grid` | string or number |  | default "1/16" |
+| `notes` | array of string |  | Only these note ids (from get_selection or get_notes). All must still be on the track, else nothing is changed. |
+| `section` | string |  | Cycle marker name: its range instead of from/to |
+| `sensitivity` | number |  | Audio source: 0-1, default 0.5 |
+| `source` | string or integer | yes | Track id, index or name |
+| `source_from` | number or string |  | Position (format: see instructions) |
+| `source_pitches` | array of ['integer', 'string'] |  |  |
+| `source_to` | number or string |  | Position (format: see instructions) |
+| `strength` | number |  | 0-1, default 1 |
+| `to` | number or string |  | Position (format: see instructions) |
+| `track` | string or integer | yes | Track id, index or name |
+| `velocity` | boolean |  | Also follow the source's accents (default false) |
 
 ## get_selection
 
@@ -722,6 +782,23 @@ Measure a rendered section so changes can be judged by numbers: loudness (integr
 | `from` | number or string |  | Position (format: see instructions) |
 | `section` | string |  | Cycle marker name: its range instead of from/to |
 | `timeline` | `bars` \| `even` \| `none` |  | Loudness timeline per bar (default when the project range is known), in even pieces, or none |
+| `to` | number or string |  | Position (format: see instructions) |
+| `tracks` | array of ['string', 'integer'] |  | Render only these tracks (as they sound in the mix, with their effects, groups and sends), not the whole mix. Cubase solos them for the render and restores the solo buttons after |
+
+## compare_reference
+
+**Compare with a reference track**
+
+Compare a section of the mix (render of [from, to), default between the locators, or 'file') with an excerpt of a reference recording (reference: WAV or AIFF; reference_from / reference_to in seconds of that file, e.g. its chorus). raw: loudness and true-peak difference and the gain that would match them. level_matched: the tonal balance per band with the level difference taken out (matched_by_db, the median band difference: a pure gain difference shows no tonal change, an EQ on one band shows only there), dynamics (crest factor, peak to loudness, loudness range) and stereo (correlation, side to mid). limits says what the numbers cannot tell (no time alignment, short or silent excerpts, different sample rates, mono). Positive = the mix has more. Reads the files only; the project and the reference stay as they are.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `file` | string |  | Mix file to compare instead of rendering [from, to) |
+| `from` | number or string |  | Position (format: see instructions) |
+| `reference` | string | yes | Reference audio file (WAV or AIFF) |
+| `reference_from` | number or string |  | Start in the reference file: seconds, "75s" or "1:15" (default 0) |
+| `reference_to` | number or string |  | End in the reference file (default: its end) |
+| `section` | string |  | Cycle marker name: its range instead of from/to |
 | `to` | number or string |  | Position (format: see instructions) |
 | `tracks` | array of ['string', 'integer'] |  | Render only these tracks (as they sound in the mix, with their effects, groups and sends), not the whole mix. Cubase solos them for the render and restores the solo buttons after |
 

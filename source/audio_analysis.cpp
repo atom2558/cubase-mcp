@@ -789,4 +789,125 @@ std::vector<Onset> onsets (const Buffer& b, double sensitivity, double minGap)
 	return out;
 }
 
+Buffer slice (const Buffer& b, double from, double to)
+{
+	Buffer out;
+	out.sampleRate = b.sampleRate;
+	size_t n = b.frames ();
+	size_t a = (size_t)std::clamp (from * b.sampleRate, 0.0, (double)n);
+	size_t e = (size_t)std::clamp (to * b.sampleRate, (double)a, (double)n);
+	for (auto& ch : b.channels)
+		out.channels.emplace_back (ch.begin () + (long)a, ch.begin () + (long)e);
+	return out;
+}
+
+json compareReference (const Buffer& mix, const json& m, const Buffer& ref, const json& r)
+{
+	auto num = [] (const json& v) { return v.is_number () ? v.get<double> () : std::nan (""); };
+	auto r1 = [] (double x) { return std::isnan (x) ? json (nullptr) : json (std::round (x * 10.0) / 10.0); };
+	auto r2 = [] (double x) { return std::isnan (x) ? json (nullptr) : json (std::round (x * 100.0) / 100.0); };
+	json out;
+	json limits = json::array ();
+	double lm = num (m["loudness"]["integrated_lufs"]), lr = num (r["loudness"]["integrated_lufs"]);
+	if (std::isnan (lm) || std::isnan (lr))
+	{
+		out["comparable"] = false;
+		out["why"] = std::isnan (lm) ? "the mix excerpt is silent" : "the reference excerpt is silent";
+		return out;
+	}
+	out["comparable"] = true;
+	// --- raw: as they are -----------------------------------------------------------------------
+	out["raw"] = {{"mix_lufs", r1 (lm)},
+	              {"reference_lufs", r1 (lr)},
+	              {"loudness_lu", r1 (lm - lr)},
+	              {"mix_true_peak_dbtp", m["level"]["true_peak_dbtp"]},
+	              {"reference_true_peak_dbtp", r["level"]["true_peak_dbtp"]},
+	              {"true_peak_db", r1 (num (m["level"]["true_peak_dbtp"]) - num (r["level"]["true_peak_dbtp"]))},
+	              {"gain_to_match_db", r1 (lr - lm)}};
+	// --- tonal balance: band against band, after taking out the level difference. The offset is the median of
+	// the band differences: a pure gain change moves every band alike and vanishes, an EQ on one band moves only it.
+	std::map<std::string, double> lvM, lvR;
+	for (auto& x : m["spectrum"]["bands"])
+		if (x["level_db"].is_number ())
+			lvM[x["band"].get<std::string> ()] = x["level_db"].get<double> ();
+	for (auto& x : r["spectrum"]["bands"])
+		if (x["level_db"].is_number ())
+			lvR[x["band"].get<std::string> ()] = x["level_db"].get<double> ();
+	double topM = -1e9, topR = -1e9;
+	for (auto& [k, v] : lvM)
+		topM = std::max (topM, v);
+	for (auto& [k, v] : lvR)
+		topR = std::max (topR, v);
+	std::vector<std::string> names;
+	std::vector<double> raw;
+	for (auto& x : m["spectrum"]["bands"])
+	{
+		std::string name = x["band"].get<std::string> ();
+		// bands far below the rest of both files say little (noise floor, an empty top octave)
+		if (!lvM.count (name) || !lvR.count (name) || (lvM[name] < topM - 50 && lvR[name] < topR - 50))
+			continue;
+		names.push_back (name);
+		raw.push_back (lvM[name] - lvR[name]);
+	}
+	double offset = 0;
+	if (!raw.empty ())
+	{
+		auto sorted = raw;
+		std::sort (sorted.begin (), sorted.end ());
+		size_t n = sorted.size ();
+		offset = n % 2 ? sorted[n / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+	}
+	json bands = json::array ();
+	std::string most;
+	double mostAbs = 0;
+	for (size_t i = 0; i < names.size (); ++i)
+	{
+		double d = raw[i] - offset;
+		json hz;
+		for (auto& x : m["spectrum"]["bands"])
+			if (x["band"] == names[i])
+				hz = x["hz"];
+		bands.push_back ({{"band", names[i]}, {"hz", hz}, {"difference_db", r1 (d)}});
+		if (std::fabs (d) > mostAbs)
+			mostAbs = std::fabs (d), most = names[i];
+	}
+	json tonal = {{"bands", bands}, {"matched_by_db", r1 (offset)}, {"centroid_hz", {{"mix", m["spectrum"]["centroid_hz"]}, {"reference", r["spectrum"]["centroid_hz"]}}}};
+	if (!most.empty () && mostAbs >= 1.5)
+		tonal["largest"] = most;
+	out["level_matched"] = {{"tonal_balance", tonal}};
+	// --- dynamics: independent of gain by construction ------------------------------------------------
+	double plrM = num (m["level"]["true_peak_dbtp"]) - lm, plrR = num (r["level"]["true_peak_dbtp"]) - lr;
+	double stM = num (m["loudness"]["short_term_max_lufs"]) - lm, stR = num (r["loudness"]["short_term_max_lufs"]) - lr;
+	out["level_matched"]["dynamics"] = {
+	    {"crest_db", {{"mix", m["level"]["crest_db"]}, {"reference", r["level"]["crest_db"]}, {"difference", r1 (num (m["level"]["crest_db"]) - num (r["level"]["crest_db"]))}}},
+	    {"peak_to_loudness_db", {{"mix", r1 (plrM)}, {"reference", r1 (plrR)}, {"difference", r1 (plrM - plrR)}}},
+	    {"loudness_range_lu", {{"mix", m["loudness"]["range_lu"]}, {"reference", r["loudness"]["range_lu"]}, {"difference", r1 (num (m["loudness"]["range_lu"]) - num (r["loudness"]["range_lu"]))}}},
+	    {"short_term_above_integrated_lu", {{"mix", r1 (stM)}, {"reference", r1 (stR)}, {"difference", r1 (stM - stR)}}}};
+	// --- stereo -------------------------------------------------------------------------------------
+	if (m.contains ("stereo") && r.contains ("stereo"))
+		out["level_matched"]["stereo"] = {
+		    {"correlation", {{"mix", m["stereo"]["correlation"]}, {"reference", r["stereo"]["correlation"]}, {"difference", r2 (num (m["stereo"]["correlation"]) - num (r["stereo"]["correlation"]))}}},
+		    {"side_to_mid_db", {{"mix", m["stereo"]["side_to_mid_db"]}, {"reference", r["stereo"]["side_to_mid_db"]}, {"difference", r1 (num (m["stereo"]["side_to_mid_db"]) - num (r["stereo"]["side_to_mid_db"]))}}}};
+	else
+		limits.push_back ("one of the two is mono: no stereo comparison");
+	// --- what limits it ------------------------------------------------------------------------------
+	limits.push_back ("averages over each excerpt; the excerpts are not aligned in time, so they should be the same kind of section (chorus against chorus)");
+	if (mix.sampleRate != ref.sampleRate)
+		limits.push_back ("different sample rates (" + std::to_string ((int)mix.sampleRate) + " / " + std::to_string ((int)ref.sampleRate) +
+		                  " Hz): each is measured at its own rate; bands above the lower Nyquist frequency are left out");
+	for (auto [buf, what] : {std::pair<const Buffer*, const char*> {&mix, "mix"}, {&ref, "reference"}})
+	{
+		if (buf->seconds () < 3)
+			limits.push_back (std::string ("the ") + what + " excerpt is shorter than 3 s: loudness range and short-term values are not meaningful");
+		else if (buf->seconds () < 10)
+			limits.push_back (std::string ("the ") + what + " excerpt is shorter than 10 s: tonal balance follows the few notes in it");
+	}
+	if (std::fabs (mix.seconds () - ref.seconds ()) > std::max (mix.seconds (), ref.seconds ()) * 0.5)
+		limits.push_back ("the excerpts differ a lot in length");
+	if (num (r["level"]["clipped_samples"]) > 0)
+		limits.push_back ("the reference has clipped samples");
+	out["limits"] = limits;
+	return out;
+}
+
 } // namespace CubaseMcp::Audio

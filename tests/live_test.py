@@ -537,6 +537,59 @@ def main():
             created.remove(t)
     step("project_summary", summary)
 
+    def music():
+        K, D, B = PREFIX + "Keys", PREFIX + "Drums", PREFIX + "Groove"
+        for name, typ in ((K, "instrument"), (D, "midi"), (B, "midi")):
+            created.append(tool("add_track", {"type": typ, "name": name})["id"])
+        prog = [(48, 52, 55), (53, 57, 60), (55, 59, 62), (48, 52, 55), (45, 48, 52), (50, 53, 57), (52, 56, 59), (45, 48, 52)]
+        tool("write_notes", {"track": K, "start": 1, "notes": [{"pitch": p, "start": 4 * i, "length": 4} for i, c in enumerate(prog) for p in c]})
+        drums = []
+        for s16 in range(32):  # two bars of 16ths: every second one 0.04 beats late, kick and snare on the beats
+            drums.append({"pitch": 42, "start": s16 * 0.25 + (0.04 if s16 % 2 else 0), "length": 0.1, "velocity": 70 + (40 if s16 % 4 == 0 else 0)})
+            if s16 % 4 == 0:
+                drums.append({"pitch": 36 if s16 % 8 == 0 else 38, "start": s16 * 0.25, "length": 0.1, "velocity": 110})
+        tool("write_notes", {"track": D, "start": 1, "notes": drums})
+        tool("write_notes", {"track": B, "start": 1, "notes": [{"pitch": 40, "start": i * 0.5 + 0.25 * (i % 2), "length": 0.2} for i in range(16)]})
+
+        h = tool("analyze_harmony", {"tracks": [K], "to": 9})
+        names = [c["chord"] for c in h["chords"]]
+        report(names == ["C", "F", "G", "C", "Am", "Dm", "E", "Am"], "harmony: C F G C Am Dm E Am bar by bar", json.dumps(names))
+        al = tool("analyze_harmony", {"tracks": [K, D], "to": 9})  # the drums must not count
+        report([x["name"] for x in al.get("excluded", [])] == [D] and [c["chord"] for c in al["chords"]] == names,
+               "harmony: the drum track is left out as unpitched", json.dumps(al.get("excluded")))
+        report(h["key"]["known"] and h["key"].get("modulates") and h["key"]["segments"][0]["key"] == "C major"
+               and h["key"]["segments"][-1]["key"] == "A minor", "harmony: C major, then A minor (modulation)", json.dumps(h["key"])[:200])
+        report(h["authored"]["chords"] == [], "harmony: estimates kept apart from the (empty) chord track")
+        e = tool("analyze_harmony", {"tracks": [D]})
+        report(e["status"] == "insufficient_evidence", "harmony: drums alone are insufficient evidence", e.get("why", ""))
+
+        t = tool("analyze_timing", {"track": D, "pitches": [42], "to": 3})
+        sl = {x["slot"]: x for x in t["groove"]["slots"]}
+        report(sl[2]["offset_ticks"] == round(0.04 * 480) and sl[1]["offset_ticks"] == 0 and t["groove"]["confidence"] > 0.8,
+               "timing: hi-hat offsets per grid step, known 0.04-beat drag on the off 16ths", json.dumps([sl[1], sl[2]]))
+        report(t["velocity"]["max"] == 110 and t["velocity"]["min"] == 70, "timing: velocity range", json.dumps(t["velocity"]))
+        before = {n["id"]: (n["pitch"], n["length"]) for p in tool("get_notes", {"track": B})["parts"] for n in p["notes"]}
+        dry = tool("transfer_groove", {"track": B, "source": D, "source_pitches": [42], "dry_run": True})
+        report(dry["changed"] == 8 and tool("get_notes", {"track": B})["note_count"] == 16 and
+               {n["id"] for p in tool("get_notes", {"track": B})["parts"] for n in p["notes"]} == set(before),
+               "groove: dry_run shows 8 moves and changes nothing", f"{dry['changed']}")
+        zero = tool("transfer_groove", {"track": B, "source": D, "source_pitches": [42], "strength": 0})
+        report(zero["changed"] == 0, "groove: strength 0 changes nothing")
+        r = tool("transfer_groove", {"track": B, "source": D, "source_pitches": [42]})
+        notes = [n for p in tool("get_notes", {"track": B})["parts"] for n in p["notes"]]
+        offs = sorted(round(n["start"] % 0.5, 3) for n in notes)
+        report(r["changed"] == 8 and offs.count(0.29) == 8 and all((n["pitch"], n["length"]) == (40, 0.2) for n in notes),
+               "groove: the off 16ths of the bass follow the hi-hat, pitch and length stay", json.dumps(offs))
+        report(r["recovery"]["kind"] == "undo" and r["recovery"]["undo_steps"] == 1, "groove: one counted undo step", json.dumps(r["recovery"]))
+        tool("undo", {"steps": 1})
+        offs = sorted(round(n["start"] % 0.5, 3) for p in tool("get_notes", {"track": B})["parts"] for n in p["notes"])
+        report(offs.count(0.25) == 8, "groove: undo puts the bass back", json.dumps(offs))
+        for name in (K, D, B):
+            tid = next(x["id"] for x in tool("project_overview")["tracks"] if x["name"] == name)
+            tool("update_track", {"track": tid, "delete": True})
+            created.remove(tid)
+    step("music", music)
+
     def plugins():
         fx = tool("list_plugins", {"track": A})
         report(fx.get("count", 0) > 10, "list_plugins effects", f"{fx.get('count')} entries")
@@ -1018,10 +1071,10 @@ def main():
     print("\ninternals used: " + ", ".join(f"{len(v)} {k}" for k, v in sorted(states.items())))
     for k in states.get("similar", []) + states.get("moved", []):
         print(f"     {k}: {json.dumps(internals[k])}")
-    report(len(internals) >= 40, "internals resolved by the run", f"{len(internals)}")
+    report(len(internals) >= 40 or ONLY, "internals resolved by the run", f"{len(internals)}")
     report(not states.get("missing"), "every internal located (none missing)", ", ".join(states.get("missing", [])))
     names = tool("cubase_status").get("parameter_names", {})
-    report(names.get("plugin_vst3", 0) > 0 and not names.get("cubase_copy") and not names.get("none"),
+    report((names.get("plugin_vst3", 0) > 0 or ONLY) and not names.get("cubase_copy") and not names.get("none"),
            "parameter names read from the plug-in (VST3 getParameterInfo)", json.dumps(names))
 
 

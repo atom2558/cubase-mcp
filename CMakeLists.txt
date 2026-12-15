@@ -40,6 +40,7 @@ smtg_add_vst3plugin(CubaseMCP
     source/tools.cpp
     source/macui.cpp
     source/audio_analysis.cpp
+    source/music_analysis.cpp
     source/project_api.cpp
     source/compat.cpp
     source/abi_resolver.cpp
@@ -73,6 +74,7 @@ if(CUBASE_MCP_BUILD_TESTHOST)
         source/tools.cpp
         source/macui.cpp
         source/audio_analysis.cpp
+        source/music_analysis.cpp
         source/project_api.cpp
         source/compat.cpp
         source/abi_resolver.cpp
@@ -84,4 +86,8 @@ if(CUBASE_MCP_BUILD_TESTHOST)
     # Code-fingerprint resolver against simulated Cubase updates (shifted vtables, changed code)
     add_executable(cubase-mcp-abi-test tests/abi_test.cpp)
     target_include_directories(cubase-mcp-abi-test PRIVATE source third_party)
+
+    # Chords, keys and groove on notes with known answers
+    add_executable(cubase-mcp-music-test tests/music_test.cpp source/music_analysis.cpp)
+    target_include_directories(cubase-mcp-music-test PRIVATE source)
 endif()

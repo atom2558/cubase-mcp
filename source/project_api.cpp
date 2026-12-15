@@ -2428,6 +2428,8 @@ json applyNoteChanges (Session& s, std::vector<NoteRef>& notes, const std::vecto
 
 } // namespace
 
+double gridBeats (const json& g) { return parseGrid (g); }
+
 json quantizeNotes (const json& args, const TimeMap& tm)
 {
 	return run ([&] {

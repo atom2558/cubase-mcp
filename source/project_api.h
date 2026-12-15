@@ -115,6 +115,7 @@ bool findMarker (const std::string& name, double& startSeconds, double& endSecon
 
 /** MIDI note number <-> name (Cubase convention: C3 = 60). */
 std::string noteName (int pitch);
+double gridBeats (const nlohmann::json& g); // "1/16", "1/8T", "1/8." or beats
 int parsePitch (const nlohmann::json& v); // number or "C3", "F#2", "Bb4"; throws on bad input
 
 } // namespace CubaseMcp::ProjectApi

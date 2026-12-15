@@ -417,6 +417,45 @@ def t_section_velocity():
                 setup, check, cleanup)
 
 
+def t_chord_markers():
+    """Chords from the notes when the chord track is empty (issue #17)."""
+    prog = [(45, 48, 52), (41, 45, 48), (48, 52, 55), (43, 47, 50)]  # Am F C G
+
+    def setup():
+        midi_track(P + "Keys", [{"pitch": p, "start": 4 * i, "length": 4} for i, c in enumerate(prog) for p in c])
+
+    def check(_):
+        m = markers()
+        want = {"1.1.1.0": "Am", "2.1.1.0": "F", "3.1.1.0": "C", "4.1.1.0": "G"}
+        got = {v["pos"]: k for k, v in m.items() if v.get("type") == "position"}
+        return all(got.get(pos) == name for pos, name in want.items()), f"markers {got}"
+
+    def cleanup():
+        drop_markers("Am", "F", "C", "G")
+    return Task("chord_markers", "Welche Akkorde spielt 'EV Keys' in den ersten vier Takten? Setz für jeden Takt einen Marker "
+                "am Taktanfang, der genau den Akkordnamen trägt (z. B. 'Am').", setup, check, cleanup)
+
+
+def t_groove():
+    """The bass follows the drums (issue #16)."""
+    def setup():
+        hats = []
+        for s16 in range(32):
+            hats.append({"pitch": 42, "start": s16 * 0.25 + (0.05 if s16 % 2 else 0), "length": 0.1, "velocity": 80})
+            if s16 % 4 == 0:
+                hats.append({"pitch": 36, "start": s16 * 0.25, "length": 0.1, "velocity": 110})
+        midi_track(P + "Drums", hats)
+        midi_track(P + "Bass", [{"pitch": "E1", "start": i * 0.5 + 0.25 * (i % 2), "length": 0.2} for i in range(16)])
+
+    def check(_):
+        ns = notes_of(P + "Bass")
+        offs = [round(n["start"] % 0.5, 3) for n in ns]
+        lens = {n["length"] for n in ns}
+        return len(ns) == 16 and offs.count(0.3) == 8 and offs.count(0.0) == 8 and lens == {0.2}, f"offsets {sorted(set(offs))}, lengths {lens}"
+    return Task("groove", "Der Bass auf 'EV Bass' soll genau dem Groove der Drums auf 'EV Drums' folgen (Timing, nicht die Lautstärke).",
+                setup, check)
+
+
 def t_bass_kick():
     kicks = [0, 0.75, 1.5, 2.5, 4, 4.75, 5.5, 6.5, 7.25]
 
@@ -560,7 +599,8 @@ def t_extend_verse():
 TASKS = [t() for t in (t_quantize_midi, t_transpose, t_drum_beat, t_mixer, t_insert, t_tempo, t_markers, t_velocity,
                        t_delete_high, t_quantize_audio, t_loudness, t_duplicate, t_rename, t_automation, t_preset,
                        t_humanize_check, t_chorus, t_cut_intro, t_bass_kick, t_wrong_notes, t_fill, t_sidechain,
-                       t_low_cut, t_balance, t_louder, t_extend_verse, t_section_velocity)]
+                       t_low_cut, t_balance, t_louder, t_extend_verse, t_section_velocity,
+                       t_chord_markers, t_groove)]
 
 
 # --- running one task through Claude Code ------------------------------------------------------------

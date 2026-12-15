@@ -1,6 +1,6 @@
 # Agent evaluation
 
-`tests/agent_eval.py` hands 26 musician requests (16 single-step, 10 multi-step) to Claude Code (print mode, only the cubase-mcp tools) and
+`tests/agent_eval.py` hands 29 musician requests (16 single-step, 13 multi-step) to Claude Code (print mode, only the cubase-mcp tools) and
 checks the outcome in Cubase. Results are single runs; repeat with `--runs` before drawing fine conclusions.
 
 ## 2026-12-14, Claude Sonnet, cubase-mcp 0.6.0
@@ -48,3 +48,25 @@ Writing the multi-step tasks (solving each with the tools by hand to test its ch
   Fixed: the schema no longer requires the range, the server asks for the range or a section.
 
 Checks must accept typographic minus signs ("−23,2 LUFS") and "-inf" automation values: the agents use both.
+
+## 2026-12-15, Claude Sonnet, musical context (cubase-mcp 1.0.0)
+
+Three tasks for the tools added before 1.0: a section-specific request in a project with eleven tracks, chords
+from notes when the chord track is empty, and a groove transfer. Example prompts (in German, as a musician would
+ask):
+
+| Task | Prompt | Tools the agent chose |
+|---|---|---|
+| `section_velocity` | Im Chorus sind die Drums zu laut. Senk die Velocity der Drum-Noten nur im Chorus um 20. | project_summary, get_notes, edit_notes |
+| `chord_markers` | Welche Akkorde spielt 'EV Keys' in den ersten vier Takten? Setz für jeden Takt einen Marker mit dem Akkordnamen. | analyze_harmony, get_markers, write_markers |
+| `groove` | Der Bass auf 'EV Bass' soll genau dem Groove der Drums auf 'EV Drums' folgen (Timing, nicht die Lautstärke). | transfer_groove (dry run, then for real) |
+
+| | Solved | Tool calls | Calls per task | Tool errors | Cost |
+|---|---|---|---|---|---|
+| 3 runs | 3/3 | 9 | 3.0 | 0 | $0.40 |
+
+The agent found the chorus through `project_summary` (sections from the cycle markers) without being told the
+bars, read the Am F C G loop with `analyze_harmony` instead of guessing from raw notes, and previewed the groove
+transfer before applying it. Other prompts that work the same way: "Welche Tonart hat der Song, und moduliert er?",
+"Wie tight ist die Hi-Hat, und swingt sie?" (`analyze_timing`), "Humanize die markierten Noten" (`get_selection`
+then `humanize_notes` with the note ids), "Vergleich den Refrain mit Referenz.wav ab 1:05" (`compare_reference`).

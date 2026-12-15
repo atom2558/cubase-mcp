@@ -33,6 +33,8 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 |---|---|
 | `project_summary` | A short, bounded summary of a large project: length, tempo and meter changes, key (if the project has a key track), sections, tracks with content, selection, the section the user is in |
 | `project_overview` | Tempo map, time signatures, all tracks with their parts |
+| `analyze_harmony` | Chords (with inversions, confidence and alternatives) and key (candidates, ambiguity, modulations) estimated from the notes, apart from what the chord track says |
+| `analyze_timing`, `transfer_groove` | How a MIDI or audio track sits against the grid (offsets, swing, velocity per grid step), and moving notes onto another track's groove with a strength |
 | `get_selection` | The parts, audio events and MIDI notes selected in Cubase, and the locators, so "these notes" can be edited by id |
 | `get_notes` | Notes of a track, optionally in a range: pitch, position, length, velocity |
 | `write_notes` | Write notes; `replace` rewrites a section; creates or extends parts as needed |
@@ -58,6 +60,7 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 | `export_mix` | Render a range of the mix (or of some tracks: a stem) to a file to listen to |
 | `analyze_audio` | Render and measure a range: loudness (LUFS, range), true peak, RMS, frequency bands, stereo image, per-bar timeline; A/B comparison with an earlier render |
 | `compare_tracks` | Render each of several tracks alone and compare them per frequency band: who leads which band, where tracks mask each other |
+| `compare_reference` | A section of the mix against an excerpt of a reference recording: raw loudness and peaks, then tonal balance, dynamics and stereo with the level difference taken out |
 | `locators`, `transport` | Locators; play/stop/record/cycle; read and move the project cursor |
 | `get_chords_and_keys` | Chord track and key signature events |
 | `undo` | Undo or redo edit steps |

@@ -4,6 +4,7 @@
 #include "compat.h"
 #include "abi_resolver.h"
 #include "audio_analysis.h"
+#include "music_analysis.h"
 #include "host_bridge.h"
 #include "introspect.h"
 #include "macui.h"
@@ -628,6 +629,498 @@ static std::vector<Audio::Segment> barSegments (const P::TimeMap& tm, double fro
 // Tool table
 //------------------------------------------------------------------------
 //------------------------------------------------------------------------
+// Musical analysis of MIDI tracks (issues #16, #17): notes in beats for music_analysis.cpp
+//------------------------------------------------------------------------
+struct TrackNotes
+{
+	std::string id, name;
+	std::vector<Music::Note> notes; // beats from the project start
+	std::vector<std::string> noteIds;
+};
+
+/** The notes of the given tracks (default: every MIDI and instrument track that has notes). */
+static std::vector<TrackNotes> midiNotes (const json& a, const P::TimeMap& tm)
+{
+	std::vector<json> wanted;
+	if (a.contains ("tracks") && a["tracks"].is_array () && !a["tracks"].empty ())
+		for (auto& t : a["tracks"])
+			wanted.push_back (t);
+	else if (a.contains ("track"))
+		wanted.push_back (a["track"]);
+	else
+		for (auto& t : P::overview (tm)["tracks"])
+		{
+			std::string type = t.value ("type", "");
+			if (type != "midi" && type != "instrument")
+				continue;
+			int notes = 0;
+			for (auto& p : t.value ("parts", json::array ()))
+				notes += p.value ("notes", 0);
+			if (notes > 0)
+				wanted.push_back (t["id"]);
+		}
+	std::vector<TrackNotes> out;
+	for (auto& w : wanted)
+	{
+		json r = P::getNotes ({{"track", w}}, tm);
+		TrackNotes tn;
+		tn.id = r.value ("track_id", r.value ("id", w.is_string () ? w.get<std::string> () : w.dump ()));
+		tn.name = r.value ("track", "");
+		for (auto& p : r.value ("parts", json::array ()))
+			for (auto& n : p.value ("notes", json::array ()))
+			{
+				double st = n.value ("start", 0.0);
+				tn.notes.push_back ({n.value ("pitch", 60), st, st + n.value ("length", 0.0), n.value ("velocity", 100), n.value ("channel", 1)});
+				tn.noteIds.push_back (n.value ("id", ""));
+			}
+		out.push_back (std::move (tn));
+	}
+	return out;
+}
+
+/** chord or key events the user wrote into Cubase's chord and key signature tracks, in [from, to) seconds */
+static json authoredEvents (const char* type, double from, double to, const P::TimeMap& tm)
+{
+	json out = json::array ();
+	auto r = musicalTrack (type, from, std::max (0.0, to - from));
+	if (r.contains ("response") && r["response"].contains ("track"))
+		for (auto& trk : r["response"]["track"])
+			for (auto e : trk.value ("events", json::array ()))
+			{
+				if (e.contains ("start_time") && e["start_time"].is_number ())
+					e["pos"] = tm.format (e["start_time"].get<double> ());
+				out.push_back (e);
+			}
+	return out;
+}
+
+static json analyzeHarmony (const json& a)
+{
+	auto tm = timeMap ();
+	auto pos = [&] (double beats) { return tm.format (tm.beatsToSeconds (beats)); };
+	double fromB = a.contains ("from") ? tm.secondsToBeats (tm.parsePosition (a["from"])) : 0.0;
+	double toB = a.contains ("to") ? tm.secondsToBeats (tm.parsePosition (a["to"])) : -1;
+	if (toB >= 0 && toB <= fromB)
+		throw std::runtime_error ("'to' must be after 'from'");
+
+	std::vector<Music::Note> pitched;
+	json used = json::array (), excluded = json::array ();
+	const bool keepDrums = a.value ("include_unpitched", false);
+	for (auto& t : midiNotes (a, tm))
+	{
+		std::vector<Music::Note> inRange;
+		for (auto& n : t.notes)
+			if (n.end > fromB && (toB < 0 || n.start < toB))
+				inRange.push_back (n);
+		if (inRange.empty ())
+			continue;
+		std::string why = Music::unpitched (inRange);
+		if (!why.empty () && !keepDrums)
+		{
+			excluded.push_back ({{"track", t.id}, {"name", t.name}, {"why", why}});
+			continue;
+		}
+		used.push_back ({{"track", t.id}, {"name", t.name}, {"notes", inRange.size ()}});
+		pitched.insert (pitched.end (), inRange.begin (), inRange.end ());
+	}
+	double endB = toB;
+	if (endB < 0)
+	{
+		endB = fromB;
+		for (auto& n : pitched)
+			endB = std::max (endB, n.end);
+	}
+	json out = {{"from", pos (fromB)}, {"to", pos (endB)}, {"tracks", used}};
+	if (!excluded.empty ())
+		out["excluded"] = excluded;
+	out["authored"] = {{"chords", authoredEvents ("Chord", tm.beatsToSeconds (fromB), tm.beatsToSeconds (endB), tm)},
+	                   {"keys", authoredEvents ("Key Signature", tm.beatsToSeconds (fromB), tm.beatsToSeconds (endB), tm)}};
+	out["note"] = "Estimates from the notes, apart from what the chord and key signature tracks say ('authored', which wins "
+	              "where both exist). Nothing in the project is changed.";
+	if (pitched.empty ())
+	{
+		out["status"] = "insufficient_evidence";
+		out["why"] = excluded.empty () ? "no pitched notes in this range" : "only unpitched (drum) notes in this range";
+		return out;
+	}
+
+	// chords per window: a bar, half a bar, a beat or a number of beats
+	json res = a.value ("resolution", json ("bar"));
+	auto windowEnd = [&] (double b) {
+		double bar = tm.barStartBeats (b + 1e-9), len = tm.barLengthBeats (b + 1e-9);
+		double step = res.is_number () ? std::max (0.25, res.get<double> ()) : res == "beat" ? 1.0 : res == "half" ? len / 2 : len;
+		if (!res.is_number ())
+		{
+			double k = std::floor ((b - bar) / step + 1e-9);
+			return std::min (bar + len, bar + (k + 1) * step);
+		}
+		return b + step;
+	};
+	json chords = json::array ();
+	int known = 0, windows = 0;
+	for (double b = fromB; b < endB - 1e-9 && windows < 2000; ++windows)
+	{
+		double e = std::min (endB, windowEnd (b));
+		Music::Chord c = Music::chordIn (pitched, b, e);
+		json row = {{"pos", pos (b)}, {"end", pos (e)}};
+		if (c.known)
+		{
+			++known;
+			row["chord"] = c.name;
+			row["root"] = Music::pitchClassName (c.root);
+			row["quality"] = c.quality;
+			if (c.bass >= 0 && c.bass != c.root)
+				row["bass"] = Music::pitchClassName (c.bass);
+			row["confidence"] = c.confidence;
+			if (!c.alternatives.empty ())
+				row["alternatives"] = c.alternatives;
+		}
+		else
+		{
+			row["chord"] = nullptr;
+			row["why"] = c.why;
+		}
+		// one row for the same chord in a row
+		if (!chords.empty () && chords.back ()["chord"] == row["chord"] && chords.back ().value ("bass", "") == row.value ("bass", ""))
+		{
+			auto& last = chords.back ();
+			last["end"] = row["end"];
+			if (row.contains ("confidence"))
+				last["confidence"] = std::min (last["confidence"].get<double> (), row["confidence"].get<double> ());
+		}
+		else
+			chords.push_back (row);
+		b = e;
+	}
+	out["chords"] = chords;
+
+	// key: the whole range, then windows of key_window_bars to find modulations
+	std::string ev = Music::keyEvidence (pitched, fromB, endB);
+	if (!ev.empty ())
+		out["key"] = {{"known", false}, {"why", ev}};
+	else
+	{
+		auto keys = Music::keysIn (pitched, fromB, endB);
+		json cand = json::array ();
+		for (size_t i = 0; i < 3; ++i)
+			cand.push_back ({{"key", keys[i].name}, {"score", keys[i].score}});
+		bool ambiguous = keys[0].score - keys[1].score < 0.05 || (Music::relativeKeys (keys[0], keys[1]) && keys[0].score - keys[1].score < 0.15);
+		json k = {{"known", true}, {"key", keys[0].name}, {"score", keys[0].score}, {"candidates", cand}, {"ambiguous", ambiguous}};
+		if (ambiguous)
+			k["why_ambiguous"] = Music::relativeKeys (keys[0], keys[1]) ? "relative keys share their notes; the tonic decides (where phrases end, the bass)"
+			                                                            : "two keys fit almost equally well";
+		int wb = std::clamp (a.value ("key_window_bars", 4), 1, 64);
+		json segs = json::array ();
+		for (double b = tm.barStartBeats (fromB + 1e-9); b < endB - 1e-9;)
+		{
+			double e = b;
+			for (int i = 0; i < wb; ++i)
+				e += tm.barLengthBeats (e + 1e-9);
+			e = std::min (e, endB);
+			if (Music::keyEvidence (pitched, b, e).empty ())
+			{
+				auto kk = Music::keysIn (pitched, b, e);
+				if (!segs.empty () && segs.back ()["key"] == kk[0].name)
+					segs.back ()["end"] = pos (e);
+				else
+					segs.push_back ({{"key", kk[0].name}, {"pos", pos (b)}, {"end", pos (e)}, {"score", kk[0].score}});
+			}
+			b = e;
+		}
+		if (segs.size () > 1)
+		{
+			k["modulates"] = true;
+			k["segments"] = segs;
+		}
+		out["key"] = k;
+	}
+	out["status"] = known == 0 ? "insufficient_evidence" : "ok";
+	if (known == 0)
+		out["why"] = "no window has three or more pitch classes: single lines or intervals only";
+	return out;
+}
+
+//------------------------------------------------------------------------
+// Timing and groove (issue #16)
+//------------------------------------------------------------------------
+static json findTrack (const json& ref, const P::TimeMap& tm)
+{
+	json tracks = P::overview (tm)["tracks"];
+	for (auto& t : tracks)
+		if (t["id"] == ref || (ref.is_string () && t["name"] == ref) || (ref.is_number_integer () && t["index"] == ref))
+			return t;
+	throw std::runtime_error ("unknown track " + ref.dump ());
+}
+
+/** hits of a track in [from, to): MIDI note starts with velocity, or the attacks found in an audio track's sound */
+static std::vector<Music::Hit> trackHits (const json& trackRef, const json& a, const char* fromKey, const char* toKey,
+                                          const P::TimeMap& tm, std::string* kind, std::vector<std::string>* noteIds = nullptr)
+{
+	json t = findTrack (trackRef, tm);
+	double fromB = a.contains (fromKey) ? tm.secondsToBeats (tm.parsePosition (a[fromKey])) : -1e18;
+	double toB = a.contains (toKey) ? tm.secondsToBeats (tm.parsePosition (a[toKey])) : 1e18;
+	std::vector<Music::Hit> hits;
+	std::string type = t.value ("type", "");
+	if (type == "audio")
+	{
+		*kind = "audio attacks";
+		json sa = {{"track", t["id"]}};
+		if (a.contains (fromKey))
+			sa["from"] = a[fromKey];
+		if (a.contains (toKey))
+			sa["to"] = a[toKey];
+		json span = checked (P::audioSpan (sa, tm));
+		json ra = {{"from", std::to_string (span["from_s"].get<double> ()) + "s"},
+		           {"to", std::to_string (span["to_s"].get<double> ()) + "s"},
+		           {"tracks", json::array ({span["track"]})}};
+		auto r = renderMix (ra, tm, "wav");
+		auto buf = Audio::read (r.file);
+		for (auto& o : Audio::onsets (buf, std::clamp (a.value ("sensitivity", 0.5), 0.0, 1.0)))
+			hits.push_back ({tm.secondsToBeats (r.from + o.at), 0});
+		std::remove (r.file.c_str ());
+		return hits;
+	}
+	if (type != "midi" && type != "instrument")
+		throw std::runtime_error ("track '" + t.value ("name", "") + "' is a " + type + " track: timing needs MIDI notes or audio");
+	*kind = "midi notes";
+	std::set<int> pitches;
+	for (auto& p : a.value ("pitches", json::array ()))
+		pitches.insert (P::parsePitch (p));
+	std::set<std::string> only;
+	if (noteIds && a.contains ("notes"))
+		for (auto& n : a["notes"])
+			only.insert (n.is_string () ? n.get<std::string> () : n.dump ());
+	json r = P::getNotes ({{"track", t["id"]}}, tm);
+	for (auto& p : r.value ("parts", json::array ()))
+		for (auto& n : p.value ("notes", json::array ()))
+		{
+			double st = n.value ("start", 0.0);
+			if (st < fromB - 1e-9 || st >= toB - 1e-9 || (!pitches.empty () && !pitches.count (n.value ("pitch", -1))))
+				continue;
+			if (!only.empty () && !only.count (n.value ("id", "")))
+				continue;
+			hits.push_back ({st, n.value ("velocity", 0)});
+			if (noteIds)
+				noteIds->push_back (n.value ("id", ""));
+		}
+	if (!only.empty () && noteIds && noteIds->size () != only.size ())
+		throw std::runtime_error (std::to_string (only.size () - noteIds->size ()) + " of the given notes are not on this track (or not in the range) "
+		                          "any more. Nothing was changed; read get_selection or get_notes again.");
+	return hits;
+}
+
+static double offsetMs (double pos, double off, const P::TimeMap& tm)
+{
+	return std::round ((tm.beatsToSeconds (pos + off) - tm.beatsToSeconds (pos)) * 10000.0) / 10.0;
+}
+
+static json grooveJson (const Music::Groove& g, const P::TimeMap& tm, double refBeat)
+{
+	json slots = json::array ();
+	for (auto& s : g.slots)
+	{
+		double pos = refBeat + s.slot * g.grid; // for the ms value: the slot in the first analyzed bar
+		json j = {{"slot", s.slot + 1}, {"at", s.slot * g.grid}, {"offset_ticks", std::lround (s.offset * 480.0)},
+		          {"offset_ms", offsetMs (pos, s.offset, tm)}, {"spread_ticks", std::lround (s.spread * 480.0)}, {"hits", s.hits}};
+		if (s.velocity > 0)
+			j["velocity"] = std::round (s.velocity);
+		slots.push_back (j);
+	}
+	json j = {{"grid_beats", g.grid}, {"hits", g.hits}, {"confidence", g.confidence}, {"slots", slots}};
+	if (g.swingKnown)
+		j["swing_percent"] = g.swingPercent;
+	if (!g.why.empty ())
+		j["why"] = g.why;
+	return j;
+}
+
+static json analyzeTiming (const json& a)
+{
+	auto tm = timeMap ();
+	Music::BarStart bars = [&tm] (double b) { return tm.barStartBeats (b); };
+	double grid = P::gridBeats (a.value ("grid", json ("1/16")));
+	std::string kind;
+	auto hits = trackHits (a.value ("track", json ()), a, "from", "to", tm, &kind);
+	json out = {{"source", kind}, {"grid", a.value ("grid", json ("1/16"))}, {"hits", hits.size ()}};
+	if (hits.size () < 4)
+	{
+		out["status"] = "insufficient_evidence";
+		out["why"] = "fewer than four notes or attacks in this range";
+		return out;
+	}
+	auto g = Music::extractGroove (hits, grid, bars);
+	int early = 0, late = 0, tight = 0;
+	std::vector<int> vels;
+	for (auto& h : hits)
+	{
+		double pos = Music::gridPosition (h.beat, grid, bars);
+		double ms = offsetMs (pos, h.beat - pos, tm);
+		(std::fabs (ms) <= 5 ? tight : ms < 0 ? early : late)++;
+		if (h.velocity > 0)
+			vels.push_back (h.velocity);
+	}
+	double ref = tm.barStartBeats (hits.front ().beat + 1e-9);
+	out["timing"] = {{"mean_offset_ms", offsetMs (ref, g.meanOffset, tm)}, {"spread_ms", offsetMs (ref, g.spread, tm)},
+	                 {"within_5ms", tight}, {"early", early}, {"late", late}};
+	if (!vels.empty ())
+	{
+		double m = 0, m2 = 0;
+		for (int v : vels)
+			m += v, m2 += (double)v * v;
+		m /= vels.size ();
+		out["velocity"] = {{"min", *std::min_element (vels.begin (), vels.end ())}, {"max", *std::max_element (vels.begin (), vels.end ())},
+		                   {"mean", std::round (m)}, {"spread", std::round (std::sqrt (std::max (0.0, m2 / vels.size () - m * m)))}};
+	}
+	out["groove"] = grooveJson (g, tm, ref);
+	out["status"] = "ok";
+	return out;
+}
+
+static json transferGroove (const json& a)
+{
+	auto tm = timeMap ();
+	Music::BarStart bars = [&tm] (double b) { return tm.barStartBeats (b); };
+	double grid = P::gridBeats (a.value ("grid", json ("1/16")));
+	double strength = std::clamp (a.value ("strength", 1.0), 0.0, 1.0);
+	bool vel = a.value ("velocity", false);
+	std::string kind, tkind;
+	json src = {{"pitches", a.value ("source_pitches", json::array ())}};
+	if (a.contains ("source_from"))
+		src["from"] = a["source_from"];
+	if (a.contains ("source_to"))
+		src["to"] = a["source_to"];
+	if (a.contains ("sensitivity"))
+		src["sensitivity"] = a["sensitivity"];
+	auto hits = trackHits (a.value ("source", json ()), src, "from", "to", tm, &kind);
+	auto g = Music::extractGroove (hits, grid, bars);
+	if (g.confidence <= 0)
+		throw std::runtime_error ("the source has no usable groove here (" + (g.why.empty () ? std::string ("too few hits") : g.why) + "). Nothing was changed.");
+	json tgt = a.contains ("notes") ? json {{"notes", a["notes"]}} : json::object ();
+	if (a.contains ("from"))
+		tgt["from"] = a["from"];
+	if (a.contains ("to"))
+		tgt["to"] = a["to"];
+	std::vector<std::string> ids;
+	auto targets = trackHits (a.value ("track", json ()), tgt, "from", "to", tm, &tkind, &ids);
+	if (tkind != "midi notes")
+		throw std::runtime_error ("the target must be a MIDI or instrument track");
+	double meanVel = 0;
+	int nv = 0;
+	for (auto& s : g.slots)
+		if (s.velocity > 0)
+			meanVel += s.velocity * s.hits, nv += s.hits;
+	meanVel = nv ? meanVel / nv : 0;
+	json changes = json::array (), preview = json::array ();
+	int noData = 0, exactHits = 0;
+	for (size_t i = 0; i < targets.size (); ++i)
+	{
+		bool exact = false;
+		double to = Music::grooveTarget (targets[i].beat, g, strength, bars, &exact);
+		if (std::isnan (to))
+		{
+			++noData;
+			continue;
+		}
+		exactHits += exact;
+		json c = {{"id", ids[i]}};
+		double move = to - targets[i].beat;
+		if (std::fabs (move) > 1e-6)
+			c["move"] = move;
+		if (vel && meanVel > 0 && targets[i].velocity > 0)
+		{
+			int slot = 0;
+			Music::gridPosition (targets[i].beat, grid, bars, &slot);
+			for (auto& s : g.slots)
+				if (s.slot == slot && s.velocity > 0)
+				{
+					int nvv = std::clamp ((int)std::lround (targets[i].velocity * (1 + strength * (s.velocity / meanVel - 1))), 1, 127);
+					if (nvv != targets[i].velocity)
+						c["velocity"] = nvv;
+				}
+		}
+		if (c.size () > 1)
+		{
+			changes.push_back (c);
+			if (preview.size () < 64)
+				preview.push_back ({{"id", ids[i]}, {"from", tm.format (tm.beatsToSeconds (targets[i].beat))}, {"to", tm.format (tm.beatsToSeconds (to))},
+				                    {"moved_ms", offsetMs (targets[i].beat, move, tm)}});
+		}
+	}
+	json out = {{"source", kind}, {"groove", grooveJson (g, tm, tm.barStartBeats (hits.front ().beat + 1e-9))}, {"notes", targets.size ()},
+	            {"changed", changes.size ()}, {"matched_source_hits", exactHits}, {"strength", strength}};
+	if (noData)
+		out["unchanged_no_groove_data"] = noData; // grid steps the source never plays
+	out["preview"] = preview;
+	if (a.value ("dry_run", false) || changes.empty ())
+	{
+		out["dry_run"] = a.value ("dry_run", false);
+		return out;
+	}
+	json r = checked (P::editNotes ({{"changes", changes}}, tm));
+	out["undo_steps"] = r.value ("undo_steps", 1);
+	out["note_ids_changed"] = true;
+	return out;
+}
+
+//------------------------------------------------------------------------
+// Reference comparison (issue #18)
+//------------------------------------------------------------------------
+/** seconds in a file: 75, "75s", "1:15" or "1:15.5" */
+static double fileSeconds (const json& v, const char* what)
+{
+	if (v.is_number ())
+		return v.get<double> ();
+	std::string s = v.is_string () ? v.get<std::string> () : "";
+	if (!s.empty () && s.back () == 's')
+		s.pop_back ();
+	auto colon = s.find (':');
+	char* end = nullptr;
+	double x = colon == std::string::npos ? std::strtod (s.c_str (), &end) : std::strtod (s.c_str () + colon + 1, &end);
+	if (s.empty () || !end || *end)
+		throw std::runtime_error (std::string (what) + ": seconds in the file, like 75, \"75s\" or \"1:15\"");
+	return colon == std::string::npos ? x : std::atof (s.substr (0, colon).c_str ()) * 60 + x;
+}
+
+static json compareReference (const json& a)
+{
+	std::string refPath = a.value ("reference", "");
+	if (refPath.empty ())
+		throw std::runtime_error ("'reference': the path of the reference file (WAV or AIFF)");
+	Audio::Buffer ref = Audio::read (refPath);
+	double rf = a.contains ("reference_from") ? fileSeconds (a["reference_from"], "reference_from") : 0.0;
+	double rt = a.contains ("reference_to") ? fileSeconds (a["reference_to"], "reference_to") : ref.seconds ();
+	if (rf < 0 || rf >= ref.seconds ())
+		throw std::runtime_error ("reference_from is outside the reference file (" + std::to_string ((int)ref.seconds ()) + " s long)");
+	if (rt <= rf)
+		throw std::runtime_error ("reference_to must be after reference_from");
+	Audio::Buffer refPart = Audio::slice (ref, rf, rt);
+	json out;
+	Audio::Buffer mix;
+	if (a.contains ("file"))
+	{
+		mix = Audio::read (a["file"].get<std::string> ());
+		out["mix"] = {{"file", a["file"]}};
+	}
+	else
+	{
+		auto tm = timeMap ();
+		auto r = renderMix (a, tm, "wav");
+		mix = Audio::read (r.file);
+		out["mix"] = {{"file", r.file}, {"from", tm.format (r.from)}, {"to", tm.format (r.to)}};
+		if (!r.tracks.is_null ())
+			out["mix"]["tracks"] = r.tracks;
+	}
+	out["mix"]["seconds"] = std::round (mix.seconds () * 10) / 10;
+	out["mix"]["sample_rate"] = mix.sampleRate;
+	out["reference"] = {{"file", refPath}, {"from_s", std::round (rf * 100) / 100}, {"to_s", std::round (std::min (rt, ref.seconds ()) * 100) / 100},
+	                    {"seconds", std::round (refPart.seconds () * 10) / 10}, {"sample_rate", ref.sampleRate}};
+	json mr = Audio::analyze (mix), rr = Audio::analyze (refPart);
+	out.update (Audio::compareReference (mix, mr, refPart, rr));
+	out["note"] = "Positive differences: the mix has more than the reference. Both files are only read.";
+	return out;
+}
+
+//------------------------------------------------------------------------
 // project_summary (issue #12): a bounded, deterministic overview of a large project
 //------------------------------------------------------------------------
 static json firstN (const json& list, size_t n, const char* more)
@@ -875,6 +1368,69 @@ static std::vector<Tool> makeTools ()
 	              obj ({{"max_tracks", integer ("At most this many tracks in the list (default 40)")}}),
 	              {true, false, true},
 	              [] (const json& a) { return projectSummary (a); }});
+
+	t.push_back ({"analyze_harmony",
+	              "Chords and key from the notes",
+	              "Estimate chords and key from the MIDI notes of a passage, for projects whose chord track is empty. "
+	              "tracks (default: every MIDI and instrument track with notes), from/to, resolution: bar (default), half, "
+	              "beat or a number of beats per chord. Each chord comes with confidence 0-1, its bass (inversions such "
+	              "as Am/C) and alternatives that fit nearly as well (C6 / Am7/C). The key comes with candidates and "
+	              "ambiguous: true when e.g. C major and A minor fit almost equally; segments when it modulates "
+	              "(key_window_bars, default 4). Drum tracks (channel 10, short hits on drum-map pitches) are left out "
+	              "and listed under excluded. Windows with fewer than three pitch classes say why there is no chord; "
+	              "status insufficient_evidence when the passage has none at all. What the chord and key signature "
+	              "tracks say is returned apart under authored. Changes nothing.",
+	              obj ({{"tracks", {{"type", "array"}, {"items", kTrack}, {"description", "Tracks to read (default: all with notes)"}}},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"resolution", {{"type", {"string", "number"}}, {"description", "bar (default), half, beat, or beats per chord"}}},
+	                    {"key_window_bars", integer ("Bars per window when looking for modulations (default 4)")},
+	                    {"include_unpitched", boolean ("Also use tracks that look like drums (default false)")}}),
+	              {true, false, true},
+	              [] (const json& a) { return analyzeHarmony (a); }});
+
+	t.push_back ({"analyze_timing",
+	              "Timing and velocity of a passage",
+	              "How a MIDI or audio track sits against the grid in [from, to): mean offset and spread in ms, how many "
+	              "notes are early, late or within 5 ms, swing (50 = straight, 66.7 = triplet), the velocity range, and the "
+	              "groove: per grid step of the bar the mean offset (ticks, 480 per beat, and ms), its spread, hits and "
+	              "mean velocity, with a confidence. Audio tracks are measured by their attacks (as quantize_audio finds "
+	              "them; sensitivity). notes / pitches limit it to the selected notes or e.g. the kick. Changes nothing.",
+	              obj ({{"track", kTrack},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"grid", {{"type", {"string", "number"}}, {"description", "default \"1/16\""}}},
+	                    {"pitches", {{"type", "array"}, {"items", kPitch}, {"description", "Only these pitches (MIDI)"}}},
+	                    {"notes", kNoteIds},
+	                    {"sensitivity", number ("Audio: 0-1, default 0.5")}},
+	                   {"track"}),
+	              {true, false, true},
+	              [] (const json& a) { return analyzeTiming (a); }});
+
+	t.push_back ({"transfer_groove",
+	              "Make notes follow another track's groove",
+	              "Move the notes of a MIDI track (or only the given note ids, or [from, to)) towards the groove of a source "
+	              "track, e.g. the bass onto the drums: every note goes to the source hit on the same grid position, or, "
+	              "where the source plays nothing there, to that grid step's average offset; steps the source never plays "
+	              "stay as they are. strength 0-1 (default 1), velocity: also take over the source's accents. Pitch and "
+	              "length stay. The source is MIDI (source_pitches: e.g. only the kick) or audio (its attacks). dry_run "
+	              "shows the moves first. One undo step; note ids change for moved notes.",
+	              obj ({{"track", kTrack},
+	                    {"source", kTrack},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"source_from", kPos},
+	                    {"source_to", kPos},
+	                    {"source_pitches", {{"type", "array"}, {"items", kPitch}}},
+	                    {"notes", kNoteIds},
+	                    {"grid", {{"type", {"string", "number"}}, {"description", "default \"1/16\""}}},
+	                    {"strength", number ("0-1, default 1")},
+	                    {"velocity", boolean ("Also follow the source's accents (default false)")},
+	                    {"sensitivity", number ("Audio source: 0-1, default 0.5")},
+	                    {"dry_run", boolean ("Only show the moves (default false)")}},
+	                   {"track", "source"}),
+	              {false, false, false},
+	              [] (const json& a) { return transferGroove (a); }});
 
 	t.push_back ({"get_selection",
 	              "What is selected in Cubase",
@@ -1587,6 +2143,27 @@ t.push_back ({"list_presets",
 			              hintIfLoading (out);
 		              return out;
 	              }});
+
+	t.push_back ({"compare_reference",
+	              "Compare with a reference track",
+	              "Compare a section of the mix (render of [from, to), default between the locators, or 'file') with an "
+	              "excerpt of a reference recording (reference: WAV or AIFF; reference_from / reference_to in seconds of "
+	              "that file, e.g. its chorus). raw: loudness and true-peak difference and the gain that would match them. "
+	              "level_matched: the tonal balance per band with the level difference taken out (matched_by_db, the median "
+	              "band difference: a pure gain difference shows no tonal change, an EQ on one band shows only there), dynamics (crest factor, peak to loudness, loudness range) and stereo "
+	              "(correlation, side to mid). limits says what the numbers cannot tell (no time alignment, short or "
+	              "silent excerpts, different sample rates, mono). Positive = the mix has more. Reads the files only; "
+	              "the project and the reference stay as they are.",
+	              obj ({{"reference", str ("Reference audio file (WAV or AIFF)")},
+	                    {"reference_from", {{"type", {"number", "string"}}, {"description", "Start in the reference file: seconds, \"75s\" or \"1:15\" (default 0)"}}},
+	                    {"reference_to", {{"type", {"number", "string"}}, {"description", "End in the reference file (default: its end)"}}},
+	                    {"file", str ("Mix file to compare instead of rendering [from, to)")},
+	                    {"from", kPos},
+	                    {"to", kPos},
+	                    {"tracks", kTracks}},
+	                   {"reference"}),
+	              {false, false, true},
+	              [] (const json& a) { return compareReference (a); }});
 
 	t.push_back ({"compare_tracks",
 	              "Compare tracks by frequency",
@@ -2516,7 +3093,7 @@ static const std::map<std::string, Recovery>& recoveries ()
 /** Tools that never change the project (renders restore what they solo; transport only plays and moves the cursor). */
 static bool changesProject (const Tool& t)
 {
-	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "list_commands", "cubase_status"};
+	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "compare_reference", "list_commands", "cubase_status"};
 	return !t.hints.readOnly && !t.debug && !no.count (t.name);
 }
 

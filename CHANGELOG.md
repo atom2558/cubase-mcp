@@ -41,6 +41,16 @@ First official release.
 - `project_summary`: a bounded, deterministic summary of a large project (about a seventh of `project_overview` for
   60 tracks) with sections, tempo and meter changes, the key when the project has a key track (otherwise marked
   unknown, never guessed), tracks with content, selection and the active section.
+- `analyze_harmony`: chords per bar (or half bar, beat) estimated from the notes, with inversions, confidence and
+  alternatives (C6 / Am7/C), and the key with candidates, ambiguity (relative keys) and modulations. Drum tracks
+  are left out; too little material is reported as insufficient evidence. The chord and key signature tracks are
+  returned apart.
+- `analyze_timing`: offsets against the grid (ms and ticks), early/late, swing, velocity per grid step, for MIDI
+  notes or the attacks of an audio track. `transfer_groove`: moves notes onto another track's groove with a strength
+  (missing beats use the grid step's average; pitch and length stay), with a dry run and one undo step.
+- `compare_reference`: a mix section against an excerpt of a reference file (independent ranges): raw loudness and
+  peak differences, tonal balance matched by the median band difference (a gain change shows no tonal change),
+  dynamics, stereo, and the limits of the comparison (no alignment, short or silent excerpts, sample rates).
 - Positions after a tempo change no longer print as the last tick of the bar before (13.1.1.0, not 12.4.4.119).
 
 ### Recovery

@@ -210,6 +210,10 @@ check("cubase_status lists the feature states", isinstance(r.get("result", {}).g
 
 # --- selection (issue #11) ----------------------------------------------------------
 check("project_summary is read-only", tools_by_name.get("project_summary", {}).get("annotations", {}).get("readOnlyHint") is True)
+for name in ("analyze_harmony", "analyze_timing"):
+    check(f"{name} is read-only", tools_by_name.get(name, {}).get("annotations", {}).get("readOnlyHint") is True)
+check("transfer_groove has a dry run", "dry_run" in tools_by_name.get("transfer_groove", {}).get("inputSchema", {}).get("properties", {}))
+check("compare_reference needs the reference file", "reference" in tools_by_name.get("compare_reference", {}).get("inputSchema", {}).get("required", []))
 gs = tools_by_name.get("get_selection", {})
 check("get_selection is read-only", gs.get("annotations", {}).get("readOnlyHint") is True)
 for name in ("quantize_notes", "humanize_notes"):
