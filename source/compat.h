@@ -18,6 +18,20 @@ struct Build
 
 const Build& build ();
 
+/** A Cubase build on which a release of the extension passed the live suite (docs/compatibility.md). Informational:
+ *  it turns "untested" into "verified" in the feature report and enables or disables nothing. */
+struct Verified
+{
+	const char* version;   // Cubase CFBundleVersion
+	const char* uuid;      // LC_UUID of its executable (arm64)
+	const char* extension; // cubase-mcp version that was checked
+	const char* date;
+	const char* evidence;  // what was run
+};
+
+/** The entry for the running build, or null when this build has not been checked. */
+const Verified* verifiedBuild ();
+
 /** Build and the resolution state of every internal used so far (for cubase_status). */
 nlohmann::json report ();
 

@@ -2,7 +2,7 @@
 
 cubase-mcp is a VST3 plug-in that Cubase loads as an **extension** (a "project plug-in"). It runs an MCP server
 inside the Cubase process and edits the open project through Cubase's own internal interfaces. The edits are
-the same ones Cubase's editors make, so every change is undoable and shows up in the UI at once.
+the same ones Cubase's editors make and show up in the UI at once; each result says how to take the change back.
 
 ```
  MCP client (Claude, ...)                                Cubase process
@@ -55,12 +55,32 @@ once the call is cancelled, presses the cancel button of the export dialog: the 
 after the render started, with exactly one button in its accessibility tree (`accessibilityPerformPress`, in
 process, so no accessibility permission and no dependence on the button's language).
 
-## Edits and undo
+## Edits and recovery
 
-Every editing tool builds one `IProjectEdit` transaction, adds its changes (insert, remove, set start/end,
-set velocity, rename, insert or delete time) and commits it with a label such as `MCP: Noten schreiben`. Cubase
-records this as one undo step, so `undo` (the `Edit/Undo` command) takes back a whole tool call.
-`write_notes` that has to create a part first uses two steps: the part, then the notes.
+Editing tools on the project model build one `IProjectEdit` transaction, add their changes (insert, remove, set
+start/end, set velocity, rename, insert or delete time) and commit it with a label such as `MCP: Noten schreiben`.
+Cubase records this as one undo step, so `undo` (the `Edit/Undo` command) takes it back. Some calls take more
+than one: `write_notes` that has to create a part first (the part, then the notes), `add_track` that creates the
+group folder, MIDI copies and splits.
+
+Mixer and effect settings (`set_mixer`, `set_send`, `set_channel_eq`, `set_channel_strip`, `set_plugin_params`,
+`set_insert`, `set_sidechain`, `load_preset`, `set_instrument`) are not undo steps in Cubase, and neither are
+the locators or the tempo of a project whose tempo track is off.
+
+So every call of a tool that can change the project returns `recovery` (`tools.cpp`, `recoveries()`):
+
+- `undo_steps` is counted, not assumed: `ProjectApi::undoStepsRecorded()` increments on every committed
+  transaction and every registered macro, and the dispatcher takes the difference across the call. Calls that can
+  change the project run one at a time, so the count belongs to the call. A call that fails half-way names the
+  steps it recorded in its error.
+- Before a mixer or effect change the dispatcher reads the values it is going to overwrite (`get_mixer`,
+  `get_sends`, `get_channel_strip`, `get_plugin_params`, `get_inserts`) and returns the call that writes them back
+  (`restore`). Parameters are restored by index and normalized value, so the plug-in's own text parsing plays no
+  part.
+- Replacing or removing a loaded plug-in, strip module or instrument loses its settings; nothing in Cubase's public
+  surface lets the extension save and reload them. The project API refuses such a call unless it passes
+  `discard: true`, and the result then lists what was lost. Loading the same plug-in again is not a replacement.
+- `kind` sums it up: `undo`, `restore`, `partial`, `lost`, `unchanged` or `unknown` (`run_command`).
 
 Pitch has no undoable setter in Cubase. `edit_notes` therefore replaces a note whose pitch or timing changes: it
 removes the old note and inserts a new one in the same transaction. The new note has a new id.

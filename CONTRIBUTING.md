@@ -1,0 +1,127 @@
+# Contributing to cubase-mcp
+
+Thanks for helping. Most of the code can be built and tested without Cubase: the MCP server, the protocol, the
+audio analysis and the stdio bridge all run in a test host. Only the editing tools themselves need Cubase Pro 16.
+
+Where things are going: the [roadmap](https://github.com/johannhartmann/cubase-mcp/issues/1). How the pieces fit
+together: [docs/architecture.md](docs/architecture.md). How the Cubase internals were found and are located at run
+time: [docs/internals.md](docs/internals.md), [docs/robustness.md](docs/robustness.md).
+
+## Setup
+
+You need a Mac with Apple silicon, the Xcode Command Line Tools (`xcode-select --install`), CMake 3.25 or newer
+and Python 3 (the tests use only the standard library). Ninja is optional.
+
+```bash
+git clone --recurse-submodules https://github.com/johannhartmann/cubase-mcp.git
+```
+
+```bash
+cd cubase-mcp && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release
+```
+
+This builds the extension (`build/VST3/Release/CubaseMCP.vst3`), the stdio bridge, the test host and the ABI test
+(`build/bin/Release/`).
+
+## Tests that need no Cubase
+
+```bash
+scripts/ci_tests.sh build test-results
+```
+
+It runs, against a test host on port 7799 (third argument to change it), and writes one log per suite:
+
+| Suite | Checks |
+|---|---|
+| `cubase-mcp-abi-test` | the resolver that finds Cubase's internal methods, on recorded code samples |
+| `tests/protocol_test.py` | MCP transport, both protocol eras, JSON-RPC errors, the tool list, honest descriptions |
+| `tests/audio_test.py` | `analyze_audio` against reference signals it generates itself (EBU Tech 3341/3342 loudness, true peak, file formats, spectrum, comparison); there are no binary fixtures |
+| `tests/stdio_test.py` | the stdio bridge in both protocol eras and with no server running |
+
+CI runs the same script on every push and pull request, then packages the release files and checks them
+(`scripts/package_release.sh`, `scripts/verify_release.sh`) and tests the installer in a throwaway home folder.
+
+## Tests that need Cubase
+
+Use a **scratch project**: an empty project in a folder of its own, never saved. Cubase keeps nothing of it after
+you close it without saving. Never run the suites in a real song: they add and delete tracks and change the mixer.
+
+1. Install your build and restart Cubase (Cubase loads extensions at start):
+
+   ```bash
+   ditto build/VST3/Release/CubaseMCP.vst3 ~/Library/Audio/Plug-Ins/VST3/CubaseMCP.vst3
+   ```
+
+2. Create an empty project and activate **Cubase MCP** under Project Plug-ins (right zone).
+3. Run the live suite. It needs bars 1-3 to be silent, renders the mix to check every change by its sound, and
+   removes what it created:
+
+   ```bash
+   python3 tests/live_test.py
+   ```
+
+4. The protocol test also runs against the real extension:
+
+   ```bash
+   python3 tests/protocol_test.py http://127.0.0.1:7720/mcp
+   ```
+
+5. Close the project with **Don't Save**.
+
+### Agent evaluation (optional, costs model usage)
+
+`tests/agent_eval.py` hands 26 musicians' requests to Claude Code with only the cubase-mcp tools and checks the
+result in Cubase. Run it before you change tool descriptions or merge tools; compare success, tool calls and errors
+with the previous run. It needs a signed-in Claude Code CLI and spends model usage (`--max-budget` caps each task):
+
+```bash
+python3 tests/agent_eval.py --model sonnet --out eval.json
+```
+
+## Changing tools
+
+- Offer a musical API: positions in bars and beats, pitches by name, ids from `project_overview`. Do not pass
+  Cubase's internal methods through.
+- Every change reports how to take it back (`recovery`, see [architecture.md](docs/architecture.md#edits-and-recovery)).
+  A new editing tool either goes through edit transactions (counted undo steps) or gets an entry in `recoveries()`
+  in `source/tools.cpp` that reads the old state first. A change that loses settings must require `discard: true`.
+- Descriptions say what a tool does and what it does not; the agent sees nothing else.
+- Regenerate the tool reference:
+
+  ```bash
+  CUBASE_MCP_DEBUG=1 build/bin/Release/cubase-mcp-testhost 7799 &
+  ```
+
+  ```bash
+  python3 scripts/gen_tool_docs.py http://127.0.0.1:7799/mcp > docs/tools.md
+  ```
+
+## Reverse engineering
+
+- Never call a vtable slot or function you have not decompiled and understood. A wrong call crashes Cubase and can
+  damage an open project.
+- New internals are located by fingerprints (`scripts/gen_abi_fingerprints.py`, `source/abi_resolver.cpp`), not by
+  fixed addresses, so they survive Cubase updates. `cubase_status` shows how each one was found.
+- The debug tools (`debug_inspect`, `raw_request`) are for this work only and are off unless enabled
+  ([internals.md](docs/internals.md#8-debug-tools)).
+
+## Pull requests
+
+- One topic per pull request; say which tests you ran (CI covers the ones without Cubase; name the live checks you
+  ran in Cubase and the Cubase build).
+- Update `CHANGELOG.md` under an `Unreleased` section and the docs the change touches.
+- By contributing you agree that your contribution is licensed under the [Apache License 2.0](LICENSE).
+
+## Good places to start
+
+These need no new Cubase internals and can be worked on independently:
+
+- [#17](https://github.com/johannhartmann/cubase-mcp/issues/17) chords and keys from MIDI (analysis of notes `get_notes` already returns)
+- [#18](https://github.com/johannhartmann/cubase-mcp/issues/18) comparing a mix with a reference track (extends `audio_analysis.cpp`, testable in the test host)
+- [#12](https://github.com/johannhartmann/cubase-mcp/issues/12) a compact project summary
+- Tests and docs: more reference signals in `tests/audio_test.py`, clearer tool descriptions measured with the agent evaluation
+
+## Questions and reports
+
+Use [GitHub Issues](https://github.com/johannhartmann/cubase-mcp/issues/new/choose): there are forms for regressions,
+Cubase compatibility reports and musical feature requests. Security problems: see [SECURITY.md](SECURITY.md).

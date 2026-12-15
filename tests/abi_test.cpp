@@ -341,6 +341,19 @@ int main ()
 		check ("sites that disagree on the size: refused", b == -1, std::to_string (b));
 	}
 
+	{
+		// probe (diagnostics): found, missing and unknown ids, without throwing
+		FakeCode code;
+		reset (code);
+		const CodePattern* p = pattern ("FolderGroup::Services::createTrack");
+		placePattern (code, *p);
+		reset (code);
+		nlohmann::json st = Abi::probe ({p->id, "MediaApplier::apply", "IProjectEdit::commit"});
+		check ("probe: a function that is there is found", st.value (p->id, "") == "exact" || st.value (p->id, "") == "moved", st.dump ());
+		check ("probe: a function that is not there is missing", st.value ("MediaApplier::apply", "") == "missing", st.dump ());
+		check ("probe: a virtual method not used yet is reported as such", st.value ("IProjectEdit::commit", "") == "not_used_yet", st.dump ());
+	}
+
 	printf ("\n%d failure(s)\n", failures);
 	return failures ? 1 : 0;
 }

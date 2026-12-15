@@ -4,7 +4,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 
 ## Server instructions
 
-> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> undo if it is worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Every edit is one named undo step in Cubase. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo.
+> cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes -> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back (see recovery) if it is worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "bar.beat.sixteenth.tick" ("5.3.1.0", 120 ticks per sixteenth), seconds ("12.5s") or a marker ("marker:Chorus" = its start, "marker:Chorus@end" = the end of a cycle marker). A track is its id from project_overview ("trk_..."), its 1-based index or its exact name. Note starts and lengths are in beats (quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in 'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a plug-in or instrument) unless the call passes discard: true.
 
 ## Conventions
 
@@ -298,7 +298,7 @@ Channel settings of audio, instrument and group tracks (all, or one 'track'): vo
 
 **Set volume, pan, mute, solo, output**
 
-Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most +6; "-inf" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false, output: where the channel goes (a group track's name, an output bus such as "Stereo Out", null = not connected; Cubase offers only routings without feedback, an error lists them). Mixer changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns the new values.
+Set mixer values of a track's channel; only the given fields change. volume_db: fader level in dB (at most +6; "-inf" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false, output: where the channel goes (a group track's name, an output bus such as "Stereo Out", null = not connected; Cubase offers only routings without feedback, an error lists them). Mixer changes are not undo steps in Cubase: the result's recovery holds the set_mixer call that puts the old values back. Returns the new values.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -335,11 +335,12 @@ Occupied insert slots of a track's channel (audio, instrument, group): slot numb
 
 **Put an effect into an insert slot**
 
-Load an effect into insert slot 1-16 of a track ('plugin': name or "Category/Name" from list_plugins; null or "" empties the slot, replacing a plug-in discards its settings), and/or switch its bypass. Not an undo step: use set_insert with plugin null to remove it again.
+Load an effect into insert slot 1-16 of a track ('plugin': name or "Category/Name" from list_plugins; null or "" empties the slot), and/or switch its bypass. Not an undo step in Cubase: the result's recovery says how to take it back. Replacing or removing a plug-in throws its settings away for good, so it is refused unless discard: true; the same plug-in again keeps it as it is.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `bypass` | boolean |  | Bypass the effect |
+| `discard` | boolean |  | Confirm that settings which cannot be restored may be thrown away (see the description) |
 | `plugin` | string or null |  | Effect name, or null to empty the slot |
 | `slot` | integer | yes | Insert slot 1-16 |
 | `track` | string or integer | yes | Track id, index or name |
@@ -362,10 +363,11 @@ Search Cubase's preset library (the MediaBay: factory and installed content) and
 
 **Load an instrument sound or an effect preset**
 
-Load a preset from list_presets, as dropping it in Cubase does. An instrument preset replaces the instrument of an instrument track with the preset's plug-in and sound. An effect preset puts its plug-in with that setting into an insert slot of any track: the given slot (replacing what is there) or the first free one. Not an undo step: remove an insert with set_insert plugin null.
+Load a preset from list_presets, as dropping it in Cubase does. An instrument preset replaces the instrument of an instrument track with the preset's plug-in and sound. An effect preset puts its plug-in with that setting into an insert slot of any track: the given slot (replacing what is there) or the first free one. Not an undo step in Cubase: the result's recovery says how to take it back. Replacing a loaded instrument or an occupied insert slot throws its settings away for good, so it is refused unless discard: true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
+| `discard` | boolean |  | Confirm that settings which cannot be restored may be thrown away (see the description) |
 | `preset` | string | yes | The 'preset' value from list_presets |
 | `slot` | integer |  | Effect presets: insert slot 1..16; default the first free slot |
 | `track` | string or integer | yes | Track id, index or name |
@@ -374,10 +376,11 @@ Load a preset from list_presets, as dropping it in Cubase does. An instrument pr
 
 **Load the instrument of an instrument track**
 
-Load a VST instrument (name or "Category/Name" from list_plugins kind instrument) into an instrument track, or null to remove it (its settings are lost). Not an undo step.
+Load a VST instrument (name or "Category/Name" from list_plugins kind instrument) into an instrument track, or null to remove it. Not an undo step in Cubase. Replacing or removing a loaded instrument throws its settings away for good, so it is refused unless discard: true; the same instrument again keeps it.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
+| `discard` | boolean |  | Confirm that settings which cannot be restored may be thrown away (see the description) |
 | `plugin` | string or null | yes | Instrument name, or null |
 | `track` | string or integer | yes | Track id, index or name |
 
@@ -397,7 +400,7 @@ Parameters of the effect in an insert slot: index, name, value as Cubase shows i
 
 **Set effect parameters**
 
-Set parameters of the effect in an insert slot, by name or index, either as a value in the plug-in's own units (text, parsed by the plug-in) or normalized 0..1. Returns the resulting values. Not an undo step: read the old values with get_plugin_params first.
+Set parameters of the effect in an insert slot, by name or index, either as a value in the plug-in's own units (text, parsed by the plug-in) or normalized 0..1. Returns the resulting values. Not an undo step in Cubase: the result's recovery holds the call that puts the old values back.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -424,7 +427,7 @@ The channel strip of an audio, instrument or group track: the 4-band channel EQ 
 
 **Set the channel EQ**
 
-Set bands of a track's channel EQ; only the given fields change. A band is inaudible until on: true. All values are checked before anything changes. bypass: true bypasses the whole EQ. Not an undo step: read the old values with get_channel_strip first. Returns the EQ.
+Set bands of a track's channel EQ; only the given fields change. A band is inaudible until on: true. All values are checked before anything changes. bypass: true bypasses the whole EQ. Not an undo step in Cubase: the result's recovery holds the call that puts the old values back. Returns the EQ.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -443,11 +446,12 @@ Set bands of a track's channel EQ; only the given fields change. A band is inaud
 
 **Gate, compressor, limiter ... of a channel**
 
-Load and set a channel-strip module of a track. module: a kind (gate, compressor, tools, saturation, limiter) or a module name ("Tube Compressor" loads it in its slot). load: module name for the kind's slot, or null to unload it. bypass: bypass the module, or all modules when no module is given. params: [{name|index, value|normalized}] as set_plugin_params. Not an undo step: read the old state with get_channel_strip first. Returns the module (with its parameters or the changed ones).
+Load and set a channel-strip module of a track. module: a kind (gate, compressor, tools, saturation, limiter) or a module name ("Tube Compressor" loads it in its slot). load: module name for the kind's slot, or null to unload it. bypass: bypass the module, or all modules when no module is given. params: [{name|index, value|normalized}] as set_plugin_params. Not an undo step in Cubase: the result's recovery holds the call that puts the old values back. Replacing or unloading a loaded module throws its settings away for good, so it is refused unless discard: true. Returns the module (with its parameters or the changed ones).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `bypass` | boolean |  | Bypass the module (all modules without 'module') |
+| `discard` | boolean |  | Confirm that settings which cannot be restored may be thrown away (see the description) |
 | `load` | string or null |  | Module to load in that slot, or null to unload |
 | `module` | string |  | gate \| compressor \| tools \| saturation \| limiter, or a module name |
 | `params` | array of objects |  |  |
@@ -471,7 +475,7 @@ Used sends of a track's channel: slot, destination (FX channel or group), on, vo
 
 **Route and level a send**
 
-Set send 1-8 of a track: destination (name of an FX channel or group track, null to clear), volume_db, on, pre_fader. Only the given fields change; new sends start switched off, so pass on: true. Not an undo step.
+Set send 1-8 of a track: destination (name of an FX channel or group track, null to clear), volume_db, on, pre_fader. Only the given fields change; new sends start switched off, so pass on: true. Not an undo step in Cubase: the result's recovery holds the call that puts the old send back.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -486,7 +490,7 @@ Set send 1-8 of a track: destination (name of an FX channel or group track, null
 
 **Feed a plug-in's side-chain**
 
-Switch the side-chain input of an insert plug-in (slot) or of a channel-strip module (module: gate, compressor ...) on or off, and choose the tracks that feed it, e.g. a kick that ducks a bass through the bass's compressor. Each source feeds it through one of its sends (the one already going there, else the first free one), switched on at level_db (default 0 dB); sends of tracks no longer listed are cleared, and switching the side-chain off clears all sends that fed it. The source tracks still play through their own output as before. Fails for plug-ins without a side-chain input. get_inserts / get_channel_strip show the state (sidechain: active, input, sources). Not an undo step.
+Switch the side-chain input of an insert plug-in (slot) or of a channel-strip module (module: gate, compressor ...) on or off, and choose the tracks that feed it, e.g. a kick that ducks a bass through the bass's compressor. Each source feeds it through one of its sends (the one already going there, else the first free one), switched on at level_db (default 0 dB); sends of tracks no longer listed are cleared, and switching the side-chain off clears all sends that fed it. The source tracks still play through their own output as before. Fails for plug-ins without a side-chain input. get_inserts / get_channel_strip show the state (sidechain: active, input, sources). Not an undo step in Cubase: the result's recovery holds the calls that restore the side-chain and the sources' send levels.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -645,7 +649,7 @@ Change parts and audio events (ids from project_overview, which also shows these
 
 **Import audio files**
 
-Create a new audio track with audio files (WAV/AIFF) placed at project positions.
+Create a new audio track with audio files (WAV/AIFF) placed at project positions. The result's recovery says how to take it back.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

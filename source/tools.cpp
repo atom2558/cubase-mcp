@@ -2,6 +2,7 @@
 // Copyright 2026 Johann-Peter Hartmann
 #include "tools.h"
 #include "compat.h"
+#include "abi_resolver.h"
 #include "audio_analysis.h"
 #include "host_bridge.h"
 #include "introspect.h"
@@ -10,6 +11,7 @@
 #include "version.h"
 
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <libproc.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
@@ -23,7 +25,9 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -619,6 +623,9 @@ static std::vector<Audio::Segment> barSegments (const P::TimeMap& tm, double fro
 //------------------------------------------------------------------------
 // Tool table
 //------------------------------------------------------------------------
+static json diagnostics ();
+static json featureReport ();
+
 static std::vector<Tool> makeTools ()
 {
 	std::vector<Tool> t;
@@ -898,8 +905,8 @@ static std::vector<Tool> makeTools ()
 	              "+6; \"-inf\" or <= -120 = silent), pan: -100 (left) .. 100 (right), mute and solo: true/false, output: "
 	              "where the channel goes (a group track's name, an output bus such as \"Stereo Out\", null = not "
 	              "connected; Cubase offers only routings without feedback, an error lists them). Mixer "
-	              "changes are not undo steps in Cubase: read the old values with get_mixer first to restore them. Returns "
-	              "the new values.",
+	              "changes are not undo steps in Cubase: the result's recovery holds the set_mixer call that puts the old "
+	              "values back. Returns the new values.",
 	              obj ({{"track", kTrack},
 	                    {"volume_db", {{"type", {"number", "string"}}, {"description", "dB, e.g. -6.5; \"-inf\" for silence"}}},
 	                    {"pan", number ("-100 (left) .. 100 (right)")},
@@ -935,12 +942,14 @@ static std::vector<Tool> makeTools ()
 	t.push_back ({"set_insert",
 	              "Put an effect into an insert slot",
 	              "Load an effect into insert slot 1-16 of a track ('plugin': name or \"Category/Name\" from list_plugins; "
-	              "null or \"\" empties the slot, replacing a plug-in discards its settings), and/or switch its bypass. "
-	              "Not an undo step: use set_insert with plugin null to remove it again.",
+	              "null or \"\" empties the slot), and/or switch its bypass. Not an undo step in Cubase: the result's recovery "
+	              "says how to take it back. Replacing or removing a plug-in throws its settings away for good, so it is "
+	              "refused unless discard: true; the same plug-in again keeps it as it is.",
 	              obj ({{"track", kTrack},
 	                    {"slot", integer ("Insert slot 1-16")},
 	                    {"plugin", {{"type", {"string", "null"}}, {"description", "Effect name, or null to empty the slot"}}},
-	                    {"bypass", boolean ("Bypass the effect")}},
+	                    {"bypass", boolean ("Bypass the effect")},
+	                    {"discard", boolean ("Confirm that settings which cannot be restored may be thrown away (see the description)")}},
 	                   {"track", "slot"}),
 	              {false, true, true},
 	              [] (const json& a) { return checked (P::setInsert (a)); }});
@@ -965,10 +974,13 @@ t.push_back ({"list_presets",
 	              "Load a preset from list_presets, as dropping it in Cubase does. An instrument preset replaces the "
 	              "instrument of an instrument track with the preset's plug-in and sound. An effect preset puts its "
 	              "plug-in with that setting into an insert slot of any track: the given slot (replacing what is "
-	              "there) or the first free one. Not an undo step: remove an insert with set_insert plugin null.",
+	              "there) or the first free one. Not an undo step in Cubase: the result's recovery says how to take it back. "
+	              "Replacing a loaded instrument or an occupied insert slot throws its settings away for good, so it is "
+	              "refused unless discard: true.",
 	              obj ({{"track", kTrack},
 	                    {"preset", str ("The 'preset' value from list_presets")},
-	                    {"slot", integer ("Effect presets: insert slot 1..16; default the first free slot")}},
+	                    {"slot", integer ("Effect presets: insert slot 1..16; default the first free slot")},
+	                    {"discard", boolean ("Confirm that settings which cannot be restored may be thrown away (see the description)")}},
 	                   {"track", "preset"}),
 	              {false, true, false},
 	              [] (const json& a) { return noteInstrumentLoad (checked (P::loadPreset (a))); }});
@@ -976,8 +988,9 @@ t.push_back ({"list_presets",
 		t.push_back ({"set_instrument",
 	              "Load the instrument of an instrument track",
 	              "Load a VST instrument (name or \"Category/Name\" from list_plugins kind instrument) into an instrument "
-	              "track, or null to remove it (its settings are lost). Not an undo step.",
-	              obj ({{"track", kTrack}, {"plugin", {{"type", {"string", "null"}}, {"description", "Instrument name, or null"}}}},
+	              "track, or null to remove it. Not an undo step in Cubase. Replacing or removing a loaded instrument throws "
+	              "its settings away for good, so it is refused unless discard: true; the same instrument again keeps it.",
+	              obj ({{"track", kTrack}, {"plugin", {{"type", {"string", "null"}}, {"description", "Instrument name, or null"}}}, {"discard", boolean ("Confirm that settings which cannot be restored may be thrown away (see the description)")}},
 	                   {"track", "plugin"}),
 	              {false, true, true},
 	              [] (const json& a) { return noteInstrumentLoad (checked (P::setInstrument (a))); }});
@@ -1000,7 +1013,7 @@ t.push_back ({"list_presets",
 		              "Set effect parameters",
 		              "Set parameters of the effect in an insert slot, by name or index, either as a value in the plug-in's "
 		              "own units (text, parsed by the plug-in) or normalized 0..1. Returns the resulting values. Not an undo "
-		              "step: read the old values with get_plugin_params first.",
+		              "step in Cubase: the result's recovery holds the call that puts the old values back.",
 		              obj ({{"track", kTrack}, {"slot", integer ("Insert slot 1-16")}, {"params", {{"type", "array"}, {"items", change}}}},
 		                   {"track", "slot", "params"}),
 		              {false, true, true},
@@ -1030,7 +1043,7 @@ t.push_back ({"list_presets",
 		              "Set the channel EQ",
 		              "Set bands of a track's channel EQ; only the given fields change. A band is inaudible until on: true. "
 		              "All values are checked before anything changes. bypass: true bypasses the whole EQ. Not an undo "
-		              "step: read the old values with get_channel_strip first. Returns the EQ.",
+		              "step in Cubase: the result's recovery holds the call that puts the old values back. Returns the EQ.",
 		              obj ({{"track", kTrack}, {"bands", {{"type", "array"}, {"items", band}}}, {"bypass", boolean ("Bypass the EQ")}},
 		                   {"track"}),
 		              {false, true, true},
@@ -1046,13 +1059,16 @@ t.push_back ({"list_presets",
 		              "Load and set a channel-strip module of a track. module: a kind (gate, compressor, tools, saturation, "
 		              "limiter) or a module name (\"Tube Compressor\" loads it in its slot). load: module name for the "
 		              "kind's slot, or null to unload it. bypass: bypass the module, or all modules when no module is "
-		              "given. params: [{name|index, value|normalized}] as set_plugin_params. Not an undo step: read the "
-		              "old state with get_channel_strip first. Returns the module (with its parameters or the changed ones).",
+		              "given. params: [{name|index, value|normalized}] as set_plugin_params. Not an undo step in Cubase: the "
+		              "result's recovery holds the call that puts the old values back. Replacing or unloading a loaded module "
+		              "throws its settings away for good, so it is refused unless discard: true. Returns the module (with its "
+		              "parameters or the changed ones).",
 		              obj ({{"track", kTrack},
 		                    {"module", str ("gate | compressor | tools | saturation | limiter, or a module name")},
 		                    {"load", {{"type", {"string", "null"}}, {"description", "Module to load in that slot, or null to unload"}}},
 		                    {"bypass", boolean ("Bypass the module (all modules without 'module')")},
-		                    {"params", {{"type", "array"}, {"items", change}}}},
+		                    {"params", {{"type", "array"}, {"items", change}}},
+		                    {"discard", boolean ("Confirm that settings which cannot be restored may be thrown away (see the description)")}},
 		                   {"track"}),
 		              {false, true, true},
 		              [] (const json& a) { return checked (P::setChannelStrip (a)); }});
@@ -1068,7 +1084,8 @@ t.push_back ({"list_presets",
 	t.push_back ({"set_send",
 	              "Route and level a send",
 	              "Set send 1-8 of a track: destination (name of an FX channel or group track, null to clear), volume_db, "
-	              "on, pre_fader. Only the given fields change; new sends start switched off, so pass on: true. Not an undo step.",
+	              "on, pre_fader. Only the given fields change; new sends start switched off, so pass on: true. Not an undo "
+	              "step in Cubase: the result's recovery holds the call that puts the old send back.",
 	              obj ({{"track", kTrack},
 	                    {"slot", integer ("Send 1-8")},
 	                    {"destination", {{"type", {"string", "null"}}, {"description", "FX channel or group track name"}}},
@@ -1088,7 +1105,8 @@ t.push_back ({"list_presets",
 	              "cleared, and switching the side-chain off clears all sends that fed it. The source tracks still play "
 	              "through their own output as before. Fails for plug-ins without "
 	              "a side-chain input. get_inserts / get_channel_strip show the state (sidechain: active, input, sources). "
-	              "Not an undo step.",
+	              "Not an undo step in Cubase: the result's recovery holds the calls that restore the side-chain and the "
+	              "sources' send levels.",
 	              obj ({{"track", kTrack},
 	                    {"slot", integer ("Insert slot 1-16 of the plug-in")},
 	                    {"module", str ("Channel-strip module instead of an insert: gate, compressor, ... or its name")},
@@ -1255,7 +1273,8 @@ t.push_back ({"list_presets",
 
 	t.push_back ({"import_audio",
 	              "Import audio files",
-	              "Create a new audio track with audio files (WAV/AIFF) placed at project positions.",
+	              "Create a new audio track with audio files (WAV/AIFF) placed at project positions. The result's recovery "
+	              "says how to take it back.",
 	              obj ({{"track_name", str ("Name of the new audio track")},
 	                    {"files",
 	                     {{"type", "array"},
@@ -1525,8 +1544,8 @@ t.push_back ({"list_presets",
 			              if (!a.contains ("left") || !a.contains ("right"))
 				              throw std::runtime_error ("give both 'left' and 'right'");
 			              double l = tm.parsePosition (a["left"]), r = tm.parsePosition (a["right"]);
-			              if (r <= l)
-				              throw std::runtime_error ("'right' must be after 'left'");
+			              if (r < l)
+				              throw std::runtime_error ("'right' must not be before 'left'");
 			              cubase ({{"command", "Locators"}, {"action", "Set"}, {"left_locator_time", l}, {"right_locator_time", r}});
 		              }
 		              auto g = cubase ({{"command", "Locators"}, {"action", "Get"}});
@@ -1619,16 +1638,32 @@ t.push_back ({"list_presets",
 
 	t.push_back ({"cubase_status",
 	              "Connection status",
-	              "Version of the extension, whether it is connected to Cubase, which Cubase build runs, and how the Cubase "
-	              "internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing).",
+	              "Version of the extension, whether it is connected to Cubase, which Cubase build runs, how the Cubase "
+	              "internals used so far were found in it (exact, moved to another vtable slot, similar code, or missing), and "
+	              "per feature whether it is verified, untested or unavailable on this build (details: diagnostics).",
 	              obj (json::object ()),
 	              {true, false, true},
 	              [] (const json&) {
 		              json r = {{"version", CUBASE_MCP_VERSION_STR}, {"connected", HostBridge::instance ().hasHost ()}, {"debug_tools", debugEnabled ()}};
 		              r.update (Compat::report ());
 		              r["parameter_names"] = ProjectApi::parameterNameSources ();
+		              json feats = json::object ();
+		              for (auto& f : featureReport ())
+			              feats[f["id"].get<std::string> ()] = f["status"];
+		              r["features"] = feats;
 		              return r;
 	              }});
+
+	t.push_back ({"diagnostics",
+	              "Diagnostic report",
+	              "A report to attach to a bug or compatibility report: extension, Cubase and macOS versions, which features "
+	              "are verified, untested or unavailable on this Cubase build (with the reason and what to do), how the Cubase "
+	              "internals were found, and how often each tool was called and failed. It contains no project or track "
+	              "names, file paths, musical content, tool arguments or error texts. Show it to the user before they share "
+	              "it. Changes nothing.",
+	              obj (json::object ()),
+	              {true, false, true},
+	              [] (const json&) { return diagnostics (); }});
 
 	// --- debug (reverse engineering) -----------------------------------
 	t.push_back ({"debug_runloop",
@@ -1843,6 +1878,471 @@ static json withMarkers (const Tool& t, json a)
 }
 
 //------------------------------------------------------------------------
+// Features: what works with the running Cubase build (issue #5). Each feature names its tools, the Cubase
+// internals they need and a read-only probe. Status:
+//   verified     this Cubase build passed the live suite with this extension version (Compat::verifiedBuild)
+//   untested     what the feature needs was found, but this build was not checked with the live suite
+//   unavailable  something it needs is missing in this build (its tools refuse to run; the others work)
+//------------------------------------------------------------------------
+struct Feature
+{
+	const char* id;
+	const char* title;
+	std::vector<std::string> tools;
+	std::vector<std::string> internals; // code patterns and virtual methods (abi_resolver ids)
+	std::function<void ()> probe;       // read-only; throws when the feature cannot work
+};
+
+static const std::vector<Feature>& features ()
+{
+	static const std::vector<Feature> f = {
+	    {"read_project", "Read the project", {"project_overview", "get_notes", "get_controllers", "get_markers", "get_automation", "get_chords_and_keys"},
+	     {"IProjectInformation::activeProject", "IProjectObject2::name", "IProjectObject2::children", "IProjectIterator::next", "IMidiEvent::pitch"},
+	     [] { P::overview (timeMap ()); }},
+	    {"edit_midi", "Write and edit MIDI", {"create_part", "write_notes", "edit_notes", "quantize_notes", "humanize_notes", "write_controllers"},
+	     {"MContext::editTarget", "ProjectEdit::addCommand", "IProjectEdit::commit", "IProjectEdit::insert", "IProjectEdit::remove", "IMidiEvent::setVelocity",
+	      "IMidiPart::initContent"},
+	     nullptr},
+	    {"tracks", "Add, rename, move and delete tracks", {"add_track", "update_track"},
+	     {"MMacroCommand::MMacroCommand", "MMacroCommand::size", "FolderGroup::Services::createTrack", "CommandManager::registerExecuted",
+	      "projectOf(MTrackEvent)", "ResourceString::get", "AddTrack FX Channel drop", "AddTrack undo name", "GAction::GAction", "GAction::setInt",
+	      "GAction::interpret", "GAction::size", "IProject4::createTrack"},
+	     nullptr},
+	    {"arrangement", "Arrangement, time, tempo, markers, automation, audio events",
+	     {"edit_time", "edit_arrangement", "update_events", "set_tempo", "set_time_signature", "write_markers", "write_automation", "import_audio", "quantize_audio"},
+	     {"MAudioEvent::setVolume", "MAudioEvent::pitchFactor", "MAudioEvent::stretchFactor", "PAudioPitchCommand::PAudioPitchCommand",
+	      "PAudioPitchCommand::size", "PAudioStretchCommand::PAudioStretchCommand", "PAudioStretchCommand::size", "IProjectEdit::insertTime",
+	      "IProjectEdit::deleteTime", "ITempoObject::setBpm", "ISignatureObject::set", "IAudioEvent2::setVolume", "IAutomation::trackFor"},
+	     [] { timeMap (); }},
+	    {"mixer", "Mixer: volume, pan, mute, solo, routing, sends, side-chains", {"get_mixer", "set_mixer", "get_sends", "set_send", "set_sidechain"},
+	     {"Binding::Value::beginEdit", "Binding::Value::performEdit", "Binding::Value::endEdit", "VSTVolumeValue::setGain", "VSTVolumeValue::dbToPosition"},
+	     [] { P::getMixer (json::object ()); }},
+	    {"effects", "Insert effects, plug-in parameters, channel strip, instruments",
+	     {"list_plugins", "get_inserts", "set_insert", "get_plugin_params", "set_plugin_params", "get_channel_strip", "set_channel_eq", "set_channel_strip", "set_instrument"},
+	     {"VstParamValue::plugin", "VstParamValue::index", "PlugIn::parameterHost", "ParameterHost::editController", "UMenuValue::populateMenu", "UMenuValue::updateRange", "UCommandMenuItem::tag"},
+	     [] { P::listPlugins (json::object ()); }},
+	    {"presets", "Sounds and effect presets (MediaBay)", {"list_presets", "load_preset"},
+	     {"FNPath::FNPath", "FNPath::size", "PathToVstPresetMedium::convert", "VstPresetMedium::VstPresetMedium", "VstPresetMedium::size",
+	      "VstPresetMedium::kind", "ObjectList::init", "ObjectList::append", "ObjectList::destroy", "MediaApplier::instance", "MediaApplier::apply",
+	      "VSTChannel::ofTrack", "VSTChannel::inserts", "InsertSlots::firstFree", "InsertSlots::loadPreset"},
+	     [] { P::listPresets ({{"limit", 1}}); }},
+	    {"render", "Render and analyze audio", {"export_mix", "analyze_audio", "compare_tracks"}, {},
+	     [] {
+		     if (!HostBridge::instance ().hasHost ())
+			     throw std::runtime_error ("not connected to Cubase");
+	     }},
+	    {"transport", "Transport, locators, undo, Cubase commands", {"transport", "locators", "undo", "run_command", "list_commands"}, {},
+	     [] { cubase ({{"command", "Locators"}, {"action", "Get"}}); }},
+	};
+	return f;
+}
+
+/** messages that may name the user's tracks or files are not passed on; the resolver's own are */
+static std::string safeReason (const std::string& msg)
+{
+	if (msg.rfind ("Cubase internal '", 0) == 0 || msg.find ("not connected") != std::string::npos)
+		return msg;
+	return "the read-only check of this feature failed";
+}
+
+static json featureReport ()
+{
+	const Compat::Verified* verified = Compat::verifiedBuild ();
+	const auto& b = Compat::build ();
+	json out = json::array ();
+	for (auto& f : features ())
+	{
+		json e = {{"id", f.id}, {"title", f.title}, {"tools", f.tools}};
+		if (!b.inCubase)
+		{
+			e["status"] = "unavailable";
+			e["reason"] = "not running in Cubase (test host)";
+			out.push_back (e);
+			continue;
+		}
+		json states = Abi::probe (f.internals);
+		std::vector<std::string> missing;
+		for (auto& [id, st] : states.items ())
+			if (st == "missing")
+				missing.push_back (id);
+		std::string probeError;
+		if (f.probe)
+		{
+			std::string err;
+			try
+			{
+				f.probe ();
+			}
+			catch (const std::exception& x)
+			{
+				probeError = safeReason (x.what ());
+			}
+		}
+		if (!missing.empty ())
+		{
+			std::string list;
+			for (auto& m : missing)
+				list += (list.empty () ? "" : ", ") + m;
+			e["status"] = "unavailable";
+			e["reason"] = "This Cubase build (" + b.version + ") changed what the feature needs (" + list + "). Its tools refuse to run "
+			              "instead of guessing; all other features keep working. Report it with the 'Cubase version report' issue "
+			              "form and this diagnostics output; an update of cubase-mcp brings it back.";
+		}
+		else if (!probeError.empty ())
+		{
+			e["status"] = "unavailable";
+			e["reason"] = probeError;
+		}
+		else if (verified)
+		{
+			e["status"] = "verified";
+			e["evidence"] = std::string (verified->evidence) + " (cubase-mcp " + verified->extension + ", " + verified->date + ")";
+		}
+		else
+		{
+			e["status"] = "untested";
+			e["reason"] = "Everything this feature needs was found in this Cubase build (" + b.version + "), but the build has not been "
+			              "checked with the live suite yet. It most likely works; please report how it does with the 'Cubase "
+			              "version report' issue form.";
+		}
+		json found = json::object ();
+		for (auto& [id, st] : states.items ())
+			if (st != "not_used_yet")
+				found[id] = st;
+		e["internals"] = found;
+		out.push_back (e);
+	}
+	return out;
+}
+
+/** Calls and failures per tool since Cubase started (no arguments, no messages: they may name the user's work). */
+static std::mutex gStatsMutex;
+static std::map<std::string, std::pair<int, int>> gToolStats;
+
+static std::string macosVersion ()
+{
+	char buf[64] = {0};
+	size_t n = sizeof (buf);
+	return sysctlbyname ("kern.osproductversion", buf, &n, nullptr, 0) == 0 ? buf : "";
+}
+
+static json diagnostics ()
+{
+	const auto& b = Compat::build ();
+	const Compat::Verified* v = Compat::verifiedBuild ();
+	json usage = json::object ();
+	{
+		std::lock_guard<std::mutex> lock (gStatsMutex);
+		for (auto& [name, c] : gToolStats)
+			usage[name] = {{"calls", c.first}, {"failed", c.second}};
+	}
+	json feats = featureReport ();
+	json summary = json::object ();
+	for (auto& f : feats)
+		summary[f["id"].get<std::string> ()] = f["status"];
+	return {{"cubase_mcp", CUBASE_MCP_VERSION_STR},
+	        {"cubase", {{"version", b.inCubase ? json (b.version) : json (nullptr)}, {"build_uuid", b.uuid}, {"arch", b.arch}, {"verified_build", v != nullptr}}},
+	        {"macos", macosVersion ()},
+	        {"connected", HostBridge::instance ().hasHost ()},
+	        {"debug_tools", debugEnabled ()},
+	        {"summary", summary},
+	        {"features", feats},
+	        {"parameter_names", ProjectApi::parameterNameSources ()},
+	        {"tool_usage", usage},
+	        {"contains", "versions, feature checks, which Cubase internals were found and how, tool call counts. No project or "
+	                     "track names, file paths, musical content, tool arguments or error texts."}};
+}
+
+//------------------------------------------------------------------------
+// Recovery: what a change did to the project and how to take it back. Every successful call of a tool that can
+// change the project gets a "recovery" object:
+//   kind        undo       only steps in Cubase's undo history: `undo` with steps = undo_steps takes it back
+//               restore    not in the undo history; the calls in "restore" put the previous values back
+//               partial    "restore" puts back only what "note" says
+//               lost       something listed in "lost" cannot be reconstructed (any undo steps / restore calls
+//                          still take back the rest)
+//               unchanged  the call changed nothing
+//               unknown    the effect on the project is not known (e.g. run_command)
+//   undo_steps  steps this call actually added to Cubase's undo history (counted, also when it failed half-way)
+//   restore     [{tool, arguments}] to run in this order
+//   lost        what cannot be restored
+//------------------------------------------------------------------------
+struct Recovery
+{
+	std::function<json (const json& args)> before; // the state the call is going to overwrite
+	std::function<void (const json& args, const json& before, const json& out, json& rec)> after;
+};
+
+static json restoreCall (const char* tool, json args) { return {{"tool", tool}, {"arguments", std::move (args)}}; }
+
+/** the element of a list whose 'key' is 'value' (a copy: callers pass temporaries) */
+static std::optional<json> findIn (const json& list, const char* key, const json& value)
+{
+	if (list.is_array ())
+		for (auto& e : list)
+			if (e.is_object () && e.contains (key) && e[key] == value)
+				return e;
+	return std::nullopt;
+}
+
+static void addRestore (json& rec, json call)
+{
+	if (!rec.contains ("restore"))
+		rec["restore"] = json::array ();
+	rec["restore"].push_back (std::move (call));
+	if (rec.value ("kind", "") != "lost" && rec.value ("kind", "") != "partial")
+		rec["kind"] = "restore";
+}
+
+static void addLost (json& rec, const std::string& what)
+{
+	if (!rec.contains ("lost"))
+		rec["lost"] = json::array ();
+	rec["lost"].push_back (what);
+	rec["kind"] = "lost";
+}
+
+/** old parameter values for the changed ones: [{index, normalized}] */
+static json oldParams (const json& before, const json& changes)
+{
+	json out = json::array ();
+	for (auto& c : changes)
+	{
+		auto p = c.contains ("index") ? findIn (before, "index", c["index"]) : c.contains ("name") ? findIn (before, "name", c["name"]) : std::nullopt;
+		if (p && p->contains ("normalized"))
+			out.push_back ({{"index", (*p)["index"]}, {"normalized", (*p)["normalized"]}});
+	}
+	return out;
+}
+
+static const std::map<std::string, Recovery>& recoveries ()
+{
+	static const std::map<std::string, Recovery> m = {
+	    {"set_mixer",
+	     {[] (const json& a) { return P::getMixer ({{"track", a["track"]}})["channels"].at (0); },
+	      [] (const json& a, const json& b, const json&, json& rec) {
+		      json r = {{"track", b["id"]}};
+		      for (const char* f : {"volume_db", "pan", "mute", "solo", "output"})
+			      if (a.contains (f))
+				      r[f] = b.value (f, json ());
+		      addRestore (rec, restoreCall ("set_mixer", r));
+	      }}},
+	    {"set_send",
+	     {[] (const json& a) { return P::getSends ({{"track", a["track"]}}); },
+	      [] (const json& a, const json& b, const json&, json& rec) {
+		      auto old = findIn (b.value ("sends", json ()), "slot", a["slot"]);
+		      json r = {{"track", a["track"]}, {"slot", a["slot"]}};
+		      if (old)
+			      for (const char* f : {"destination", "volume_db", "on", "pre_fader"})
+				      r[f] = old->value (f, json ());
+		      else
+			      r["destination"] = nullptr;
+		      addRestore (rec, restoreCall ("set_send", r));
+	      }}},
+	    {"set_channel_eq",
+	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", false}})["eq"]; },
+	      [] (const json& a, const json& b, const json&, json& rec) {
+		      json r = {{"track", a["track"]}};
+		      if (a.contains ("bands"))
+		      {
+			      json bands = json::array ();
+			      for (auto& band : a["bands"])
+				      if (auto old = findIn (b.value ("bands", json ()), "band", band.value ("band", json ())))
+					      bands.push_back (*old);
+			      r["bands"] = bands;
+		      }
+		      if (a.contains ("bypass"))
+			      r["bypass"] = b.value ("bypass", false);
+		      addRestore (rec, restoreCall ("set_channel_eq", r));
+	      }}},
+	    {"set_plugin_params",
+	     {[] (const json& a) { return P::getPluginParams ({{"track", a["track"]}, {"slot", a["slot"]}}); },
+	      [] (const json& a, const json& b, const json&, json& rec) {
+		      addRestore (rec, restoreCall ("set_plugin_params", {{"track", a["track"]}, {"slot", a["slot"]},
+		                                                          {"params", oldParams (b.value ("params", json ()), a["params"])}}));
+	      }}},
+	    {"set_channel_strip",
+	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", true}}); },
+	      [] (const json& a, const json& b, const json& out, json& rec) {
+		      if (!out.contains ("module")) // bypass of all modules
+		      {
+			      addRestore (rec, restoreCall ("set_channel_strip", {{"track", a["track"]}, {"bypass", b.value ("modules_bypass", false)}}));
+			      return;
+		      }
+		      std::string kind = out["module"].value ("kind", "");
+		      auto old = findIn (b.value ("modules", json ()), "kind", kind);
+		      json was = old ? old->value ("module", json ()) : json ();
+		      json now = out["module"].value ("module", json ());
+		      if (was != now)
+		      {
+			      if (was.is_null ())
+				      addRestore (rec, restoreCall ("set_channel_strip", {{"track", a["track"]}, {"module", kind}, {"load", nullptr}, {"discard", true}}));
+			      else
+				      addLost (rec, "the settings of the " + was.get<std::string> () + " module (" + kind + ")");
+			      return;
+		      }
+		      json r = {{"track", a["track"]}, {"module", kind}};
+		      if (a.contains ("bypass") && old)
+			      r["bypass"] = old->value ("bypass", false);
+		      if (a.contains ("params") && old)
+			      r["params"] = oldParams (old->value ("params", json ()), a["params"]);
+		      if (r.size () > 2)
+			      addRestore (rec, restoreCall ("set_channel_strip", r));
+	      }}},
+	    {"set_insert",
+	     {[] (const json& a) { return P::getInserts ({{"track", a["track"]}}); },
+	      [] (const json& a, const json& b, const json& out, json& rec) {
+		      auto old = findIn (b.value ("inserts", json ()), "slot", a["slot"]);
+		      auto now = findIn (out.value ("inserts", json ()), "slot", a["slot"]);
+		      json was = old ? old->value ("plugin", json ()) : json ();
+		      json is = now ? now->value ("plugin", json ()) : json ();
+		      if (was != is)
+		      {
+			      if (was.is_null ())
+				      addRestore (rec, restoreCall ("set_insert", {{"track", a["track"]}, {"slot", a["slot"]}, {"plugin", nullptr}, {"discard", true}}));
+			      else
+				      addLost (rec, "the settings of " + was.get<std::string> () + " in insert slot " + a["slot"].dump ());
+			      return;
+		      }
+		      if (a.contains ("bypass") && old)
+			      addRestore (rec, restoreCall ("set_insert", {{"track", a["track"]}, {"slot", a["slot"]}, {"bypass", old->value ("bypass", false)}}));
+	      }}},
+	    {"load_preset",
+	     {[] (const json& a) { return P::getInserts ({{"track", a["track"]}}); },
+	      [] (const json& a, const json& b, const json& out, json& rec) {
+		      if (out.contains ("slot"))
+		      {
+			      auto old = findIn (b.value ("inserts", json ()), "slot", out["slot"]);
+			      if (old && !old->value ("plugin", json ()).is_null ())
+				      addLost (rec, "the settings of " + (*old)["plugin"].get<std::string> () + " in insert slot " + out["slot"].dump ());
+			      else
+				      addRestore (rec, restoreCall ("set_insert", {{"track", a["track"]}, {"slot", out["slot"]}, {"plugin", nullptr}, {"discard", true}}));
+			      return;
+		      }
+		      json was = b.value ("instrument", json ());
+		      if (!was.is_null ())
+			      addLost (rec, "the instrument " + was.get<std::string> () + " and its sound");
+		      else
+			      addRestore (rec, restoreCall ("set_instrument", {{"track", a["track"]}, {"plugin", nullptr}, {"discard", true}}));
+	      }}},
+	    {"set_instrument",
+	     {[] (const json& a) { return P::getInserts ({{"track", a["track"]}}); },
+	      [] (const json& a, const json& b, const json& out, json& rec) {
+		      if (out.value ("unchanged", false))
+			      return;
+		      json was = b.value ("instrument", json ());
+		      if (!was.is_null ())
+			      addLost (rec, "the instrument " + was.get<std::string> () + " and its settings");
+		      else
+			      addRestore (rec, restoreCall ("set_instrument", {{"track", a["track"]}, {"plugin", nullptr}, {"discard", true}}));
+	      }}},
+	    {"set_sidechain",
+	     {[] (const json& a) {
+		      if (a.contains ("slot"))
+		      {
+			      auto e = findIn (P::getInserts ({{"track", a["track"]}})["inserts"], "slot", a["slot"]);
+			      return e && e->contains ("sidechain") ? (*e)["sidechain"] : json ();
+		      }
+		      json strip = P::getChannelStrip ({{"track", a["track"]}, {"params", false}});
+		      std::string want = a.value ("module", "");
+		      for (auto& m : strip.value ("modules", json::array ()))
+			      if (m.value ("kind", "") == want || (m.value ("module", json ()).is_string () && m["module"] == want))
+				      return m.value ("sidechain", json ());
+		      return json ();
+	      },
+	      [] (const json& a, const json& b, const json&, json& rec) {
+		      if (!b.is_object ())
+		      {
+			      rec["kind"] = "unknown";
+			      rec["note"] = "the side-chain state before the call could not be read";
+			      return;
+		      }
+		      json r = {{"track", a["track"]}, {"active", b.value ("active", false)}};
+		      r[a.contains ("slot") ? "slot" : "module"] = a.contains ("slot") ? a["slot"] : a["module"];
+		      json names = json::array ();
+		      for (auto& src : b.value ("sources", json::array ()))
+			      names.push_back (src["track"]);
+		      if (b.value ("active", false))
+			      r["sources"] = names;
+		      addRestore (rec, restoreCall ("set_sidechain", r));
+		      for (auto& src : b.value ("sources", json::array ())) // the exact send levels of the old sources
+			      addRestore (rec, restoreCall ("set_send", {{"track", src["track"]}, {"slot", src["slot"]}, {"volume_db", src.value ("volume_db", json ())},
+			                                                 {"on", src.value ("on", true)}, {"pre_fader", src.value ("pre_fader", false)}}));
+	      }}},
+	    {"locators",
+	     {[] (const json& a) {
+		      if (!a.contains ("left"))
+			      return json ();
+		      return cubase ({{"command", "Locators"}, {"action", "Get"}});
+	      },
+	      [] (const json& a, const json& b, const json&, json& rec) {
+		      if (!a.contains ("left"))
+		      {
+			      rec = nullptr; // only read
+			      return;
+		      }
+		      addRestore (rec, restoreCall ("locators", {{"left", std::to_string (b.value ("left_locator_time", 0.0)) + "s"},
+		                                                 {"right", std::to_string (b.value ("right_locator_time", 0.0)) + "s"}}));
+	      }}},
+	    {"set_tempo",
+	     {nullptr,
+	      [] (const json&, const json&, const json& out, json& rec) {
+		      if (out.contains ("previous_fixed_tempo"))
+			      addRestore (rec, restoreCall ("set_tempo", {{"bpm", out["previous_fixed_tempo"]}}));
+	      }}},
+	    {"undo",
+	     {nullptr,
+	      [] (const json& a, const json&, const json& out, json& rec) {
+		      bool redo = a.value ("redo", false);
+		      int n = out.value (redo ? "redone" : "undone", 0);
+		      if (n > 0)
+			      addRestore (rec, restoreCall ("undo", {{"steps", n}, {"redo", !redo}}));
+	      }}},
+	    {"import_audio", // Cubase's CreateTracks service records one undo step (checked with Cubase 16.0.5); the
+	                     // counter only sees the extension's own transactions
+	     {nullptr,
+	      [] (const json&, const json&, const json&, json& rec) {
+		      rec["undo_steps"] = rec.value ("undo_steps", 0) + 1;
+		      rec["kind"] = "undo";
+	      }}},
+	    {"transport",
+	     {nullptr,
+	      [] (const json& a, const json&, const json&, json& rec) {
+		      if (a.value ("action", "") != "record")
+		      {
+			      rec = nullptr; // playing and moving the cursor change nothing in the project
+			      return;
+		      }
+		      rec["kind"] = "unknown";
+		      rec["note"] = "what gets recorded becomes an undo step in Cubase when recording stops";
+	      }}},
+	    {"run_command",
+	     {nullptr,
+	      [] (const json& a, const json&, const json&, json& rec) {
+		      if (a.value ("check_only", false))
+		      {
+			      rec = nullptr;
+			      return;
+		      }
+		      rec["kind"] = "unknown";
+		      rec["note"] = "Cubase commands act on the selection; whether this one is an undo step depends on the command "
+		                    "(Cubase's Edit menu shows the next undo step)";
+	      }}},
+	};
+	return m;
+}
+
+/** Tools that never change the project (renders restore what they solo; transport only plays and moves the cursor). */
+static bool changesProject (const Tool& t)
+{
+	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "list_commands", "cubase_status"};
+	return !t.hints.readOnly && !t.debug && !no.count (t.name);
+}
+
+/** One change at a time: undo steps counted across a call belong to it. */
+static std::mutex gChangeMutex;
+
+//------------------------------------------------------------------------
 bool debugEnabled ()
 {
 	if (const char* e = getenv ("CUBASE_MCP_DEBUG"))
@@ -1896,18 +2396,69 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 		r.text = "arguments must be an object";
 		return r;
 	}
+	bool changes = changesProject (*it);
+	std::unique_lock<std::mutex> changeLock (gChangeMutex, std::defer_lock);
+	if (changes)
+		changeLock.lock ();
+	int stepsBefore = P::undoStepsRecorded ();
+	const Recovery* rec = nullptr;
+	if (changes)
+		if (auto f = recoveries ().find (name); f != recoveries ().end ())
+			rec = &f->second;
+	json before;
+	bool haveBefore = false;
 	try
 	{
 		if (!it->debug)
 			checkArgs (*it, args);
-		json out = it->run (it->debug ? args : withMarkers (*it, args));
+		json a = it->debug ? args : withMarkers (*it, args);
+		if (rec && rec->before)
+		{
+			try
+			{
+				before = rec->before (a);
+				haveBefore = true;
+			}
+			catch (const std::exception&) // the call itself reports what is wrong (no such track, slot ...)
+			{
+			}
+		}
+		json out = it->run (a);
 		r.structured = out.is_object () ? out : json {{"result", out}};
+		if (changes)
+		{
+			int steps = P::undoStepsRecorded () - stepsBefore;
+			json rc = {{"kind", steps > 0 ? "undo" : "unchanged"}, {"undo_steps", steps}};
+			if (rec && rec->after && (haveBefore || !rec->before))
+				rec->after (a, before, r.structured, rc);
+			else if (rec && rec->before && !haveBefore)
+				rc = {{"kind", "unknown"}, {"undo_steps", steps}, {"note", "the state before the call could not be read"}};
+			if (r.structured.contains ("undo_steps"))
+				r.structured["undo_steps"] = steps;
+			if (!rc.is_null ()) // null: the call only read
+				r.structured["recovery"] = rc;
+		}
 		r.text = r.structured.dump (1);
 	}
 	catch (const std::exception& e)
 	{
 		r.isError = true;
 		r.text = std::string ("Error: ") + e.what ();
+		if (changes)
+		{
+			int steps = P::undoStepsRecorded () - stepsBefore;
+			if (steps > 0)
+				r.text += "\nRecovery: this call recorded " + std::to_string (steps) + " undo step(s) before it failed; undo with steps: " +
+				          std::to_string (steps) + " takes them back.";
+			else if (rec && haveBefore && !before.is_null ())
+				r.text += "\nRecovery: no undo step was recorded. If anything changed, these were the values before the call: " + before.dump ();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock (gStatsMutex);
+		auto& c = gToolStats[name];
+		++c.first;
+		c.second += r.isError ? 1 : 0;
 	}
 	log ("tool %s -> %s", name.c_str (), r.isError ? r.text.c_str () : "ok");
 	return r;
@@ -1916,13 +2467,17 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 const char* instructions ()
 {
 	return "cubase-mcp edits the project that is open in Cubase, live. Typical loop: project_overview -> read with get_notes "
-	       "-> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> undo if it is "
-	       "worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "
+	       "-> change with write_notes / edit_notes / edit_time -> export_mix or analyze_audio the section -> take it back "
+	       "(see recovery) if it is worse. Formats used by all tools: a position is a bar number (1 = project start, 9.5 = middle of bar 9), "
 	       "\"bar.beat.sixteenth.tick\" (\"5.3.1.0\", 120 ticks per sixteenth), seconds (\"12.5s\") or a marker "
 	       "(\"marker:Chorus\" = its start, \"marker:Chorus@end\" = the end of a cycle marker). A track is its id from "
 	       "project_overview (\"trk_...\"), its 1-based index or its exact name. Note starts and lengths are in beats "
-	       "(quarter notes); pitches are MIDI numbers or names with C3 = 60. Every edit is one named undo step in Cubase. "
-	       "Ids (trk_, prt_, note_) stay valid while the objects exist; re-read after undo.";
+	       "(quarter notes); pitches are MIDI numbers or names with C3 = 60. Ids (trk_, prt_, note_) stay valid while the "
+	       "objects exist; re-read after undo. Every result of a change carries 'recovery': kind 'undo' = only steps in "
+	       "Cubase's undo history (undo with steps = undo_steps takes it back); 'restore' = not in the undo history (mixer, "
+	       "effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in "
+	       "'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a "
+	       "plug-in or instrument) unless the call passes discard: true.";
 }
 
 } // namespace CubaseMcp::Tools

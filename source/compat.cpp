@@ -63,6 +63,22 @@ const Build& build ()
 	return b;
 }
 
+// Keep in step with docs/compatibility.md.
+static const Verified kVerified[] = {
+    {"16.0.5.174", "650CCC20-0E17-32CD-904B-E153A0F9B983", "1.0.0", "2026-12-15",
+     "tests/live_test.py in a scratch project (every editing tool checked by its sound), protocol and stdio tests "
+     "against the extension"},
+};
+
+const Verified* verifiedBuild ()
+{
+	const Build& b = build ();
+	for (auto& v : kVerified)
+		if (b.inCubase && b.uuid == v.uuid)
+			return &v;
+	return nullptr;
+}
+
 json report ()
 {
 	const Build& b = build ();

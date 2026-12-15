@@ -776,6 +776,54 @@ json report ()
 	return json {{"fingerprints_from_build", kFpSourceBuild}, {"resolved", gLog}};
 }
 
+json probe (const std::vector<std::string>& ids)
+{
+	json out = json::object ();
+	for (auto& id : ids)
+	{
+		const CodePattern* p = nullptr;
+		{
+			std::lock_guard<std::mutex> lock (gMutex);
+			p = pattern (id.c_str ());
+		}
+		if (p)
+		{
+			try
+			{
+				if (p->kind == 2)
+					field (id.c_str ());
+				else
+					function (id.c_str ());
+			}
+			catch (const std::exception&) // recorded as missing in gLog
+			{
+			}
+		}
+		std::lock_guard<std::mutex> lock (gMutex);
+		if (!gLog.contains (id))
+		{
+			out[id] = p ? "missing" : "not_used_yet";
+			continue;
+		}
+		const json& e = gLog[id];
+		if (e.contains ("state"))
+		{
+			out[id] = e["state"];
+			continue;
+		}
+		// a virtual method: one state per class it was used on; the worst one counts
+		static const std::vector<std::string> order = {"exact", "moved", "similar", "missing"};
+		int worst = 0;
+		for (auto& [cls, c] : e.value ("classes", json::object ()).items ())
+		{
+			auto it = std::find (order.begin (), order.end (), c.value ("state", "missing"));
+			worst = std::max (worst, it == order.end () ? 3 : (int)(it - order.begin ()));
+		}
+		out[id] = order[worst];
+	}
+	return out;
+}
+
 void setCodeRangeForTests (const void* base, size_t size)
 {
 	std::lock_guard<std::mutex> lock (gMutex);

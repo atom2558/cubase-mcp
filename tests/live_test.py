@@ -4,7 +4,8 @@
 
     python3 tests/live_test.py [http://127.0.0.1:7720/mcp] [--keep]
 
-Use a scratch project: bars 1-3 must be silent before the test (the suite checks this). The suite adds its
+Use a new, empty scratch project that is never saved: the suite refuses any other project (scratch_guard.py),
+and bars 1-3 must be silent. The suite adds its
 own tracks (names starting with "LiveTest"), checks every mutating tool by what it does to the sound
 (analyze_audio renders the mix), and deletes those tracks again (--keep leaves them for inspection).
 It also prints how each Cubase internal was located (cubase_status). Run it after every Cubase update.
@@ -18,6 +19,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from scratch_guard import disposable  # noqa: E402
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 URL = ARGS[0] if ARGS else "http://127.0.0.1:7720/mcp"
@@ -115,6 +119,11 @@ def main():
     print(f"Cubase {cb.get('version')} {cb.get('arch')} {cb.get('build_uuid')} "
           f"(fingerprints from this build: {cb.get('same_build_as_fingerprints')})")
     if not report(bool(cb.get("running_in_cubase")), "running inside Cubase"):
+        return
+
+    # --- only in a disposable scratch project: the suite adds and deletes tracks and changes the mixer ---
+    ok, why = disposable(tool("project_overview"), [PREFIX])
+    if not report(ok, "the open project is a disposable scratch project", why):
         return
 
     # --- scratch project precondition (right after Cubase starts, its export may not be ready yet) ---
@@ -282,7 +291,7 @@ def main():
         except ToolError as e:
             report("no side-chain input" in str(e), "set_sidechain refuses a plug-in without side-chain input", str(e)[:100])
         for slot in (2, 1):
-            tool("set_insert", {"track": A, "slot": slot, "plugin": None})
+            tool("set_insert", {"track": A, "slot": slot, "plugin": None, "discard": True})
         tool("set_mixer", {"track": K, "output": "Stereo Out"})
         tool("update_track", {"track": K, "delete": True})
         created.remove(K)
@@ -301,7 +310,7 @@ def main():
         report(got is not None and got < -24, "set_plugin_params MidGain -12 dB cuts the 1 kHz sine", f"{got} LUFS")
         tool("set_insert", {"track": A, "slot": 1, "bypass": True})
         expect_lufs("set_insert bypass", -20)
-        tool("set_insert", {"track": A, "slot": 1, "plugin": None})
+        tool("set_insert", {"track": A, "slot": 1, "plugin": None, "discard": True})
         expect_lufs("set_insert remove", -20)
         report("DJ-Eq" not in json.dumps(tool("get_inserts", {"track": A})), "insert slot empty again")
     step("inserts", inserts)
@@ -338,9 +347,90 @@ def main():
         report(got is None or got < -40, "gate threshold above the signal closes the gate", f"{got} LUFS")
         tool("set_channel_strip", {"track": A, "module": "gate", "bypass": True})
         expect_lufs("gate bypassed", -20)
-        tool("set_channel_strip", {"track": A, "module": "gate", "load": None})
+        tool("set_channel_strip", {"track": A, "module": "gate", "load": None, "discard": True})
         expect_lufs("gate unloaded", -20)
     step("channel strip", channel_strip)
+
+    # --- recovery: every change says how to take it back (counted undo steps, restore calls, discard) ----
+    def recovery():
+        def restore(r):
+            for c in r["recovery"]["restore"]:
+                tool(c["tool"], c["arguments"])
+
+        def refused(name, args):
+            try:
+                tool(name, args)
+                return ""
+            except ToolError as e:
+                return str(e)
+
+        R = PREFIX + "Recover"
+        r = tool("add_track", {"type": "instrument", "name": R})
+        created.append(R)
+        report(r["recovery"] == {"kind": "undo", "undo_steps": 1}, "recovery: add_track is 1 counted undo step", json.dumps(r["recovery"]))
+        r = tool("write_notes", {"track": R, "start": 1, "notes": [{"pitch": 60}]})
+        report(r["recovery"]["undo_steps"] == 2 and r["undo_steps"] == 2, "recovery: write_notes creating a part = 2 steps",
+               json.dumps(r["recovery"]))
+        r = tool("write_notes", {"track": R, "start": 1, "notes": [{"pitch": 64, "start": 1}]})
+        report(r["recovery"]["undo_steps"] == 1, "recovery: write_notes into the existing part = 1 step", json.dumps(r["recovery"]))
+        tool("undo", {"steps": 3})
+        report(not any(p.get("notes") for p in tool("get_notes", {"track": R}).get("parts", [])),
+               "recovery: undo with the counted steps removes part and notes")
+
+        m0 = tool("get_mixer", {"track": A})["channels"][0]
+        r = tool("set_mixer", {"track": A, "volume_db": -9, "pan": 40})
+        report(r["recovery"]["kind"] == "restore" and r["recovery"]["undo_steps"] == 0, "recovery: set_mixer is a restore", json.dumps(r["recovery"]))
+        restore(r)
+        m1 = tool("get_mixer", {"track": A})["channels"][0]
+        report(abs(m1["volume_db"] - m0["volume_db"]) < 0.01 and abs(m1["pan"] - m0["pan"]) < 0.01, "recovery: set_mixer restore", f"{m0} -> {m1}")
+        expect_lufs("recovery: level back after the mixer restore", -20)
+
+        e0 = tool("get_channel_strip", {"track": A, "params": False})["eq"]
+        restore(tool("set_channel_eq", {"track": A, "bands": [{"band": 2, "on": True, "freq_hz": 1000, "gain_db": -12}]}))
+        report(tool("get_channel_strip", {"track": A, "params": False})["eq"] == e0, "recovery: set_channel_eq restore")
+
+        r = tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})
+        report(r["recovery"]["kind"] == "restore", "recovery: an insert into an empty slot can be removed", json.dumps(r["recovery"]))
+        p0 = tool("get_plugin_params", {"track": A, "slot": 1})["params"]
+        restore(tool("set_plugin_params", {"track": A, "slot": 1, "params": [{"name": "MidGain", "value": -12}]}))
+        p1 = tool("get_plugin_params", {"track": A, "slot": 1})["params"]
+        report([p["normalized"] for p in p0] == [p["normalized"] for p in p1], "recovery: set_plugin_params restore")
+        e = refused("set_insert", {"track": A, "slot": 1, "plugin": "Compressor"})
+        report("discard" in e and "DJ-Eq" in json.dumps(tool("get_inserts", {"track": A})),
+               "recovery: replacing a plug-in is refused without discard and changes nothing", e[:120])
+        r = tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})
+        report(r["recovery"]["kind"] == "unchanged", "recovery: the same plug-in again is unchanged", json.dumps(r["recovery"]))
+        r = tool("set_insert", {"track": A, "slot": 1, "plugin": "Compressor", "discard": True})
+        report(r["recovery"]["kind"] == "lost" and "DJ-Eq" in r["recovery"]["lost"][0], "recovery: discard reports what is lost",
+               json.dumps(r["recovery"]))
+        tool("set_insert", {"track": A, "slot": 1, "plugin": None, "discard": True})
+        expect_lufs("recovery: inserts cleaned up", -20)
+
+        r = tool("set_channel_strip", {"track": A, "module": "compressor", "load": "Standard Compressor"})
+        report(r["recovery"]["restore"][0]["arguments"].get("load", 1) is None, "recovery: a module into an empty slot can be unloaded")
+        e = refused("set_channel_strip", {"track": A, "module": "compressor", "load": "Tube Compressor"})
+        report("discard" in e, "recovery: replacing a strip module is refused without discard", e[:120])
+        restore(r)
+
+        r = tool("set_instrument", {"track": R, "plugin": "Retrologue"})
+        report(r["recovery"]["kind"] == "restore", "recovery: an instrument on an empty track can be removed", json.dumps(r["recovery"]))
+        e = refused("set_instrument", {"track": R, "plugin": "Groove Agent SE"})
+        report("discard" in e, "recovery: replacing an instrument is refused without discard", e[:120])
+        restore(r)
+        report(tool("get_inserts", {"track": R}).get("instrument") is None, "recovery: instrument removed by the restore call")
+
+        l0 = tool("locators")
+        report("recovery" not in l0, "recovery: reading the locators reports none")
+        restore(tool("locators", {"left": 2, "right": 3}))
+        report(tool("locators")["left"] == l0["left"], "recovery: locators restore")
+        u = tool("undo")
+        report(u["recovery"]["restore"][0]["arguments"] == {"steps": 1, "redo": True}, "recovery: undo is restored by redo", json.dumps(u["recovery"]))
+        restore(u)
+        e = refused("write_notes", {"track": A, "start": 1, "notes": [{"pitch": 60}]})
+        report(e and "Recovery" not in e, "recovery: a refused edit recorded no undo step", e[:120])
+        tool("update_track", {"track": R, "delete": True})
+        created.remove(R)
+    step("recovery", recovery)
 
     def plugins():
         fx = tool("list_plugins", {"track": A})
@@ -653,7 +743,7 @@ def main():
         except ToolError:
             report(True, "load_preset refuses a missing file")
         for slot in (1, 3):
-            tool("set_insert", {"track": K, "slot": slot, "plugin": None})
+            tool("set_insert", {"track": K, "slot": slot, "plugin": None, "discard": True})
         report(tool("get_inserts", {"track": K}).get("inserts") == [], "inserts removed again")
     step("presets", presets)
 

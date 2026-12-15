@@ -7,6 +7,7 @@
 #include "nlohmann/json.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace Abi {
 
@@ -37,6 +38,11 @@ bool read (const void* p, void* out, size_t n);
 
 /** How every dependency resolved so far was found (for cubase_status). */
 nlohmann::json report ();
+
+/** Locates the given code patterns, functions, data and fields now (without calling anything) and returns
+ *  {id: state} with state exact, moved, similar or missing; ids that are not code patterns (virtual methods) report
+ *  their state from earlier calls, or "not_used_yet". Never throws. */
+nlohmann::json probe (const std::vector<std::string>& ids);
 
 /** Tests: treat [base, base + size) as the code to search and accept these pointers as code. */
 void setCodeRangeForTests (const void* base, size_t size);

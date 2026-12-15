@@ -1,0 +1,46 @@
+name: Something stopped working
+description: A tool or feature that worked before gives an error, does the wrong thing or crashes Cubase.
+labels: ["regression"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please reproduce it in a new, empty project if you can, and do not paste project
+        names, file paths or musical content you do not want to share.
+  - type: input
+    id: tool
+    attributes:
+      label: Tool or feature
+      placeholder: e.g. write_notes, export_mix, the stdio bridge
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal steps
+      description: The smallest sequence that shows the problem, starting from an empty project. Tool calls with their arguments are ideal.
+      placeholder: |
+        1. add_track {"type": "instrument"}
+        2. write_notes {"track": 1, "start": 1, "notes": [{"pitch": "C3"}]}
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+      description: Include the error text or the result.
+    validations:
+      required: true
+  - type: input
+    id: last-good
+    attributes:
+      label: Last version where it worked
+      placeholder: e.g. Cubase MCP 1.0.0 with Cubase 16.0.5
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic report
+      description: Output of the `diagnostics` tool (ask your assistant to run it). It contains versions and feature checks, no project names, paths or musical content; check it before you paste it.
+      render: json
+    validations:
+      required: true

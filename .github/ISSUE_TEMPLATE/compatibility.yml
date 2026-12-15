@@ -1,0 +1,48 @@
+name: Cubase version report
+description: Report how Cubase MCP works with a Cubase build, including builds that work fine.
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports for new Cubase builds keep the compatibility table up to date. Run the checks in a new, empty
+        project and close it without saving afterwards.
+  - type: input
+    id: cubase
+    attributes:
+      label: Cubase build
+      description: From the `diagnostics` tool or Cubase's About box.
+      placeholder: e.g. Cubase Pro 16.0.10.120
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: e.g. macOS 27.2
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall
+      options:
+        - Everything I tried works
+        - Some features are unavailable or wrong
+        - The extension does not load or does not connect
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic report
+      description: Output of the `diagnostics` tool. It lists which features were verified, are untested or unavailable on this build, without project names, paths or musical content.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: live
+    attributes:
+      label: Live test result (optional)
+      description: If you build from source, the summary of `python3 tests/live_test.py` in a scratch project.
+      render: text

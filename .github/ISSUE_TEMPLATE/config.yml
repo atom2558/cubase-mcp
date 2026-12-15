@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Roadmap
+    url: https://github.com/johannhartmann/cubase-mcp/issues/1
+    about: What is planned and in which order.
+  - name: Contributing guide
+    url: https://github.com/johannhartmann/cubase-mcp/blob/main/CONTRIBUTING.md
+    about: Build, tests with and without Cubase, scratch projects.

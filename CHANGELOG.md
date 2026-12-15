@@ -14,9 +14,10 @@ First official release.
 - `cubase-mcp-stdio`: a stdio bridge for clients that only start local servers as processes (Claude Desktop).
   It answers on its own while Cubase is not running and announces the tools once the extension is reachable.
 - `cubase-mcp.mcpb`: MCP bundle for Claude Desktop and other MCPB clients (one click to install).
-- Listed in the official MCP Registry as `io.github.johannhartmann/cubase-mcp`.
-- Release builds are made by GitHub Actions; Developer ID signing and notarization are used when the certificate
-  is configured.
+- Signed and notarized releases are listed in the official MCP Registry as `io.github.johannhartmann/cubase-mcp`.
+- Release builds are made by GitHub Actions from a version tag. Every file is checked before publication
+  (`scripts/verify_release.sh`: checksums, signatures, versions, the `.mcpb` checksum in `server.json`); a public
+  release requires Developer ID signing and accepted notarization, otherwise the tag becomes a prerelease.
 
 ### Tools
 - Notes and controllers: `get_notes`, `write_notes`, `edit_notes`, `quantize_notes`, `humanize_notes`,
@@ -31,6 +32,25 @@ First official release.
   before); a cancelled render stops in Cubase within about a second and leaves no file.
 - MCP 2026-07-28 (stateless) and the handshake revisions 2024-11-05 to 2025-11-25 on one endpoint.
 - Internals of Cubase are found at run time by their code, not by fixed addresses; `cubase_status` reports how.
+
+### Recovery
+- Every result of a change carries `recovery`: the undo steps the call actually recorded in Cubase (counted, also
+  when a call fails half-way), the exact calls that restore mixer, send, EQ, strip, plug-in parameter, bypass,
+  side-chain and locator values (which Cubase does not undo), or what was lost.
+- Replacing or removing a loaded plug-in, strip module or instrument loses its settings and is refused unless the
+  call passes `discard: true`. Loading the same plug-in again keeps it.
+- The documentation no longer claims that every edit is one undo step.
+
+### Compatibility and diagnostics
+- `diagnostics`: per feature verified, untested or unavailable on the running Cubase build, with the reason and
+  what to do; how the internals were found; tool call and failure counts. No project or track names, paths,
+  musical content, arguments or error texts. `cubase_status` lists the feature states.
+- [docs/compatibility.md](docs/compatibility.md): the checked builds with their evidence.
+- The live suite and the agent evaluation refuse to run in anything but a new, empty scratch project.
+
+### Contributing
+- [CONTRIBUTING.md](CONTRIBUTING.md), issue forms for regressions, Cubase version reports and musical feature
+  requests, [SECURITY.md](SECURITY.md).
 
 ### Tested with
 - Cubase Pro 16.0.5, macOS 27 on Apple silicon.

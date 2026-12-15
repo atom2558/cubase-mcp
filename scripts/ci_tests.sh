@@ -4,7 +4,7 @@
 #
 # Runs every test that needs no Cubase against a build and writes one log per suite:
 #   scripts/ci_tests.sh [build-dir] [results-dir] [port]
-# ABI resolver, then protocol, audio and stdio bridge tests against the test host.
+# ABI resolver, the scratch-project guard, then protocol, audio and stdio bridge tests against the test host.
 set -uo pipefail
 BUILD="${1:-build}"; OUT="${2:-test-results}"; PORT="${3:-7799}"
 BIN="$BUILD/bin/Release"
@@ -16,6 +16,7 @@ run() { # run name command...
     if "$@" 2>&1 | tee "$OUT/$name.log"; then :; else FAILED+=("$name"); fi
 }
 run abi_test "$BIN/cubase-mcp-abi-test"
+run scratch_guard_test python3 tests/scratch_guard_test.py
 "$BIN/cubase-mcp-testhost" "$PORT" >"$OUT/testhost.log" 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT

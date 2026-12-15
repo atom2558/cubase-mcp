@@ -13,6 +13,10 @@
 
 namespace CubaseMcp::ProjectApi {
 
+/** Number of undo steps this extension has recorded in Cubase's history so far; the difference across a call is
+ *  the number of steps that call added (also when it failed half-way). */
+int undoStepsRecorded ();
+
 /** Tempo + time signature map: converts seconds <-> quarter-note beats <-> bar positions. */
 class TimeMap
 {

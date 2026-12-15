@@ -26,6 +26,9 @@ import tempfile
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from scratch_guard import disposable  # noqa: E402
+
 URL = os.environ.get("CUBASE_MCP_URL", "http://127.0.0.1:7720/mcp")
 P = "EV "  # prefix of everything the evaluation creates
 
@@ -617,6 +620,9 @@ def main():
         sys.exit("cubase-mcp is not running inside Cubase")
     if any(n.startswith(P) for n in track_names()):
         sys.exit(f"the project already has tracks starting with '{P}': use an empty scratch project")
+    ok, why = disposable(tool("project_overview"), [P])
+    if not ok:
+        sys.exit(why)
     cfg = os.path.join(TMP, "mcp.json")
     with open(cfg, "w") as f:
         json.dump({"mcpServers": {"cubase": {"type": "http", "url": URL}}}, f)

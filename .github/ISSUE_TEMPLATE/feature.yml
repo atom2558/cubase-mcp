@@ -1,0 +1,29 @@
+name: Musical feature request
+description: Something you would like to ask your assistant to do in Cubase.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: request
+    attributes:
+      label: What you would ask for
+      description: Say it the way you would say it to the assistant, as a musician.
+      placeholder: "Make the bass follow the kick drum in the chorus, but keep the notes."
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What the result should sound like or look like
+      description: How you would check that it worked (in the editor, by listening, a measurement).
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How you do it in Cubase today
+      description: Menus, editors, key commands or plug-ins you use for it by hand, if any.
+  - type: textarea
+    id: recovery
+    attributes:
+      label: Taking it back
+      description: If you do not like the result, what should be restored?

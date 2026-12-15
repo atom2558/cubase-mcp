@@ -4,9 +4,17 @@ An [MCP](https://modelcontextprotocol.io) server that runs **inside Cubase Pro 1
 live: read and write MIDI notes, create and rename tracks, insert or cut out sections, render a range to an
 audio file to listen to it, and undo. It is built for an iterative loop:
 
-> edit a section → render it and listen → change it → undo what got worse
+> edit a section → render it and listen → change it → take back what got worse
 
-Every edit is one named undo step in Cubase and appears in Cubase's editors immediately.
+Changes appear in Cubase's editors immediately. Every result of a change says how to take it back
+(`recovery`):
+
+| What changed | How it comes back |
+|---|---|
+| Notes, controllers, parts, tracks, arrangement, tempo, time signature, markers, automation | Cubase undo steps; the result counts them (`undo_steps`; `write_notes` that creates a part takes 2) |
+| Volume, pan, mute, solo, routing, sends, channel EQ, strip modules, plug-in parameters, bypass, locators | Not in Cubase's undo history: the result holds the exact call that puts the old values back |
+| Replacing or removing a plug-in, a strip module or an instrument | Its settings are lost for good: refused unless the call says `discard: true` |
+| `run_command` | Depends on the Cubase command: reported as unknown |
 
 cubase-mcp is a VST3 plug-in that Cubase loads as an extension. It drives Cubase's own internal project and
 edit interfaces, worked out by reverse engineering ([docs/internals.md](docs/internals.md)). It does not script
@@ -16,7 +24,8 @@ the UI, needs no MIDI Remote scripts and opens no dialogs.
 > undocumented and may change with any Cubase update. Save your project before you let an agent loose on it.
 > The internals are not pinned to that build: cubase-mcp recognizes the code it needs at run time and follows
 > methods that moved; only what cannot be found unambiguously is refused. `cubase_status` shows how each was
-> found ([docs/robustness.md](docs/robustness.md)).
+> found ([docs/robustness.md](docs/robustness.md)); `diagnostics` shows per feature whether it is verified on the
+> running build ([docs/compatibility.md](docs/compatibility.md)).
 
 ## What it can do
 
@@ -165,65 +174,15 @@ Releases are built by GitHub Actions from a version tag; see [docs/release.md](d
 
 ## Development
 
-The MCP server can run without Cubase in a test host that answers "not connected" for everything that needs
-Cubase:
-
-```bash
-build/bin/Release/cubase-mcp-testhost 7799 &
-```
-
-```bash
-python3 tests/protocol_test.py http://127.0.0.1:7799/mcp
-```
-
-```bash
-python3 tests/audio_test.py http://127.0.0.1:7799/mcp
-```
-
-```bash
-python3 tests/stdio_test.py build/bin/Release/cubase-mcp-stdio 7799
-```
-
-`stdio_test.py` checks the stdio bridge in both protocol eras and without a server. `audio_test.py` checks `analyze_audio` against reference signals (EBU Tech 3341/3342 loudness, true peak, file formats,
-spectrum, comparison).
-
-In Cubase, with an empty scratch project open, the live suite checks every editing tool by what it does to the sound
-(after each Cubase update):
-
-```bash
-python3 tests/live_test.py
-```
-
-The agent evaluation measures how well a model gets musicians' requests done with the tools: 26 tasks
-(quantize, transpose, write a beat, mix, effects, markers, automation, presets, audio quantize, loudness ...),
-each set up in the scratch project, handed to Claude Code in print mode with only the cubase-mcp tools, and
-checked in Cubase. It reports success, tool calls, tool errors, tokens and cost per task; use it before changing
-tool descriptions or merging tools. It needs a signed-in Claude Code CLI and spends model usage:
-
-```bash
-python3 tests/agent_eval.py --list
-```
-
-```bash
-python3 tests/agent_eval.py --model sonnet --out eval.json
-```
-
-The protocol test also runs against the real extension (`http://127.0.0.1:7720/mcp`). After changing tools,
-regenerate the reference:
-
-```bash
-CUBASE_MCP_DEBUG=1 build/bin/Release/cubase-mcp-testhost 7799 &
-```
-
-```bash
-python3 scripts/gen_tool_docs.py http://127.0.0.1:7799/mcp > docs/tools.md
-```
-
-How the pieces fit together: [docs/architecture.md](docs/architecture.md). Cubase internals and the
-reverse-engineering tools: [docs/internals.md](docs/internals.md), [docs/re/](docs/re/).
+Build, tests with and without Cubase, scratch projects, the agent evaluation and how to change tools:
+[CONTRIBUTING.md](CONTRIBUTING.md). How the pieces fit together: [docs/architecture.md](docs/architecture.md).
+Cubase internals and the reverse-engineering tools: [docs/internals.md](docs/internals.md), [docs/re/](docs/re/).
 
 ## Troubleshooting
 
+- **What works with my Cubase build?** Ask the assistant for `diagnostics`: every feature is verified, untested or
+  unavailable on the running build, with the reason ([docs/compatibility.md](docs/compatibility.md)). Attach that
+  report to issues; it contains no project names, paths or musical content.
 - **Log:** `~/Library/Logs/CubaseMCP.log` (requests, tool calls, errors).
 - **`not connected` / host not available:** the extension is not active in Cubase.
 - **Connection refused:** Cubase is not running, the extension is not loaded, or another process uses port 7720

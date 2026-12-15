@@ -31,6 +31,19 @@ using namespace Steinberg;
 
 namespace CubaseMcp::ProjectApi {
 
+/** Undo steps recorded in Cubase's history by this extension (edit transactions and registered macros). */
+static std::atomic<int> gUndoSteps {0};
+int undoStepsRecorded () { return gUndoSteps.load (); }
+
+/** Refuses a change that would throw away settings nothing can restore, unless the call says discard: true. */
+static void requireDiscard (const json& args, const std::string& what)
+{
+	if (!args.value ("discard", false))
+		throw std::runtime_error ("this would replace " + what + ", and its settings cannot be restored afterwards (Cubase "
+		                          "has no undo step for it). Pass discard: true to confirm, or use a free slot or another "
+		                          "track.");
+}
+
 //========================================================================
 // Time map
 //========================================================================
@@ -646,7 +659,10 @@ struct Edit
 	void commit (const std::string& label)
 	{
 		if (changes)
+		{
 			vcall<void> (e, Slot::Commit, s.project, label.c_str ());
+			++gUndoSteps;
+		}
 		changes = 0;
 	}
 };
@@ -1251,6 +1267,7 @@ void* createGroupIn (void* folderTop, const std::function<void (void* track)>& b
 	void* project = projectOf (folderTop);
 	void* undoName = resString (Abi::dataRef ("AddTrack undo name"));
 	reg (macro, undoName, project); // registers the executed macro as one undo step
+	++gUndoSteps;
 	((FUnknown*)macro)->release ();
 	return track;
 }
@@ -3217,6 +3234,11 @@ json setInstrument (const json& args)
 		}
 		else
 			vcall<void> (et, FxSlot::UpdateRange);
+		int32 current = vcall<int32> (et, MixSlot::GetValue);
+		if (current == value)
+			return json {{"track", Session::name (t->po)}, {"instrument", value ? json (valueString (et)) : json (nullptr)}, {"unchanged", true}};
+		if (current > 0)
+			requireDiscard (args, "the instrument " + valueString (et) + " of '" + Session::name (t->po) + "'");
 		vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
 		if (vcall<int32> (et, MixSlot::GetValue) != value)
 			throw std::runtime_error ("Cubase did not accept the instrument");
@@ -3524,6 +3546,11 @@ json loadPreset (const json& args)
 			                                     : ((FirstFree)Abi::function ("InsertSlots::firstFree")) (inserts);
 			if (index < 0)
 				throw std::runtime_error ("no free insert slot on '" + Session::name (t.po) + "' (give a slot to replace)");
+			{
+				void* et = effectType (insertController (s, args), index + 1);
+				if (et && vcall<int32> (et, MixSlot::GetValue) > 0)
+					requireDiscard (args, valueString (et) + " in insert slot " + std::to_string (index + 1));
+			}
 			if (!(((LoadInto)Abi::function ("InsertSlots::loadPreset")) (inserts, index, medium) & 1))
 				throw std::runtime_error ("Cubase did not load the preset into insert slot " + std::to_string (index + 1));
 			void* ctl = insertController (s, args);
@@ -3532,6 +3559,11 @@ json loadPreset (const json& args)
 			             {"slot", index + 1},
 			             {"loaded", true},
 			             {"inserts", insertsJson (ctl)}};
+		}
+		{
+			void* inst = lookupValue (insertController (s, args), "effectType", "VstEffectTypeValue");
+			if (inst && vcall<int32> (inst, MixSlot::GetValue) > 0)
+				requireDiscard (args, "the instrument " + valueString (inst) + " and its sound on '" + Session::name (t.po) + "'");
 		}
 		alignas (16) unsigned char list[64] = {0};
 		((ListInit)Abi::function ("ObjectList::init")) (list, 0, -1);
@@ -3581,9 +3613,15 @@ json setInsert (const json& args)
 			}
 			else
 				vcall<void> (et, FxSlot::UpdateRange);
-			vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
-			if (vcall<int32> (et, MixSlot::GetValue) != value)
-				throw std::runtime_error ("Cubase did not accept the plug-in for this slot");
+			int32 current = vcall<int32> (et, MixSlot::GetValue);
+			if (current != value) // the same plug-in again keeps the running one and its settings
+			{
+				if (current > 0)
+					requireDiscard (args, valueString (et) + " in insert slot " + std::to_string (slot));
+				vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
+				if (vcall<int32> (et, MixSlot::GetValue) != value)
+					throw std::runtime_error ("Cubase did not accept the plug-in for this slot");
+			}
 		}
 		if (args.contains ("bypass"))
 		{
@@ -3964,6 +4002,8 @@ json setChannelStrip (const json& args)
 			}
 			if (vcall<int32> (et, MixSlot::GetValue) != value)
 			{
+				if (vcall<int32> (et, MixSlot::GetValue) > 0)
+					requireDiscard (args, "the module " + valueString (et));
 				vcall<void> (iface (et, "Steinberg::IValue2"), FxSlot::SetInt, (int32)value);
 				if (vcall<int32> (et, MixSlot::GetValue) != value)
 					throw std::runtime_error ("Cubase did not accept the module");
@@ -4801,8 +4841,9 @@ json setTempo (const json& a, const TimeMap& tm)
 				throw std::runtime_error ("the tempo track is switched off in this project (fixed tempo): only the tempo of "
 				                          "the whole song can be set (leave out 'at' and 'until'), or switch the tempo "
 				                          "track on in Cubase");
+			float previous = vcall<float> (mt.track, MusicSlot::FixedTempo);
 			vcall<void> (mt.track, MusicSlot::SetFixedTempo, (float)bpm, (float)0);
-			return json {{"fixed_tempo", vcall<float> (mt.track, MusicSlot::FixedTempo)}, {"undo_steps", 0},
+			return json {{"fixed_tempo", vcall<float> (mt.track, MusicSlot::FixedTempo)}, {"previous_fixed_tempo", previous}, {"undo_steps", 0},
 			             {"note", "fixed tempo (tempo track off): Cubase cannot undo this change; set the old value again"}};
 		}
 		auto ev = tempoEvents (mt);

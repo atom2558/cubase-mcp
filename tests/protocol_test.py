@@ -53,6 +53,7 @@ check("initialize negotiates the asked version", res.get("protocolVersion") == "
 check("serverInfo name cubase-mcp", res.get("serverInfo", {}).get("name") == "cubase-mcp", res)
 check("tools capability", "tools" in res.get("capabilities", {}), res)
 check("instructions present", bool(res.get("instructions")), res)
+instructions = res.get("instructions", "")
 
 st, r = rpc("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
 check("unknown version -> server offers a supported one", r["result"]["protocolVersion"] in ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"), r)
@@ -154,6 +155,7 @@ check("2026: discover has instructions, serverInfo and cache hints",
 st, r = modern("tools/list")
 res = r.get("result", {})
 names2 = [t["name"] for t in res.get("tools", [])]
+res_tools = res.get("tools", [])
 check("2026: tools/list without initialize", st == 200 and res.get("resultType") == "complete" and "cubase_status" in names2
       and isinstance(res.get("ttlMs"), int) and "cacheScope" in res, (st, list(res)))
 st2, r2 = modern("tools/list")
@@ -183,6 +185,28 @@ st, r = request("POST", {"jsonrpc": "2.0", "method": "notifications/cancelled", 
 check("2026: notification -> 202", st == 202, st)
 st, r = modern("tools/list", headers={"Mcp-Session-Id": "abc"})
 check("2026: a session id is ignored", st == 200, st)
+
+# --- recovery (issue #4): honest descriptions, discard where settings get lost --------
+tools_by_name = {t["name"]: t for t in res_tools}
+for name in ("set_insert", "set_instrument", "load_preset", "set_channel_strip"):
+    check(f"{name} has 'discard'", "discard" in tools_by_name.get(name, {}).get("inputSchema", {}).get("properties", {}))
+check("no tool claims every edit is one undo step",
+      not any("every edit is one" in (t.get("description") or "").lower() for t in res_tools))
+check("instructions explain recovery", "recovery" in (instructions or "") and "discard" in (instructions or ""))
+for name in ("set_mixer", "set_send", "set_channel_eq", "set_plugin_params"):
+    check(f"{name} says it is not an undo step and points at recovery",
+          "not an undo step" in tools_by_name[name]["description"].lower() or "not undo steps" in tools_by_name[name]["description"].lower())
+
+# --- diagnostics (issue #5): read-only, nothing personal, a status per feature ----------
+st, r = modern("tools/call", {"name": "diagnostics", "arguments": {}}, name="diagnostics")
+d = r.get("result", {}).get("structuredContent", {})
+check("diagnostics answers", st == 200 and d.get("cubase_mcp") and isinstance(d.get("features"), list), (st, r))
+check("diagnostics: every feature has a status and a reason or evidence",
+      all(f.get("status") in ("verified", "untested", "unavailable") and (f.get("reason") or f.get("evidence")) for f in d.get("features", [])))
+check("diagnostics is read-only", tools_by_name.get("diagnostics", {}).get("annotations", {}).get("readOnlyHint") is True)
+check("diagnostics carries no paths", "/Users/" not in json.dumps(d) and "/Volumes/" not in json.dumps(d))
+st, r = modern("tools/call", {"name": "cubase_status", "arguments": {}}, name="cubase_status")
+check("cubase_status lists the feature states", isinstance(r.get("result", {}).get("structuredContent", {}).get("features"), dict))
 
 # --- chunked request body --------------------------------------------------------
 c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)

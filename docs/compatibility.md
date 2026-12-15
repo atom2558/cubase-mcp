@@ -1,0 +1,40 @@
+# Compatibility
+
+cubase-mcp needs **Cubase Pro 16 on macOS with Apple silicon**. It is not pinned to a Cubase build: it finds the
+internals it needs by their code in whatever build runs ([robustness.md](robustness.md)). After a Cubase update,
+features keep working unless Cubase changed exactly what they need; only those features stop, with a reason.
+
+## What the extension reports
+
+Ask your assistant for `diagnostics` (or look at `features` in `cubase_status`). Every feature has one of three
+states:
+
+| State | Meaning |
+|---|---|
+| **verified** | This Cubase build passed the live suite with this version of cubase-mcp (table below). |
+| **untested** | Everything the feature needs was found in this build, but the build has not been checked with the live suite. It most likely works. |
+| **unavailable** | Something the feature needs is missing or the read-only check failed. Its tools refuse to run instead of guessing; every other feature keeps working. The reason says what is missing. |
+
+The features: reading the project, MIDI editing, tracks, arrangement (time, tempo, markers, automation, audio
+events), mixer (with sends and side-chains), effects (inserts, parameters, channel strip, instruments), presets,
+rendering and analysis, transport (locators, undo, Cubase commands).
+
+The diagnostics report contains versions, the feature states, which internals were found and how, and how often
+each tool was called and failed. It contains no project or track names, file paths, musical content, tool arguments
+or error texts. Read it before you attach it to an issue.
+
+## Checked builds
+
+| Cubase | Build UUID (arm64) | macOS | cubase-mcp | Date | Evidence |
+|---|---|---|---|---|---|
+| Pro 16.0.5.174 | 650CCC20-0E17-32CD-904B-E153A0F9B983 | 27.2 | 1.0.0 | 2026-12-15 | `tests/live_test.py`: 167 checks, 0 failures (every editing tool checked by its sound, recovery of every kind of change); protocol and stdio tests against the extension |
+
+To add a build: run the live suite in a new, empty scratch project (it refuses any other project), then add the
+row here and the entry in `kVerified` in `source/compat.cpp`. Reports from users go through the
+[Cubase version report](https://github.com/johannhartmann/cubase-mcp/issues/new?template=compatibility.yml) form.
+
+## Checks that change the project
+
+The live suite and the agent evaluation add tracks, write notes and change the mixer. They run only in a project
+Cubase just created and that holds nothing but what the checks make themselves (`tests/scratch_guard.py`). A song
+whose first bars happen to be silent is refused, because it has other tracks and parts.
