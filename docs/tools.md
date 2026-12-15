@@ -78,6 +78,7 @@ Generated from `tools/list` of cubase-mcp 1.0.0 by `scripts/gen_tool_docs.py`. D
 | [`cubase_status`](#cubase_status) | Connection status | read-only, idempotent |
 | [`diagnostics`](#diagnostics) | Diagnostic report | read-only, idempotent |
 | [`debug_runloop`](#debug_runloop) | Main run loop mode (debug) | read-only |
+| [`debug_windows`](#debug_windows) | Cubase's windows (debug) |  |
 | [`debug_inspect`](#debug_inspect) | Inspect host objects (debug) | destructive |
 | [`get_events`](#get_events) | What happened in Cubase | read-only, idempotent |
 | [`wait_for_event`](#wait_for_event) | Wait for the user | read-only |
@@ -890,12 +891,13 @@ Start or stop playback, switch recording or cycle on or off, move the project cu
 
 **Run a Cubase command**
 
-Execute any Cubase command from the Key Commands catalogue (English internal names, see list_commands), e.g. {category: 'Edit', name: 'Split At Cursor'} or {category: 'MIDI', name: 'Quantize'}. Commands act on the current selection and cursor like the menu item. Commands that open dialogs wait for the user. check_only reports whether the command is currently available without running it.
+Execute any Cubase command from the Key Commands catalogue (English internal names, see list_commands), e.g. {category: 'Edit', name: 'Split At Cursor'} or {category: 'MIDI', name: 'Quantize'}. Commands act on the current selection and cursor like the menu item, in the Cubase window that has the focus, like a key command (the result names it as window: after a project is opened the Pool may have it, and Select All then selects in the Pool). in: 'project' first gives the focus to the project window, for commands on parts, tracks and the arrangement; leave it out for a command meant for an editor you opened. Commands that open dialogs wait for the user. check_only reports whether the command is currently available without running it.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `category` | string | yes | Command category |
 | `check_only` | boolean |  | Only check |
+| `in` | `focused` \| `project` |  | Window the command acts in: the focused one (default) or the project window |
 | `name` | string | yes | Command name |
 
 ## list_commands
@@ -935,6 +937,16 @@ Reverse-engineering aid, runs off the main thread: the main run loop's current m
 |---|---|---|---|
 | `probe` | boolean |  |  |
 
+## debug_windows
+
+**Cubase's windows (debug)**
+
+Reverse-engineering aid: Cubase's windows front to back (number, title, class, key, main, size); with make_key, makes that window key first.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `make_key` | integer |  |  |
+
 ## debug_inspect
 
 **Inspect host objects (debug)**
@@ -962,7 +974,7 @@ Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | 
 
 **What happened in Cubase**
 
-Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, markers, tempo; with the change sets it may conflict with), moved faders or mute/solo buttons, started or stopped playback, opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest events; with the cursor of an earlier answer: what came after it. Every other tool result already lists what happened since your previous call (since_your_last_call). Changes nothing.
+Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, markers, tempo; with the change sets it may conflict with), moved faders, mute/solo, inserts, sends or the EQ, started or stopped playback, opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest events; with the cursor of an earlier answer: what came after it. Every other tool result already lists what happened since your previous call (since_your_last_call). Changes nothing.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

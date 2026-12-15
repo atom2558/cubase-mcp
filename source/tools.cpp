@@ -2451,17 +2451,39 @@ t.push_back ({"list_presets",
 	              "Run a Cubase command",
 	              "Execute any Cubase command from the Key Commands catalogue (English internal names, see list_commands), "
 	              "e.g. {category: 'Edit', name: 'Split At Cursor'} or {category: 'MIDI', name: 'Quantize'}. Commands act on "
-	              "the current selection and cursor like the menu item. Commands that open dialogs wait for the user. "
-	              "check_only reports whether the command is currently available without running it.",
-	              obj ({{"category", str ("Command category")}, {"name", str ("Command name")}, {"check_only", boolean ("Only check")}},
+	              "the current selection and cursor like the menu item, in the Cubase window that has the focus, like a key "
+	              "command (the result names it as window: after a project is opened the Pool may have it, and Select All "
+	              "then selects in the Pool). in: 'project' first gives the focus to the project window, for commands on "
+	              "parts, tracks and the arrangement; leave it out for a command meant for an editor you opened. Commands "
+	              "that open dialogs wait for the user. check_only reports whether the command is currently available "
+	              "without running it.",
+	              obj ({{"category", str ("Command category")}, {"name", str ("Command name")}, {"check_only", boolean ("Only check")},
+	                    {"in", {{"type", "string"}, {"enum", {"focused", "project"}}, {"description", "Window the command acts in: the focused one (default) or the project window"}}}},
 	                   {"category", "name"}),
 	              {false, true, false},
 	              [] (const json& a) {
+		              std::string in = a.value ("in", "focused");
+		              if (in != "focused" && in != "project")
+			              throw std::runtime_error ("in: 'focused' or 'project'");
+		              std::string project = in == "project" ? P::projectBrief ().value ("name", "") : std::string ();
+		              bool found = true;
+		              std::string window;
+		              MacUI::runOnMainAnyMode ([&] {
+			              if (in == "project")
+				              if (long w = MacUI::projectWindow (project); !(found = w && MacUI::makeKey (w)))
+					              return;
+			              window = MacUI::keyWindowTitle ();
+		              }, 2000);
+		              if (!found)
+			              throw std::runtime_error ("the project window of '" + project + "' was not found (is a project open?)");
 		              auto r = Introspect::command (a.value ("category", ""), a.value ("name", ""), a.value ("check_only", false));
 		              if (r.contains ("error"))
 			              throw std::runtime_error (r["error"].get<std::string> ());
 		              if (r.contains ("executed") && !r["executed"].get<bool> ())
-			              throw std::runtime_error ("Cubase did not execute the command (unknown or not available now)");
+			              throw std::runtime_error ("Cubase did not execute the command (unknown or not available now" +
+			                                        (window.empty () ? std::string (")") : "; the focused window is '" + window + "')"));
+		              if (!window.empty ())
+			              r["window"] = window;
 		              return r;
 	              }});
 
@@ -2548,6 +2570,25 @@ t.push_back ({"list_presets",
 		              return r;
 	              },
 	              true});
+	t.push_back ({"debug_windows",
+	              "Cubase's windows (debug)",
+	              "Reverse-engineering aid: Cubase's windows front to back (number, title, class, key, main, size); with "
+	              "make_key, makes that window key first.",
+	              obj ({{"make_key", {{"type", "integer"}}}}),
+	              {false, false, false},
+	              [] (const json& a) {
+		              json r = json::array ();
+		              bool done = false;
+		              MacUI::runOnMainAnyMode ([&] {
+			              if (a.contains ("make_key"))
+				              done = MacUI::makeKey (a["make_key"].get<long> ());
+			              for (auto& w : MacUI::windows ())
+				              r.push_back ({{"number", w.number}, {"title", w.title}, {"class", w.cls}, {"key", w.key}, {"main", w.main},
+				                            {"visible", w.visible}, {"size", {w.width, w.height}}});
+		              }, 2000);
+		              return json {{"windows", r}, {"made_key", done}};
+	              },
+	              true});
 	t.push_back ({"debug_inspect",
 	              "Inspect host objects (debug)",
 	              "Reverse-engineering aid: inspect live Cubase objects. action describe(handle) | qi(handle, iids[]) | "
@@ -2601,7 +2642,7 @@ t.push_back ({"list_presets",
 	t.push_back ({"get_events",
 	              "What happened in Cubase",
 	              "Events in Cubase that you did not cause: the user edited the project by hand (tracks, parts, notes, "
-	              "markers, tempo; with the change sets it may conflict with), moved faders or mute/solo buttons, started or "
+	              "markers, tempo; with the change sets it may conflict with), moved faders, mute/solo, inserts, sends or the EQ, started or "
 	              "stopped playback, opened or closed a project, changed the selection; another MCP client changed something or finished a render. Without cursor: the latest "
 	              "events; with the cursor of an earlier answer: what came after it. Every other tool result already "
 	              "lists what happened since your previous call (since_your_last_call). Changes nothing.",
@@ -4061,7 +4102,7 @@ static std::string accessRefusal (const Tool& t, const json& a, bool changes)
 static json eventBrief (const Events::Event& e)
 {
 	json j = {{"type", e.name}, {"time", e.time}, {"by", e.origin}, {"summary", e.data.value ("summary", "")}};
-	for (const char* k : {"tracks", "may_conflict_with", "change_set", "project", "parts", "note_count", "file"})
+	for (const char* k : {"tracks", "channels", "may_conflict_with", "change_set", "project", "empty", "parts", "note_count", "file", "client"})
 		if (e.data.contains (k))
 			j[k] = e.data[k];
 	return j;

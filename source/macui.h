@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace CubaseMcp::MacUI {
@@ -20,5 +21,26 @@ std::vector<long> visibleWindows ();
  *  exactly one button in its accessibility tree: Cubase's export progress dialog and its cancel button. The
  *  button's title is not looked at, so it works in every language. Main thread only. Returns true if pressed. */
 bool pressSoleButtonOfNewWindow (const std::vector<long>& before);
+
+/** A window of the application, front to back (main thread only). */
+struct Window
+{
+	long number = 0;
+	std::string title, cls;
+	bool key = false, main = false, visible = false;
+	double width = 0, height = 0;
+};
+std::vector<Window> windows ();
+
+/** Makes a window of the application key and brings it to the front of the application's windows. Main thread. */
+bool makeKey (long number);
+
+/** The project window of the project with this name: of Cubase's visible document windows whose title names the
+ *  project, the one created first (the project window opens before the Pool, editors and the mixer of the project;
+ *  window numbers grow). No language-dependent titles are compared. 0 if none. Main thread. */
+long projectWindow (const std::string& projectName);
+
+/** Title of the key window, or "" (main thread). */
+std::string keyWindowTitle ();
 
 } // namespace CubaseMcp::MacUI

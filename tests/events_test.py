@@ -149,6 +149,11 @@ try:
     emit("render.finished", {"tool": "export_mix", "file": "/tmp/x.wav", "summary": "ev-d rendered 9-17 (export_mix)"}, origin="ev-d 1")
     _, _, g3 = tool("get_events", {"cursor": cur, "types": ["render.finished"]}, client="ev-c")
     report([e["type"] for e in g3["events"]] == ["render.finished"] and g3["events"][0]["file"] == "/tmp/x.wav", "get_events: by type after a cursor")
+    ch = [{"id": "trk_1", "track": "Bass", "changes": {"eq": [{"band": 2, "what": "gain_db", "from": 0, "to": 3}]}}]
+    emit("mixer.changed", {"channels": ch, "may_conflict_with": ["cs_1"], "summary": "The user changed the mixer in Cubase: Bass EQ band 2 gain_db 3"})
+    _, _, g5 = tool("get_events", {"cursor": g3["cursor"], "types": ["mixer.changed"]}, client="ev-c")
+    report(g5["events"] and g5["events"][0].get("channels") == ch and g5["events"][0]["may_conflict_with"] == ["cs_1"],
+           "get_events: mixer.changed with what changed per channel", json.dumps(g5)[:200])
     err, text, _ = tool("get_events", {"types": ["nope"]}, client="ev-c")
     report(err and "unknown event type" in text, "an unknown type is refused", text[:100])
     _, _, g4 = tool("get_events", {"cursor": "deadbeef-5"}, client="ev-c")

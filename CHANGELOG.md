@@ -84,10 +84,12 @@ First official release.
   Cubase's window, with the tracks touched and the change sets that may conflict, or by another MCP client),
   `project.opened`, `project.closed`, `selection.changed`, `render.finished`. Edits by the user are detected from
   Cubase's own change notification; a client's edits are never taken for the user's.
-- `mixer.changed` (faders, pan, mute and solo moved by hand), `transport.started` / `transport.stopped` (by the user
+- `mixer.changed` (faders, pan, mute, solo, inserts, sends and the channel EQ changed by hand), `transport.started` / `transport.stopped` (by the user
   or a client), and the feature `events` in `diagnostics`.
 - The companion listens to `events/stream`: Activity and Listen refresh at once, list your edits in Cubase and mark
   change sets you changed by hand since.
+- `run_command` names the window it acted in, and `in: "project"` gives the focus to the project window first (after
+  a project is opened the Pool has it, and Select All then selected in the Pool while reporting success).
 - Every tool result carries `since_your_last_call` when something happened since the client's previous call.
 - `get_events` and `wait_for_event` (returns on the first matching event; progress, cancellable).
 - The MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415) on the 2026-07-28 endpoint: `events/list`,

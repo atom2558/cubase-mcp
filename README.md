@@ -177,7 +177,7 @@ extension active; `cubase_status` reports whether the extension is connected.
 ### Events
 
 The assistant learns what you did in Cubase between its calls: every tool result says when you edited the project
-by hand (which tracks, and which of its change sets that may affect), moved a fader or a mute or solo button,
+by hand (which tracks, and which of its change sets that may affect), moved a fader, a mute or solo button, an insert, a send or the channel EQ,
 started or stopped playback, opened another project or selected something else. `wait_for_event` lets it wait for your next edit or selection. Clients that support the MCP Events extension
 (SEP-3415) can subscribe instead; in Claude Code (beta) start it with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` and
 ask Claude to subscribe to `project.edited` by the user. Details and limits: [docs/events.md](docs/events.md).

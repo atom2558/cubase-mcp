@@ -121,7 +121,7 @@ static const json& types ()
 		                      {"properties",
 		                       {{"id", {{"type", "string"}}},
 		                        {"track", {{"type", "string"}}},
-		                        {"changes", {{"type", "object"}, {"description", "Per value (volume_db, pan, mute, solo): {from, to}"}}}}}};
+		                        {"changes", {{"type", "object"}, {"description", "volume_db, pan, mute, solo: {from, to}; inserts, sends: [{slot, what, from, to}] (what: added, removed or the field); eq: [{band, what, from, to}]"}}}}}};
 		return json::array ({
 		    {{"name", "project.edited"},
 		     {"title", "Project edited"},
@@ -172,8 +172,10 @@ static const json& types ()
 		       {"required", {"empty", "summary"}}}}},
 		    {{"name", "mixer.changed"},
 		     {"title", "Mixer changed by the user"},
-		     {"description", "The user moved a fader or pan knob, or switched mute or solo in Cubase (these are not in Cubase's undo "
-		                     "history, so project.edited does not report them). Checked every second while somebody listens, every five "
+		     {"description", "The user changed a channel in Cubase by hand: fader, pan, mute or solo; an insert effect loaded, "
+		                     "removed, replaced or bypassed; a send added, removed, rerouted, its level, on/off or pre/post; the channel EQ "
+		                     "(band on/off, type, frequency, gain, Q, bypass). None of this is in Cubase's undo history, so project.edited "
+		                     "does not report it. Plug-in parameters inside an effect's own window are not compared. Checked every second while somebody listens, every five "
 		                     "seconds otherwise; reported once the value stopped moving. may_conflict_with lists change sets that set the "
 		                     "same channels."},
 		     {"delivery", {"poll", "push"}},

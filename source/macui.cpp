@@ -112,6 +112,79 @@ static void collectButtons (Id el, int depth, std::vector<Id>& out)
 			collectButtons (c, depth + 1, out);
 }
 
+static std::string utf8 (Id str)
+{
+	if (!str)
+		return {};
+	const char* s = send<const char*> (str, "UTF8String");
+	return s ? s : "";
+}
+
+struct Rect
+{
+	double x, y, w, h;
+};
+
+std::vector<Window> windows ()
+{
+	std::vector<Window> out;
+	Id a = app ();
+	if (!a)
+		return out;
+	Id key = send (a, "keyWindow"), main = send (a, "mainWindow");
+	for (Id w : arrayItems (send (a, "orderedWindows")))
+	{
+		Window x;
+		x.number = send<long> (w, "windowNumber");
+		x.title = utf8 (send (w, "title"));
+		x.cls = object_getClassName ((id)w);
+		x.key = w == key;
+		x.main = w == main;
+		x.visible = send<bool> (w, "isVisible");
+		Rect r = send<Rect> (w, "frame");
+		x.width = r.w;
+		x.height = r.h;
+		out.push_back (x);
+	}
+	return out;
+}
+
+bool makeKey (long number)
+{
+	Id a = app ();
+	if (!a)
+		return false;
+	for (Id w : arrayItems (send (a, "windows")))
+		if (send<long> (w, "windowNumber") == number)
+		{
+			if (!send<bool> (w, "canBecomeKeyWindow"))
+				return false;
+			send<void> (w, "makeKeyAndOrderFront:", (Id) nullptr);
+			return true;
+		}
+	return false;
+}
+
+long projectWindow (const std::string& projectName)
+{
+	long best = 0;
+	if (projectName.empty ())
+		return 0;
+	for (auto& w : windows ())
+		if (w.visible && w.cls.find ("DocumentWindow") != std::string::npos && w.title.find (projectName) != std::string::npos &&
+		    (best == 0 || w.number < best))
+			best = w.number;
+	return best;
+}
+
+std::string keyWindowTitle ()
+{
+	for (auto& w : windows ())
+		if (w.key)
+			return w.title;
+	return {};
+}
+
 bool pressSoleButtonOfNewWindow (const std::vector<long>& before)
 {
 	Id a = app ();

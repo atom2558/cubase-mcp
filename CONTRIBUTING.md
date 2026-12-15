@@ -133,13 +133,13 @@ python3 tests/agent_eval.py --model sonnet --out eval.json
 
 These need no new Cubase internals and can be worked on independently:
 
-- Sends, insert bypass and channel EQ changed by hand as events: compare them like the mixer in `source/watch.cpp`
-  (the reads exist: `get_sends`, `get_inserts`, `get_channel_strip`); mind the cost of reading on Cubase's main thread
+- Channel strip modules (gate, compressor, ...) changed by hand as events: compare them like the EQ in
+  `source/watch.cpp` (`get_channel_strip` reads them); mind the cost of reading on Cubase's main thread
 - Tests and docs: more reference signals in `tests/audio_test.py`, clearer tool descriptions measured with the agent evaluation
 
 These need reverse engineering first ([docs/internals.md](docs/internals.md)):
 
-- The cursor position for transport events, and plug-in parameter, send and EQ changes by hand: Cubase sends no
+- The cursor position for transport events, and plug-in parameter changes by hand: Cubase sends no
   change notification for them; `IProjectNotification` and `IEventHookRegistry` are unexplored (internals section 6b)
 
 ## Questions and reports

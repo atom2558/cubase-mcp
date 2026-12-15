@@ -456,20 +456,13 @@ def main():
     step("recovery", recovery)
 
     def selection():
-        def cmd(name, category="Edit"):
+        def cmd(name, category="Edit", where="project"):
+            # Commands act in the focused window; after a project is opened that is the Pool, so commands on parts go
+            # to the project window (in: project), the ones meant for the key editor to the focused editor.
             # Cubase runs menu commands through its UI; right after an edit one can be dropped, so give it a moment.
-            # Edit commands are available only while Cubase is the active app (after a restart it may not be):
-            # bring it to the front once and try again instead of failing the step.
-            try:
-                tool("run_command", {"category": category, "name": name})
-            except ToolError as e:
-                if "not available now" not in str(e):
-                    raise
-                warn("selection", f"Cubase was not the active app for {category}/{name}; brought it to the front")
-                subprocess.run(["osascript", "-e", 'tell application id "com.steinberg.cubase16" to activate'], check=False)
-                time.sleep(1.5)
-                tool("run_command", {"category": category, "name": name})
+            r = tool("run_command", {"category": category, "name": name, "in": where})
             time.sleep(0.3)
+            return r
 
         S1, S2 = PREFIX + "Sel", PREFIX + "Sel"  # two tracks with the same name: addressed by id
         a = tool("add_track", {"type": "midi", "name": S1})["id"]
@@ -484,9 +477,10 @@ def main():
         try:
             selection_checks(a, b, S1, cmd, editor)
         finally:
+            if editor:  # first, while the key editor has the focus
+                cmd("Select None", where="focused")
+                cmd("Open/Close Editor", where="focused")  # closes the key editor again; its cursor would otherwise be the one Cubase uses
             cmd("Select None")
-            if editor:
-                cmd("Open/Close Editor")  # closes the key editor again; its cursor would otherwise be the one Cubase uses
             for t in (a, b):
                 tool("update_track", {"track": t, "delete": True})
                 created.remove(t)
@@ -509,9 +503,11 @@ def main():
         editor.append(True)
         time.sleep(0.7)
         for _ in range(3):
-            cmd("Select All")
+            r = cmd("Select All", where="focused")
             if tool("get_selection")["note_count"] == 4:
                 break
+        report(r.get("window", "") != "" and "Pool" not in r.get("window", ""), "run_command names the window it acted in (the key editor)",
+               r.get("window", ""))
         s = tool("get_selection")
         na = [n for n in s["notes"] if n["track"] == a]
         nb = [n for n in s["notes"] if n["track"] == b]

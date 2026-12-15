@@ -229,7 +229,72 @@ static json mixerNow ()
 		                                  {"mute", c.value ("mute", false)},
 		                                  {"solo", c.value ("solo", false)}};
 	}
+	json more = P::channelState (); // inserts, sends, channel EQ
+	for (auto& [id, c] : more.items ())
+		if (m.contains (id))
+			for (const char* k : {"inserts", "sends", "eq"})
+				m[id][k] = c.value (k, json ());
 	return m;
+}
+
+/** What changed in a list of slots (inserts, sends) or EQ bands, as {slot|band, what, from, to}. */
+static json listChanges (const json& before, const json& after, const char* key)
+{
+	std::map<int, json> b, a;
+	for (auto& x : before.is_array () ? before : json::array ())
+		b[x.value (key, 0)] = x;
+	for (auto& x : after.is_array () ? after : json::array ())
+		a[x.value (key, 0)] = x;
+	json out = json::array ();
+	std::set<int> slots;
+	for (auto& [k, _] : b)
+		slots.insert (k);
+	for (auto& [k, _] : a)
+		slots.insert (k);
+	for (int k : slots)
+	{
+		auto ib = b.find (k), ia = a.find (k);
+		if (ib == b.end ())
+			out.push_back ({{key, k}, {"what", "added"}, {"to", ia->second}});
+		else if (ia == a.end ())
+			out.push_back ({{key, k}, {"what", "removed"}, {"from", ib->second}});
+		else
+			for (auto& [f, v] : ia->second.items ())
+				if (f != key && ib->second.value (f, json ()) != v)
+					out.push_back ({{key, k}, {"what", f}, {"from", ib->second.value (f, json ())}, {"to", v}});
+	}
+	return out;
+}
+
+static std::string brief (const json& v);
+
+/** "switched off", "bypassed", "gain_db 3" */
+static std::string changeText (const std::string& what, const json& to)
+{
+	if (what == "on" && to.is_boolean ())
+		return to.get<bool> () ? "switched on" : "switched off";
+	if (what == "bypass" && to.is_boolean ())
+		return to.get<bool> () ? "bypassed" : "bypass off";
+	if (what == "pre_fader" && to.is_boolean ())
+		return to.get<bool> () ? "pre-fader" : "post-fader";
+	if (what == "inverted" && to.is_boolean ())
+		return to.get<bool> () ? "inverted" : "not inverted";
+	return what + " " + brief (to);
+}
+
+static std::string brief (const json& v)
+{
+	if (v.is_string ())
+		return v.get<std::string> ();
+	if (v.is_boolean ())
+		return v.get<bool> () ? "on" : "off";
+	if (v.is_number ())
+	{
+		char b[32];
+		snprintf (b, sizeof (b), "%g", v.get<double> ());
+		return b;
+	}
+	return v.dump ();
 }
 
 /** The mixer against the clients' state. rebase: take it as the new state (a tool changed it). immediate: report a
@@ -286,6 +351,35 @@ static void checkMixer (bool rebase, bool immediate)
 					snprintf (b, sizeof (b), "pan %.2f", v[k].get<double> ());
 				what += (what.empty () ? "" : ", ") + std::string (b);
 			}
+		// inserts (plug-in, bypass), sends (destination, level, on, pre/post), channel EQ (bands, bypass)
+		json ins = listChanges (gMixer[id].value ("inserts", json ()), v.value ("inserts", json ()), "slot");
+		for (auto& c : ins)
+		{
+			std::string w = c["what"];
+			std::string pl = c.contains ("to") && c["to"].is_object () ? c["to"].value ("plugin", "") : c.contains ("from") && c["from"].is_object () ? c["from"].value ("plugin", "") : "";
+			what += (what.empty () ? "" : ", ") + std::string ("insert ") + std::to_string (c.value ("slot", 0)) + " " +
+			        (w == "added" ? "loaded " + pl : w == "removed" ? "removed " + pl : w == "plugin" ? "now " + brief (c["to"]) : changeText (w, c["to"]));
+		}
+		json sends = listChanges (gMixer[id].value ("sends", json ()), v.value ("sends", json ()), "slot");
+		for (auto& c : sends)
+		{
+			std::string w = c["what"];
+			what += (what.empty () ? "" : ", ") + std::string ("send ") + std::to_string (c.value ("slot", 0)) + " " +
+			        (w == "added" ? "to " + (c["to"].is_object () ? brief (c["to"].value ("destination", json ())) : std::string ()) : w == "removed" ? "removed" : w == "destination" ? "now to " + brief (c["to"]) : changeText (w, c["to"]));
+		}
+		const json eb = gMixer[id].value ("eq", json::object ()), ea = v.value ("eq", json::object ());
+		json eq = listChanges (eb.value ("bands", json ()), ea.value ("bands", json ()), "band");
+		if (eb.value ("bypass", json ()) != ea.value ("bypass", json ()))
+			eq.push_back ({{"what", "bypass"}, {"from", eb.value ("bypass", json ())}, {"to", ea.value ("bypass", json ())}});
+		for (auto& c : eq)
+			what += (what.empty () ? "" : ", ") + std::string ("EQ ") + (c.contains ("band") ? "band " + std::to_string (c.value ("band", 0)) + " " : std::string ()) +
+			        changeText (c.value ("what", ""), c.value ("to", json ()));
+		if (!ins.empty ())
+			changes["inserts"] = ins;
+		if (!sends.empty ())
+			changes["sends"] = sends;
+		if (!eq.empty ())
+			changes["eq"] = eq;
 		if (changes.empty ())
 			continue;
 		std::string track = v.value ("track", "");

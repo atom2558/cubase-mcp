@@ -4200,6 +4200,31 @@ json sendJson (void* ctl, int slot, void* bus)
 
 } // namespace
 
+json channelState ()
+{
+	return run ([&] {
+		Session s;
+		json out = json::object ();
+		for (auto t : s.tracks ())
+		{
+			void* ctl = channelController (*t);
+			if (!ctl)
+				continue;
+			json sends = json::array ();
+			for (int n = 1; n <= kMaxSends; ++n)
+			{
+				void* bus = lookupValue (ctl, sendName (n, "outputBus"), "VSTBusValue");
+				if (!bus)
+					break;
+				if (vcall<int32> (bus, MixSlot::GetValue) != 0)
+					sends.push_back (sendJson (ctl, n, bus));
+			}
+			out[idOf ("trk_", t->po)] = {{"track", Session::name (t->po)}, {"inserts", insertsJson (ctl)}, {"sends", sends}, {"eq", eqJson (ctl)}};
+		}
+		return out;
+	});
+}
+
 json getSends (const json& args)
 {
 	return run ([&] {
