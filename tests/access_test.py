@@ -106,6 +106,19 @@ try:
     report(refused("set_tempo", {"bpm": 120})[0] and "error" in st["access"], "a broken access.json falls back to observe, not full",
            st["access"].get("error", ""))
 
+    for bad in ({"paused": "true"}, {"default": None}, {"default": 3}):
+        write(bad)
+        _, _, st = call("cubase_status")
+        report(refused("set_tempo", {"bpm": 120})[0] and "error" in st["access"],
+               f"access.json with a value of the wrong type {json.dumps(bad)}: observe, not a crash", st["access"].get("error", ""))
+
+    write({"default": "assist"})
+    for args in ({"discard": "true"}, {"discard": None}):
+        err, text, _ = call("project_overview", args)
+        report("Refused" not in text, f"assist: discard of the wrong type {json.dumps(args)} is no consent and no crash", text[:100])
+    err, text, _ = call("transport", {"action": 1})
+    report(err and "Refused" not in text, "assist: transport with a numeric action is an argument error, not a crash", text[:100])
+
     write({"default": "observe", "clients": {"stdio-access-test": "assist"}})
     # stdio bridge: the client is named by its initialize
     p = subprocess.Popen([BRIDGE, "--port", str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

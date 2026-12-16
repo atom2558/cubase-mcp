@@ -47,6 +47,8 @@ public:
 	std::condition_variable cv;
 	bool done = false;
 	bool ok = false;
+	bool started = false;   // the main thread has handed the request to Cubase
+	bool abandoned = false; // the caller gave up before that: the request must not run any more
 	std::string json;
 	uint64 id = 0;
 
@@ -164,6 +166,19 @@ RequestResult HostBridge::request (const std::string& json, double timeoutSecond
 	// Cubase's object model is single-threaded: issue the request on the main thread.
 	dispatch_async_f (dispatch_get_main_queue (), ctx, [] (void* p) {
 		auto* c = static_cast<Ctx*> (p);
+		{
+			std::lock_guard<std::mutex> lock (c->pending->m);
+			c->pending->started = !c->pending->abandoned;
+		}
+		if (!c->pending->started)
+		{ // the caller timed out while the main thread was busy: a request reported as failed must not happen later
+			log ("request dropped: the caller gave up before the main thread got to it");
+			c->pending->release (); // Cubase never took the callback
+			c->pending->release ();
+			c->host->release ();
+			delete c;
+			return;
+		}
 		const char* s = c->json.c_str ();
 		uint64 id = 0;
 		c->result = c->host->request (s, c->pending, id);
@@ -191,7 +206,13 @@ RequestResult HostBridge::request (const std::string& json, double timeoutSecond
 	if (!finished)
 	{
 		r.timedOut = true;
-		r.error = "timeout waiting for Cubase";
+		if (!pending->started)
+		{
+			pending->abandoned = true;
+			r.error = "timeout: Cubase's main thread was busy, the request was not sent";
+		}
+		else
+			r.error = "timeout waiting for Cubase";
 		lock.unlock ();
 		pending->release ();
 		return r;

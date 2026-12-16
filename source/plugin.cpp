@@ -57,6 +57,8 @@ public:
 		else
 			log ("host context does not provide IProjectPluginHost");
 		mcpServerAcquire ();
+		acquired = true;
+		++sInstances;
 		Watch::start ();
 		return kResultOk;
 	}
@@ -71,11 +73,21 @@ public:
 	tresult PLUGIN_API terminate () override
 	{
 		log ("terminate");
-		Watch::stop ();
+		if (acquired)
+		{ // terminate also comes after an initialize that failed: release only what was acquired
+			acquired = false;
+			// connections first: a tool call may be inside the watcher's before-change hook
+			mcpServerRelease ();
+			Watch::stop ();
+			if (--sInstances == 0)
+			{ // the last instance: nothing may use the host after this
+				Introspect::unregisterRoot ("host");
+				HostBridge::instance ().setHost (nullptr);
+			}
+		}
 		Introspect::unregisterRoot ("context");
 		Introspect::unregisterRoot ("plugin");
 		Introspect::unregisterRoot ("handler");
-		mcpServerRelease ();
 		return SingleComponentEffect::terminate ();
 	}
 
@@ -95,10 +107,13 @@ public:
 	tresult PLUGIN_API process (ProcessData& data) override
 	{
 		// pass-through
-		if (data.numInputs < 1 || data.numOutputs < 1)
-			return kResultOk;
+		if (data.numInputs < 1 || data.numOutputs < 1 || data.numSamples <= 0 || !data.inputs || !data.outputs)
+			return kResultOk; // also a flush call without buffers
 		auto& in = data.inputs[0];
 		auto& out = data.outputs[0];
+		const bool is64 = data.symbolicSampleSize == kSample64;
+		if (is64 ? (!in.channelBuffers64 || !out.channelBuffers64) : (!in.channelBuffers32 || !out.channelBuffers32))
+			return kResultOk;
 		int32 ch = std::min (in.numChannels, out.numChannels);
 		size_t bytes = (size_t)data.numSamples *
 		               (data.symbolicSampleSize == kSample64 ? sizeof (Sample64) : sizeof (Sample32));
@@ -106,7 +121,7 @@ public:
 		{
 			void* src = data.symbolicSampleSize == kSample64 ? (void*)in.channelBuffers64[c] : (void*)in.channelBuffers32[c];
 			void* dst = data.symbolicSampleSize == kSample64 ? (void*)out.channelBuffers64[c] : (void*)out.channelBuffers32[c];
-			if (src != dst)
+			if (src && dst && src != dst)
 				memcpy (dst, src, bytes);
 		}
 		out.silenceFlags = in.silenceFlags;
@@ -146,6 +161,10 @@ public:
 	REFCOUNT_METHODS (SingleComponentEffect)
 
 	static FUnknown* createInstance (void*) { return (IAudioProcessor*)new CubaseMcpPlugin; }
+
+private:
+	bool acquired = false; // this instance holds a reference on the MCP server and the watcher
+	static inline int sInstances = 0; // initialized instances (initialize and terminate run on the main thread)
 };
 
 } // namespace CubaseMcp

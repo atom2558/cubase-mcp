@@ -44,18 +44,34 @@ static void requireDiscard (const json& args, const std::string& what)
 		                          "track.");
 }
 
+/** Each id once per edit: the lookups run before the edit is applied, so a repeated id would be removed or
+ *  changed twice in one commit. */
+struct OnceEach
+{
+	std::set<std::string> seen;
+	void operator() (const json& id, const char* what = "id")
+	{
+		std::string k = id.is_string () ? id.get<std::string> () : id.dump (-1, ' ', false, json::error_handler_t::replace);
+		if (!seen.insert (k).second)
+			throw std::runtime_error (std::string ("the same ") + what + " appears twice: " + k);
+	}
+};
+
 //========================================================================
 // Time map
 //========================================================================
 static double num (const json& v, double def)
 {
+	double x = def;
 	if (v.is_number ())
-		return v.get<double> ();
-	if (v.is_string ())
+		x = v.get<double> ();
+	else if (v.is_string ())
 	{
-		try { return std::stod (v.get<std::string> ()); } catch (...) {}
+		try { x = std::stod (v.get<std::string> ()); } catch (...) {}
 	}
-	return def;
+	if (!std::isfinite (x)) // NaN passes every comparison: it must never reach Cubase
+		throw std::runtime_error ("not a finite number: " + v.dump (-1, ' ', false, json::error_handler_t::replace));
+	return x;
 }
 
 TimeMap TimeMap::fromCubase (const json& tempoResp, const json& sigResp)
@@ -170,7 +186,16 @@ double TimeMap::barToBeats (double bar, double beat, double sixteenth, double ti
 	return s->beat + (b0 - s->bar) * len + (beat - 1) * (4.0 / s->den) + (sixteenth - 1) * 0.25 + tick / 480.0;
 }
 
+/** a position in seconds, finite and within about eleven days of the project start (beyond that it is a mistake) */
 double TimeMap::parsePosition (const json& v) const
+{
+	double t = parsePositionRaw (v);
+	if (!std::isfinite (t) || std::fabs (t) > 1e6)
+		throw std::runtime_error ("position out of range: " + v.dump (-1, ' ', false, json::error_handler_t::replace));
+	return t;
+}
+
+double TimeMap::parsePositionRaw (const json& v) const
 {
 	if (v.is_number ())
 		return beatsToSeconds (barToBeats (v.get<double> ()));
@@ -224,7 +249,10 @@ int parsePitch (const json& v)
 {
 	if (v.is_number_integer () || v.is_number ())
 	{
-		int p = (int)std::lround (v.get<double> ());
+		double d = v.get<double> ();
+		if (!(d > -0.5 && d < 127.5)) // also NaN
+			throw std::runtime_error ("pitch out of range 0..127");
+		int p = (int)std::lround (d);
 		if (p < 0 || p > 127)
 			throw std::runtime_error ("pitch out of range 0..127");
 		return p;
@@ -1242,14 +1270,17 @@ json editNotes (const json& args, const TimeMap& tm)
 		Edit e (s);
 		int changed = 0, deleted = 0;
 		json newIds = json::object ();
+		OnceEach once;
 		for (auto& id : args.value ("delete", json::array ()))
 		{
+			once (id, "note");
 			auto& r = get (id);
 			e.remove (s.context (r.part), r.note);
 			++deleted;
 		}
 		for (auto& c : args.value ("changes", json::array ()))
 		{
+			once (c.value ("id", json ()), "note");
 			auto& r = get (c.value ("id", json ()));
 			auto pctx = partCtx (s, r.part);
 			auto d = readNote (r.note, pctx);
@@ -1331,16 +1362,28 @@ void* createGroupIn (void* folderTop, const std::function<void (void* track)>& b
 	auto resString = (ResString)Abi::function ("ResourceString::get");
 	auto reg = (Register)Abi::function ("CommandManager::registerExecuted");
 
+	// everything that can fail is looked up before Cubase runs anything: once the macro ran, its undo step must be
+	// registered whatever happens after
+	void* undoName = resString (Abi::dataRef ("AddTrack undo name"));
 	void* macro = ::operator new (Abi::field ("MMacroCommand::size"));
 	ctor (macro);
 	void* track = create (1, folderTop, nullptr, macro); // performs the macro's commands
+	std::exception_ptr failed;
 	if (track)
-		beforeRegister (track);
+		try
+		{
+			beforeRegister (track);
+		}
+		catch (...)
+		{
+			failed = std::current_exception ();
+		}
 	void* project = projectOf (folderTop);
-	void* undoName = resString (Abi::dataRef ("AddTrack undo name"));
 	reg (macro, undoName, project); // registers the executed macro as one undo step
 	++gUndoSteps;
 	((FUnknown*)macro)->release ();
+	if (failed)
+		std::rethrow_exception (failed);
 	return track;
 }
 
@@ -1591,8 +1634,10 @@ json deleteEvents (const json& ids)
 		Session s;
 		Edit e (s);
 		json out = json::array ();
+		OnceEach once;
 		for (auto& id : ids)
 		{
+			once (id, "part");
 			Node* t = nullptr;
 			Node* p = findPart (s, id.get<std::string> (), &t);
 			if (!p)
@@ -2085,8 +2130,10 @@ json splitParts (const json& ids, double at, const TimeMap& tm)
 		struct S { Node* p; Node* t; bool midi; PartContent c; double a, b; FUnknown* right = nullptr; };
 		std::vector<S> ss;
 		bool anyMidi = false;
+		OnceEach once;
 		for (auto& id : ids)
 		{
+			once (id, "part");
 			Node* t = nullptr;
 			Node& p = eventNode (s, id.get<std::string> (), t);
 			auto tctx = s.context (t->po);
@@ -2311,8 +2358,8 @@ double parseGrid (const json& g)
 	if (g.is_number ())
 	{
 		double v = g.get<double> ();
-		if (v <= 0)
-			throw std::runtime_error ("grid must be > 0 beats");
+		if (!(v >= 1.0 / 480) || v > 4096) // also NaN
+			throw std::runtime_error ("grid must be between 1/480 and 4096 beats");
 		return v;
 	}
 	std::string s = g.is_string () ? g.get<std::string> () : "1/16";
@@ -2325,9 +2372,10 @@ double parseGrid (const json& g)
 	if (slash == std::string::npos)
 		throw std::runtime_error ("grid like \"1/16\", \"1/8T\", \"1/8.\" or a number of beats");
 	double den = atof (s.c_str () + slash + 1), numr = atof (s.substr (0, slash).c_str ());
-	if (den <= 0 || numr <= 0)
-		throw std::runtime_error ("bad grid '" + g.dump () + "'");
-	return 4.0 * numr / den * mult;
+	double beats = 4.0 * numr / den * mult;
+	if (!(den > 0) || !(numr > 0) || !std::isfinite (den) || !std::isfinite (numr) || !(beats >= 1.0 / 480) || beats > 4096)
+		throw std::runtime_error ("bad grid '" + g.dump (-1, ' ', false, json::error_handler_t::replace) + "'");
+	return beats;
 }
 
 /** deterministic pseudo-random numbers in [-1, 1] with a bell-shaped distribution */
@@ -2943,7 +2991,10 @@ void restoreSolo (const json& previous)
 {
 	run ([&] {
 		Session s;
-		for (auto& [id, on] : previous["before"].items ())
+		if (!previous.is_object () || !previous.contains ("before") || !previous["before"].is_object ())
+			return json (); // soloOnly failed: nothing was switched
+		const json before = previous["before"];
+		for (auto& [id, on] : before.items ())
 		{
 			try
 			{
@@ -3522,18 +3573,25 @@ void* presetMedium (const std::string& preset, uint32_t& kind)
  *  longer installed); checked once per container with one of its presets */
 bool containerReadable (const std::string& guid, const std::string& sample)
 {
+	static std::mutex mutex; // list_presets changes nothing, so two can run at once
 	static std::map<std::string, bool> known;
-	auto it = known.find (guid);
-	if (it != known.end ())
-		return it->second;
-	bool ok = run ([&] {
+	{
+		std::lock_guard<std::mutex> l (mutex);
+		auto it = known.find (guid);
+		if (it != known.end ())
+			return it->second;
+	}
+	json r = run ([&] {
 		uint32_t kind = 3;
 		void* m = presetMedium (sample, kind);
 		releaseObject (m);
 		return json (kind != 3);
-	}).get<bool> ();
-	known[guid] = ok;
-	return ok;
+	});
+	if (!r.is_boolean ())
+		return false; // could not check: not cached, so the next call tries again
+	std::lock_guard<std::mutex> l (mutex);
+	known[guid] = r.get<bool> ();
+	return r.get<bool> ();
 }
 
 } // namespace
@@ -4666,8 +4724,10 @@ json writeAutomation (const json& args, const TimeMap& tm)
 				throw std::runtime_error ("mute has no ramps");
 			double t0 = tm.secondsToBeats (at (r));
 			double len = r.value ("length", 4.0), res = r.value ("resolution", 0.25);
-			if (len <= 0 || res <= 0)
+			if (!(len > 0) || !(res > 0) || !std::isfinite (len) || !std::isfinite (res))
 				throw std::runtime_error ("ramp length and resolution must be > 0");
+			if (len / res > 4096)
+				throw std::runtime_error ("a ramp has at most 4096 steps: use a coarser resolution");
 			double v0 = toNorm (a, r.value ("from_value", json ())), v1 = toNorm (a, r.value ("to_value", json ()));
 			std::string curve = r.value ("curve", "linear");
 			int n = std::max (1, (int)std::round (len / res));
@@ -4680,6 +4740,8 @@ json writeAutomation (const json& args, const TimeMap& tm)
 		}
 		if (pts.empty ())
 			throw std::runtime_error ("nothing to write: give points or ramps");
+		if (pts.size () > 20000)
+			throw std::runtime_error ("at most 20000 automation points per call");
 		// An empty lane holds its first point's value back to the project start. Anchor the
 		// channel's current value at the start so the written shape only changes from its
 		// first point on (what Cubase does when you draw into an empty lane).
@@ -4844,10 +4906,12 @@ json writeMarkers (const json& args, const TimeMap& tm)
 		Edit e (s);
 		json added = json::array ();
 		int updated = 0, deleted = 0;
+		OnceEach once;
 		for (auto& d : args.value ("delete", json::array ()))
-			e.remove (ctx, byId (d.get<std::string> ())), ++deleted;
+			once (d, "marker"), e.remove (ctx, byId (d.get<std::string> ())), ++deleted;
 		for (auto& u : args.value ("update", json::array ()))
 		{
+			once (u.value ("id", json ()), "marker");
 			FUnknown* m = byId (u.value ("id", ""));
 			bool cycle = endsWith (Introspect::className (m), "MRangeMarkerEvent");
 			if (u.contains ("end") && !cycle)

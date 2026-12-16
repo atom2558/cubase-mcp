@@ -606,6 +606,8 @@ static void checkSelection ()
 	Events::emit ("selection.changed", {{"empty", empty}, {"parts", parts}, {"note_count", notes}, {"summary", summary}}, "user");
 }
 
+static void step (long long now, long long& lastProject, long long& lastSelection, long long& nextMixer);
+
 static void loop ()
 {
 	struct Done
@@ -625,6 +627,25 @@ static void loop ()
 		std::lock_guard<std::mutex> l (gStateMutex);
 		if (!gRunning)
 			break; // stop() runs on the main thread: no more calls that need it
+		try
+		{ // the watcher's own thread: an exception leaving it would end Cubase
+			step (now, lastProject, lastSelection, nextMixer);
+		}
+		catch (const std::exception& e)
+		{
+			log ("watch: %s", e.what ());
+		}
+		catch (...)
+		{
+			log ("watch: unknown exception");
+		}
+	}
+}
+
+/** one pass of the watcher; caller holds the change lock and gStateMutex */
+static void step (long long now, long long& lastProject, long long& lastSelection, long long& nextMixer)
+{
+	{
 		if (now - lastProject >= 1000)
 		{
 			lastProject = now;
@@ -660,13 +681,17 @@ static void loop ()
 	}
 }
 
+static int gRefs = 0; // plug-in instances (start and stop run on the main thread)
+
 void start ()
 {
-	if (gRunning.exchange (true))
+	if (gRefs++ > 0 || gRunning.exchange (true))
 		return;
 	Events::setHooks (
 	    [] { // a tool is about to change the project (it holds the change lock): a pending edit is the user's
 		    std::lock_guard<std::mutex> l (gStateMutex);
+		    if (!gRunning)
+			    return; // stopping: no more reads that need the main thread
 		    if (gClientChanged)
 		    { // the previous tool's change, not yet taken as the new baseline
 			    gClientChanged = false;
@@ -697,6 +722,8 @@ void start ()
 
 void stop ()
 {
+	if (gRefs > 0 && --gRefs > 0)
+		return; // another instance still uses the watcher
 	if (!gRunning.exchange (false))
 		return;
 	// stop() runs on Cubase's main thread (terminate); the watcher may be waiting for that thread right now (every
@@ -714,9 +741,20 @@ void stop ()
 		}
 	}
 	Events::setHooks (nullptr, nullptr);
-	std::lock_guard<std::mutex> l (gStateMutex);
-	if (gWatched)
-		dependency (gWatched, false); // the project is still open: take the dependent away before the code goes
+	// a tool call's before-change hook may hold the state lock while it waits for this thread: keep the main queue
+	// running while taking the lock
+	std::unique_lock<std::mutex> l (gStateMutex, std::defer_lock);
+	for (int i = 0; i < 500 && !l.try_lock (); ++i)
+		CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.01, true);
+	if (!l.owns_lock ())
+	{
+		log ("watch: the state stayed locked for 5 s; the dependent is left registered");
+		return;
+	}
+	// take the dependent away before the code goes, but only from the project that is still open: after a close
+	// (missed while paused) the pointer is gone
+	if (gWatched && P::projectIdentity (nullptr) == gWatched)
+		dependency (gWatched, false);
 	gWatched = nullptr;
 	log ("watch: stopped");
 }

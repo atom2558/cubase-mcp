@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 #include "events.h"
+#include "host_bridge.h"
 
 #include <atomic>
 #include <chrono>
@@ -346,10 +347,18 @@ bool wait (const std::string& cursor, int timeoutMs, const std::function<bool (c
 	const std::string from = cursor.empty () ? cursorFor (gSeq) : cursor;
 	while (true)
 	{
-		if (!readLocked (from, filter, kKeep, 0).events.empty ())
+		if (!readLocked (from, filter, 1, 0).events.empty ())
 			return true;
-		if ((stop && stop ()) || std::chrono::steady_clock::now () >= until)
+		if (std::chrono::steady_clock::now () >= until)
 			return false;
+		if (stop)
+		{ // stop() may write to a socket (progress): never with the journal locked, emit() would wait for it
+			l.unlock ();
+			bool s = stop ();
+			l.lock ();
+			if (s)
+				return false;
+		}
 		gCv.wait_for (l, std::chrono::milliseconds (200)); // short slices: stop() is checked without a notification
 	}
 }
@@ -369,6 +378,14 @@ std::vector<Event> unseenBy (const std::string& client, size_t max, size_t* tota
 					out.push_back (e);
 			}
 	gSeen[client] = gSeq;
+	if (gSeen.size () > 256) // client names come from the clients: keep the map bounded (forget the longest silent)
+	{
+		auto oldest = gSeen.begin ();
+		for (auto i = gSeen.begin (); i != gSeen.end (); ++i)
+			if (i->second < oldest->second)
+				oldest = i;
+		gSeen.erase (oldest);
+	}
 	if (total)
 		*total = n;
 	return out;
@@ -384,20 +401,48 @@ ListenScope::~ListenScope ()
 	touch ();
 }
 
+// set and cleared on the main thread while connection threads call them: copied under a lock, called outside it
+static std::mutex gHookMutex;
 void setHooks (std::function<void ()> before, std::function<void ()> after)
 {
+	std::lock_guard<std::mutex> l (gHookMutex);
 	gBefore = std::move (before);
 	gAfter = std::move (after);
 }
+static void callHook (std::function<void ()> fn, const char* which)
+{
+	if (!fn)
+		return;
+	try
+	{
+		fn ();
+	}
+	catch (const std::exception& e)
+	{
+		log ("events: %s hook failed: %s", which, e.what ());
+	}
+	catch (...)
+	{
+		log ("events: %s hook failed", which);
+	}
+}
 void beforeClientChange ()
 {
-	if (gBefore)
-		gBefore ();
+	std::function<void ()> f;
+	{
+		std::lock_guard<std::mutex> l (gHookMutex);
+		f = gBefore;
+	}
+	callHook (std::move (f), "before-change");
 }
 void afterClientChange ()
 {
-	if (gAfter)
-		gAfter ();
+	std::function<void ()> f;
+	{
+		std::lock_guard<std::mutex> l (gHookMutex);
+		f = gAfter;
+	}
+	callHook (std::move (f), "after-change");
 }
 
 } // namespace CubaseMcp::Events

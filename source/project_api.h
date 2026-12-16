@@ -33,6 +33,7 @@ public:
 	double barToBeats (double bar, double beat = 1, double sixteenth = 1, double tick = 0) const;
 	/** Position: number = bar (1-based, fractional), "b.b.s.t" string, or "<seconds>s". Throws on bad input. */
 	double parsePosition (const nlohmann::json& v) const;
+	double parsePositionRaw (const nlohmann::json& v) const; // without the range check
 	/** quarter notes per bar at a position */
 	double barLengthBeats (double beats) const;
 	/** start of the bar containing the position (beats) */

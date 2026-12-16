@@ -97,7 +97,15 @@ this very build. Nothing is switched on or off by it. Bug reports name the build
 ## 7. Crash containment
 
 `runGuarded` turns SIGSEGV into an error. Calls only go to code that was positively recognized (§2, §3), so a
-changed layout leads to "missing", not to a call into the wrong method.
+changed layout leads to "missing", not to a call into the wrong method. The guard only catches a fault of the
+guarded call itself (main thread, guard open); a fault on any other thread at the same moment goes to the handler
+that was installed before, so a crash elsewhere in Cubase is still reported as what it is. Jumping out of Cubase code
+cannot release a lock that code held, which is why the guard is a last line and not a way to probe.
+
+Nothing a client sends may end Cubase: no exception leaves a thread of the extension (connection threads, the
+watcher, the render watch, main-thread jobs), client numbers are checked for being finite and in range before they
+reach Cubase, and the HTTP server limits connections, request size, nesting and time
+(`tests/robustness_test.py`).
 
 Events ([events.md](events.md)): the change notification comes through the VST3 SDK's documented
 `IUpdateHandler`, which Cubase hands out by interface id. If Cubase stopped handing it out, the log says

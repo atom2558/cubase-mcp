@@ -51,7 +51,8 @@ the same ones Cubase's editors make and show up in the UI at once; each result s
 ## Threading
 
 Cubase's object model is single-threaded. The HTTP server accepts connections on its own thread and handles
-each request on a short-lived worker thread. Everything that touches Cubase runs on the **main thread**:
+each request on a short-lived worker thread (at most 64 at once; nothing thrown leaves one, and none outlives the
+extension: `terminate()` ends them while keeping the main queue running). Everything that touches Cubase runs on the **main thread**:
 
 - `project_api` and `introspect` run their work through `onMain` (a synchronous dispatch to the main queue)
   inside `runGuarded`, which also catches `SIGSEGV`/`SIGBUS` raised by a bad call and turns it into an error.
@@ -144,7 +145,7 @@ Cubase's internal times are seconds. The tools speak bars and beats:
 transport, the JSON-RPC handling, the tool list and the error paths against it, or against the real extension
 in Cubase. `tests/stdio_test.py` checks the stdio bridge in both protocol eras and with no server running;
 `tests/access_test.py` the access modes, `tests/events_test.py` the events (both with their own test host and a
-temporary home folder), `tests/audio_test.py` and `cubase-mcp-music-test` the analysis, `cubase-mcp-abi-test` the
+temporary home folder), `tests/robustness_test.py` malformed and hostile input, `tests/audio_test.py` and `cubase-mcp-music-test` the analysis, `cubase-mcp-abi-test` the
 resolver ([CONTRIBUTING.md](../CONTRIBUTING.md) lists all suites).
 `scripts/gen_tool_docs.py` generates [tools.md](tools.md) from `tools/list`.
 The editing tools themselves need a running Cubase: `tests/live_test.py` checks them there by what they do to the

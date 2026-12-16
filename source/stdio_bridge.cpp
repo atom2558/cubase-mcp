@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -51,7 +52,7 @@ static const char* kHandshakeVersions[] = {"2025-11-25", "2025-06-18", "2025-03-
 
 static void emit (const json& m)
 {
-	std::string s = m.dump () + "\n";
+	std::string s = m.dump (-1, ' ', false, json::error_handler_t::replace) + "\n";
 	std::lock_guard<std::mutex> lock (gOutMutex);
 	fwrite (s.data (), 1, s.size (), stdout);
 	fflush (stdout);
@@ -185,7 +186,52 @@ static void answerOffline (const json& msg, bool modern)
 }
 
 /** One message from the client: POST it and pass on what comes back. */
+/** an HTTP header value: printable ASCII as it is, anything else (non-ASCII names, CR/LF) as =?base64?...?= */
+static std::string headerValue (const std::string& v)
+{
+	if (std::all_of (v.begin (), v.end (), [] (unsigned char c) { return c >= 0x20 && c < 0x7F; }))
+		return v;
+	static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out = "=?base64?";
+	size_t i = 0;
+	for (; i + 2 < v.size (); i += 3)
+	{
+		uint32_t n = ((unsigned char)v[i] << 16) | ((unsigned char)v[i + 1] << 8) | (unsigned char)v[i + 2];
+		out += {t[n >> 18], t[(n >> 12) & 63], t[(n >> 6) & 63], t[n & 63]};
+	}
+	if (i + 1 == v.size ())
+	{
+		uint32_t n = (unsigned char)v[i] << 16;
+		out += {t[n >> 18], t[(n >> 12) & 63], '=', '='};
+	}
+	else if (i + 2 == v.size ())
+	{
+		uint32_t n = ((unsigned char)v[i] << 16) | ((unsigned char)v[i + 1] << 8);
+		out += {t[n >> 18], t[(n >> 12) & 63], t[(n >> 6) & 63], '='};
+	}
+	return out + "?=";
+}
+
+static void forwardMessage (json msg);
+
+/** one message, on its own thread: an exception must not end the bridge */
 static void forward (json msg)
+{
+	try
+	{
+		forwardMessage (msg);
+	}
+	catch (const std::exception& e)
+	{
+		if (msg.is_object () && msg.contains ("id"))
+			emit (rpcError (msg["id"], -32603, std::string ("cubase-mcp-stdio: ") + e.what ()));
+	}
+	catch (...)
+	{
+	}
+}
+
+static void forwardMessage (json msg)
 {
 	if (!msg.is_object () || !msg.contains ("method") || !msg["method"].is_string ())
 		return; // answers to server requests: this server sends none
@@ -214,14 +260,14 @@ static void forward (json msg)
 		}
 	}
 
-	std::string body = msg.dump ();
+	std::string body = msg.dump (-1, ' ', false, json::error_handler_t::replace);
 	std::string headers = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string (gPort) +
 	                      "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n";
 	if (modern)
 	{
-		headers += "MCP-Protocol-Version: " + metaVersion + "\r\nMcp-Method: " + method + "\r\n";
+		headers += "MCP-Protocol-Version: " + headerValue (metaVersion) + "\r\nMcp-Method: " + headerValue (method) + "\r\n";
 		if ((method == "tools/call" || method == "events/poll" || method == "events/stream") && params.contains ("name") && params["name"].is_string ())
-			headers += "Mcp-Name: " + params["name"].get<std::string> () + "\r\n";
+			headers += "Mcp-Name: " + headerValue (params["name"].get<std::string> ()) + "\r\n";
 	}
 	else if (method != "initialize")
 	{

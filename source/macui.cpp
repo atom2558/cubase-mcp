@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johann-Peter Hartmann
 #include "macui.h"
+#include "host_bridge.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -8,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <thread>
 
@@ -30,7 +32,18 @@ bool runOnMainAnyMode (const std::function<void ()>& fn, int timeoutMs)
 		int expected = 0;
 		if (j->state.compare_exchange_strong (expected, 1))
 		{
-			j->fn ();
+			try
+			{ // an exception must not unwind through CoreFoundation on Cubase's main thread
+				j->fn ();
+			}
+			catch (const std::exception& e)
+			{
+				log ("main-thread job failed: %s", e.what ());
+			}
+			catch (...)
+			{
+				log ("main-thread job failed");
+			}
 			j->done = true;
 		}
 	};

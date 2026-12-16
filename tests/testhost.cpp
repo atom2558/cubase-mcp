@@ -80,7 +80,6 @@ nlohmann::json events (int) { return notConnected (); }
 int main (int argc, char** argv)
 {
 	setenv ("CUBASE_MCP_PORT", argc > 1 ? argv[1] : "7799", 1);
-	signal (SIGPIPE, SIG_IGN);
 	mcpServerAcquire ();
 	pause ();
 	return 0;

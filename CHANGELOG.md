@@ -104,6 +104,27 @@ First official release.
   call passes `discard: true`. Loading the same plug-in again keeps it.
 - The documentation no longer claims that every edit is one undo step.
 
+### Robustness
+The extension runs inside Cubase, so nothing a client sends may end or freeze Cubase:
+- HTTP server: no exception leaves a connection thread (a malformed JSON-RPC field gets a 400 answer); no SIGPIPE
+  when a client goes away mid-answer; at most 64 connections; the whole request must arrive within 30 s and a client
+  that stops reading is dropped after 10 s; chunk sizes are checked; JSON nested deeper than 64 levels is refused;
+  answers replace invalid UTF-8 instead of failing. Before Cubase unloads the extension, running connections are
+  ended.
+- Tool calls: an exception outside a handler becomes an error result; positions, grids and numbers must be finite
+  (positions within 10^6 s); a render is at most four hours; automation ramps have at most 4096 steps and a call 20000
+  points; `compare_tracks` takes at most 12 tracks; a note, part or marker id may appear only once per edit; a
+  render of tracks that cannot be soloed fails instead of rendering the whole mix.
+- The crash guard only catches faults of the guarded call on the main thread; a fault on another thread (audio
+  engine, another plug-in) goes to the handler that was there before, so Cubase's crash report stays right.
+- A wrong value type in `access.json` means observe, like a broken file. Audio files are read only as far as they
+  are long, whatever their header claims. A host request that timed out before Cubase's main thread got to it is
+  dropped instead of running later.
+- Event watcher: exceptions are contained, the change hooks are thread-safe, stopping never waits for a lock held
+  by a tool call, and the dependent is only removed from a project that is still open.
+- `tests/robustness_test.py` sends malformed and hostile input to the test host (which, like Cubase, does not ignore
+  SIGPIPE) and checks that it keeps answering.
+
 ### Compatibility and diagnostics
 - `diagnostics`: per feature verified, untested or unavailable on the running Cubase build, with the reason and
   what to do; how the internals were found; tool call and failure counts. No project or track names, paths,

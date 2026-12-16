@@ -171,7 +171,17 @@ Buffer read (const std::string& path)
 	Format fm = parseHeader (file.f, path);
 
 	size_t frame = (size_t)fm.bytes * fm.channels;
+	// the header's data size is a claim: never allocate more than the file holds
+	if (fseek (file.f, 0, SEEK_END) == 0)
+	{
+		long end = ftell (file.f);
+		size_t avail = end > (long)fm.dataOffset ? (size_t)(end - (long)fm.dataOffset) : 0;
+		if (fm.dataSize > avail)
+			fm.dataSize = avail;
+	}
 	size_t frames = fm.dataSize / frame;
+	if (frames * fm.channels > ((size_t)1 << 29)) // 2 GiB of decoded samples
+		throw std::runtime_error ("audio file too long to analyze (more than 2 GiB of decoded samples)");
 	std::vector<unsigned char> raw (frames * frame);
 	if (fseek (file.f, (long)fm.dataOffset, SEEK_SET) != 0)
 		throw std::runtime_error ("cannot read " + path);

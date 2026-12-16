@@ -14,6 +14,10 @@
 #include "nlohmann/json.hpp"
 
 #include <arpa/inet.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
+#include <signal.h>
+#include <set>
 #include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -43,6 +47,17 @@ static constexpr const char* kEventsExt = "io.modelcontextprotocol/events";
 static constexpr int kNotFound = -32023, kForbidden = -32024;
 static constexpr long long kListTtlMs = 300000; // the tool list changes only with a new build or the debug flag
 static constexpr size_t kMaxBody = 16u << 20;
+static constexpr int kMaxConnections = 64;      // beyond that new connections get 503 (each one is a thread)
+static constexpr int kReadSeconds = 30;         // the whole request (headers and body) must arrive within this
+// The connections being served: counted, so that the server can stop them before the plug-in is unloaded.
+static std::mutex gConnMutex;
+static std::set<int> gConnFds;
+static std::atomic<int> gConnections {0};
+static thread_local std::chrono::steady_clock::time_point tReadDeadline;
+struct BadRequest : std::runtime_error
+{
+	using std::runtime_error::runtime_error;
+};
 
 static int gPort = kDefaultPort;
 
@@ -201,11 +216,11 @@ static json handleMessage (const json& msg)
 		if (method == "notifications/cancelled" && params.contains ("requestId"))
 		{
 			std::lock_guard<std::mutex> l (gCallsMutex);
-			auto it = gLegacyCalls.find (params["requestId"].dump ());
+			auto it = gLegacyCalls.find (params["requestId"].dump (-1, ' ', false, json::error_handler_t::replace));
 			if (it != gLegacyCalls.end ())
 			{
 				it->second->cancelled = true;
-				log ("request %s cancelled by the client", params["requestId"].dump ().c_str ());
+				log ("request %s cancelled by the client", params["requestId"].dump (-1, ' ', false, json::error_handler_t::replace).c_str ());
 			}
 		}
 		return nullptr;
@@ -264,6 +279,8 @@ struct HttpRequest
 
 static bool recvMore (int fd, std::string& buf)
 {
+	if (std::chrono::steady_clock::now () > tReadDeadline)
+		return false; // a client that trickles bytes must not keep a thread forever
 	char tmp[16384];
 	ssize_t n = recv (fd, tmp, sizeof (tmp), 0);
 	if (n <= 0)
@@ -318,13 +335,25 @@ static int readRequest (int fd, HttpRequest& req)
 		{
 			size_t eol;
 			while ((eol = rest.find ("\r\n", pos)) == std::string::npos)
+			{
+				if (rest.size () - pos > 1024)
+					return 400; // a chunk-size line is a few hex digits
 				if (!recvMore (fd, rest))
 					return 400;
-			size_t len = strtoul (rest.c_str () + pos, nullptr, 16);
+			}
+			size_t len = 0, digits = 0;
+			for (size_t i = pos; i < eol && isxdigit ((unsigned char)rest[i]); ++i, ++digits)
+			{
+				if (len > (kMaxBody >> 4))
+					return 413;
+				len = len * 16 + (size_t)(isdigit ((unsigned char)rest[i]) ? rest[i] - '0' : (tolower ((unsigned char)rest[i]) - 'a' + 10));
+			}
+			if (digits == 0)
+				return 400;
 			pos = eol + 2;
 			if (len == 0)
 				break;
-			if (req.body.size () + len > kMaxBody)
+			if (len > kMaxBody - req.body.size ())
 				return 413;
 			while (rest.size () < pos + len + 2)
 				if (!recvMore (fd, rest))
@@ -357,6 +386,8 @@ static const char* reason (int status)
 		case 413: return "Payload Too Large";
 		case 415: return "Unsupported Media Type";
 		case 431: return "Request Header Fields Too Large";
+		case 500: return "Internal Server Error";
+		case 503: return "Service Unavailable";
 		default: return "Error";
 	}
 }
@@ -381,7 +412,7 @@ static void sendResponse (int fd, int status, const std::string& contentType = {
 
 static void sendJsonError (int fd, int status, int code, const std::string& msg)
 {
-	sendResponse (fd, status, "application/json", rpcError (nullptr, code, msg).dump ());
+	sendResponse (fd, status, "application/json", rpcError (nullptr, code, msg).dump (-1, ' ', false, json::error_handler_t::replace));
 }
 
 static bool sendAll (int fd, const std::string& s)
@@ -412,18 +443,31 @@ public:
 		}
 		if (!modern && msg.contains ("id"))
 		{
-			legacyId = msg["id"].dump ();
+			legacyId = msg["id"].dump (-1, ' ', false, json::error_handler_t::replace);
 			std::lock_guard<std::mutex> l (gCallsMutex);
 			gLegacyCalls[legacyId] = &ctx;
 		}
-		watcher = std::thread ([this] { watch (); });
+		try
+		{
+			watcher = std::thread ([this] { watch (); });
+		}
+		catch (...)
+		{ // no thread left: the call must not stay registered with a context that is about to go
+			if (!legacyId.empty ())
+			{
+				std::lock_guard<std::mutex> l (gCallsMutex);
+				gLegacyCalls.erase (legacyId);
+			}
+			throw;
+		}
 		tCallCtx = &ctx;
 	}
 	~CallStream ()
 	{
 		tCallCtx = nullptr;
 		done = true;
-		watcher.join ();
+		if (watcher.joinable ())
+			watcher.join ();
 		if (!legacyId.empty ())
 		{
 			std::lock_guard<std::mutex> l (gCallsMutex);
@@ -437,9 +481,9 @@ public:
 		if (gone || ctx.cancelled)
 			return; // a cancelled request gets no response
 		if (sse)
-			sendAll (fd, "event: message\ndata: " + r.dump () + "\n\n");
+			sendAll (fd, "event: message\ndata: " + r.dump (-1, ' ', false, json::error_handler_t::replace) + "\n\n");
 		else
-			sendResponse (fd, status, "application/json", r.dump ());
+			sendResponse (fd, status, "application/json", r.dump (-1, ' ', false, json::error_handler_t::replace));
 	}
 
 private:
@@ -460,7 +504,7 @@ private:
 			params["total"] = total;
 		if (!message.empty ())
 			params["message"] = message;
-		if (!sendAll (fd, "event: message\ndata: " + json ({{"jsonrpc", "2.0"}, {"method", "notifications/progress"}, {"params", params}}).dump () + "\n\n"))
+		if (!sendAll (fd, "event: message\ndata: " + json ({{"jsonrpc", "2.0"}, {"method", "notifications/progress"}, {"params", params}}).dump (-1, ' ', false, json::error_handler_t::replace) + "\n\n"))
 			gone = true;
 	}
 	void watch ()
@@ -565,7 +609,7 @@ static void streamEvents (int fd, const json& msg, bool sseOk)
 		err = {{"code", -32602}, {"message", "InvalidParams"}, {"data", {{"reason", "events/stream answers as text/event-stream: send Accept: text/event-stream"}}}};
 	if (!err.is_null () || !eventsRequest (params, name, args, err))
 	{
-		sendResponse (fd, 200, "application/json", rpcErrorData (id, err).dump ());
+		sendResponse (fd, 200, "application/json", rpcErrorData (id, err).dump (-1, ' ', false, json::error_handler_t::replace));
 		return;
 	}
 	const std::string client = Tools::client ();
@@ -574,7 +618,7 @@ static void streamEvents (int fd, const json& msg, bool sseOk)
 	long long maxAge = params.contains ("maxAgeMs") && params["maxAgeMs"].is_number () ? params["maxAgeMs"].get<long long> () : 0;
 	std::string cursor = params.contains ("cursor") && params["cursor"].is_string () ? params["cursor"].get<std::string> () : "";
 	const json meta = {{"io.modelcontextprotocol/subscriptionId", id}};
-	auto send = [&] (const json& m) { return sendAll (fd, "event: message\ndata: " + m.dump () + "\n\n"); };
+	auto send = [&] (const json& m) { return sendAll (fd, "event: message\ndata: " + m.dump (-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
 	auto note = [&] (const char* method, json p) {
 		p["_meta"] = meta;
 		return send ({{"jsonrpc", "2.0"}, {"method", method}, {"params", p}});
@@ -637,17 +681,14 @@ static void streamEvents (int fd, const json& msg, bool sseOk)
 	send ({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"resultType", "complete"}, {"_meta", meta}}}});
 }
 
-static void handleConnection (int fd)
+static void serveConnection (int fd)
 {
-	timeval tv {30, 0};
-	setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
 	HttpRequest req;
 	int st = readRequest (fd, req);
 	if (st != 0)
 	{
 		if (st > 0)
 			sendResponse (fd, st);
-		close (fd);
 		return;
 	}
 	std::string path = req.path.substr (0, req.path.find ('?'));
@@ -667,7 +708,12 @@ static void handleConnection (int fd)
 		sendJsonError (fd, 415, -32700, "Content-Type must be application/json");
 	else
 	{
-		auto msg = json::parse (req.body, nullptr, false);
+		// deeply nested JSON would overflow a connection thread's stack in the recursive copies later
+		auto msg = json::parse (req.body, [] (int depth, json::parse_event_t, json&) {
+			if (depth > 64)
+				throw BadRequest ("JSON nested more than 64 levels deep");
+			return true;
+		}, false);
 		tUserAgent = req.header ("user-agent");
 		{
 			std::string label;
@@ -700,7 +746,7 @@ static void handleConnection (int fd)
 			                     {"error", {{"code", kUnsupportedVersion},
 			                                {"message", "Unsupported protocol version"},
 			                                {"data", {{"supported", allVersions ()}, {"requested", asked}}}}}})
-			                  .dump ());
+			                  .dump (-1, ' ', false, json::error_handler_t::replace));
 		else if (modern)
 		{
 			// the standard headers must name what the body says
@@ -717,7 +763,7 @@ static void handleConnection (int fd)
 				why = "Mcp-Name header '" + req.header ("mcp-name") + "' does not match params.name";
 			if (!why.empty ())
 				sendResponse (fd, 400, "application/json",
-				              rpcError (msg.is_object () && msg.contains ("id") ? msg["id"] : json (), kHeaderMismatch, why).dump ());
+				              rpcError (msg.is_object () && msg.contains ("id") ? msg["id"] : json (), kHeaderMismatch, why).dump (-1, ' ', false, json::error_handler_t::replace));
 			else if (msg["method"] == "events/stream" && msg.contains ("id"))
 				streamEvents (fd, msg, accepts (req, "text/event-stream"));
 			else if (msg["method"] == "tools/call" && msg.contains ("id"))
@@ -734,7 +780,7 @@ static void handleConnection (int fd)
 				if (r.is_null ())
 					sendResponse (fd, 202);
 				else
-					sendResponse (fd, status, "application/json", r.dump ());
+					sendResponse (fd, status, "application/json", r.dump (-1, ' ', false, json::error_handler_t::replace));
 			}
 		}
 		else if (msg.is_array ()) // JSON-RPC batch (protocol versions before 2025-06-18)
@@ -746,7 +792,7 @@ static void handleConnection (int fd)
 			if (out.empty ())
 				sendResponse (fd, 202);
 			else
-				sendResponse (fd, 200, "application/json", out.dump ());
+				sendResponse (fd, 200, "application/json", out.dump (-1, ' ', false, json::error_handler_t::replace));
 		}
 		else if (msg.is_object () && msg.value ("method", json ()) == "tools/call" && msg.contains ("id"))
 		{
@@ -756,9 +802,52 @@ static void handleConnection (int fd)
 		else if (auto r = handleMessage (msg); r.is_null ())
 			sendResponse (fd, 202);
 		else
-			sendResponse (fd, 200, "application/json", r.dump ());
+			sendResponse (fd, 200, "application/json", r.dump (-1, ' ', false, json::error_handler_t::replace));
 	}
-	close (fd);
+}
+
+/** One connection, on its own thread. Nothing may escape from here: an exception leaving a thread ends Cubase. */
+static void handleConnection (int fd)
+{
+	// and in case a write still raises it: SIGPIPE blocked on this thread stays pending and goes with the thread
+	sigset_t pipe;
+	sigemptyset (&pipe);
+	sigaddset (&pipe, SIGPIPE);
+	pthread_sigmask (SIG_BLOCK, &pipe, nullptr);
+	timeval rtv {kReadSeconds, 0}, stv {10, 0};
+	setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof (rtv));
+	setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof (stv)); // a client that stops reading must not block a thread for good
+	tReadDeadline = std::chrono::steady_clock::now () + std::chrono::seconds (kReadSeconds);
+	try
+	{
+		serveConnection (fd);
+	}
+	catch (const BadRequest& e)
+	{
+		log ("request refused: %s", e.what ());
+		try { sendJsonError (fd, 400, -32600, e.what ()); } catch (...) {}
+	}
+	catch (const json::exception& e)
+	{
+		log ("request failed: %s", e.what ());
+		try { sendJsonError (fd, 400, -32600, std::string ("invalid request: ") + e.what ()); } catch (...) {}
+	}
+	catch (const std::exception& e)
+	{
+		log ("request failed: %s", e.what ());
+		try { sendJsonError (fd, 500, -32603, std::string ("internal error: ") + e.what ()); } catch (...) {}
+	}
+	catch (...)
+	{
+		log ("request failed with an unknown exception");
+		try { sendJsonError (fd, 500, -32603, "internal error"); } catch (...) {}
+	}
+	{
+		std::lock_guard<std::mutex> l (gConnMutex);
+		gConnFds.erase (fd);
+		close (fd);
+	}
+	--gConnections;
 }
 
 //------------------------------------------------------------------------
@@ -788,9 +877,43 @@ static void acceptLoop (int fd)
 		{
 			if (!server ().running)
 				break;
+			std::this_thread::sleep_for (std::chrono::milliseconds (50)); // e.g. out of file descriptors: no busy loop
 			continue;
 		}
-		std::thread (handleConnection, c).detach ();
+		int one = 1;
+		if (setsockopt (c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof (one)) != 0)
+		{ // a closed client must not raise SIGPIPE in Cubase; this fails when the client is already gone
+			close (c);
+			continue;
+		}
+		if (gConnections >= kMaxConnections)
+		{
+			log ("too many connections (%d): refusing one", kMaxConnections);
+			timeval tv {1, 0};
+			setsockopt (c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
+			sendResponse (c, 503, "text/plain", "too many connections", "Retry-After: 1\r\n");
+			close (c);
+			continue;
+		}
+		{
+			std::lock_guard<std::mutex> l (gConnMutex);
+			gConnFds.insert (c);
+		}
+		++gConnections;
+		try
+		{
+			std::thread (handleConnection, c).detach ();
+		}
+		catch (...)
+		{
+			log ("cannot start a thread for a connection");
+			{
+				std::lock_guard<std::mutex> l (gConnMutex);
+				gConnFds.erase (c);
+			}
+			--gConnections;
+			close (c);
+		}
 	}
 }
 
@@ -835,6 +958,22 @@ void mcpServerRelease ()
 	s.listenFd = -1;
 	if (s.thread.joinable ())
 		s.thread.join ();
+	// the connection threads run code of this plug-in: end them before Cubase may unload it. A tool call may be
+	// waiting for the main thread (this one, in terminate), so keep its queue running meanwhile.
+	{
+		std::lock_guard<std::mutex> l (gConnMutex);
+		for (int c : gConnFds)
+			shutdown (c, SHUT_RDWR);
+	}
+	for (int i = 0; i < 500 && gConnections > 0; ++i)
+	{
+		if (pthread_main_np ())
+			CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.01, true);
+		else
+			std::this_thread::sleep_for (std::chrono::milliseconds (10));
+	}
+	if (gConnections > 0)
+		log ("MCP server: %d connection(s) still running after 5 s", (int)gConnections);
 	log ("MCP server stopped");
 }
 

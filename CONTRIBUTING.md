@@ -39,8 +39,9 @@ It runs, against a test host on port 7799 (third argument to change it), and wri
 | `tests/scratch_guard_test.py` | the check that refuses to run the live tests on anything but a disposable scratch project |
 | `cubase-mcp-music-test` | chord, key, percussion and groove analysis on constructed note lists (inversions, relative keys, modulation, swing, missing beats) |
 | `tests/stdio_test.py` | the stdio bridge in both protocol eras and with no server running |
-| `tests/access_test.py` | access modes from `access.json` (own test host with a temporary HOME, port + 1): every mode, consent in assist, per-client prefixes, pause, a broken file, HTTP and stdio |
+| `tests/access_test.py` | access modes from `access.json` (own test host with a temporary HOME, port + 1): every mode, consent in assist, per-client prefixes, pause, a broken file or values of the wrong type, HTTP and stdio |
 | `tests/events_test.py` | events (own test host with a temporary HOME, port + 2): `since_your_last_call`, `get_events`, `wait_for_event`, the Events extension (`events/list`, `events/poll`, `events/stream` with replay, heartbeat, pause), cursors, filters, the stdio bridge |
+| `tests/robustness_test.py` | hostile input (own test host, port + 3): JSON-RPC fields of the wrong type, invalid UTF-8 in headers, broken chunked bodies, deep nesting, clients that vanish mid-answer, too many connections, audio files that lie about their size; the host must keep answering |
 
 CI runs the same script on every push and pull request, then packages the release files and checks them
 (`scripts/package_release.sh`, `scripts/verify_release.sh`) and tests the installer in a throwaway home folder.

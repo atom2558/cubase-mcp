@@ -333,6 +333,16 @@ struct Cancelled : std::runtime_error
 	Cancelled () : std::runtime_error ("cancelled") {}
 };
 
+/** at most n bytes, not cutting a UTF-8 character in two (JSON output refuses half characters) */
+static std::string utf8Prefix (const std::string& s, size_t n)
+{
+	if (s.size () <= n)
+		return s;
+	while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+		--n;
+	return s.substr (0, n);
+}
+
 static void throwIfCancelled ()
 {
 	if (tCall && tCall->cancelled)
@@ -467,8 +477,25 @@ public:
 
 private:
 	void run ()
-	{
+	{ // its own thread: an exception must not leave it (that ends Cubase); after one it carries on
 		auto start = std::chrono::steady_clock::now ();
+		while (!stop)
+			try
+			{
+				watchLoop (start);
+			}
+			catch (const std::exception& e)
+			{
+				log ("render watch: %s", e.what ());
+				std::this_thread::sleep_for (std::chrono::milliseconds (250));
+			}
+			catch (...)
+			{
+				std::this_thread::sleep_for (std::chrono::milliseconds (250));
+			}
+	}
+	void watchLoop (std::chrono::steady_clock::time_point start)
+	{
 		while (!stop)
 		{
 			std::this_thread::sleep_for (std::chrono::milliseconds (250));
@@ -579,8 +606,10 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 		r.from = g.value ("left_locator_time", 0.0);
 		r.to = g.value ("right_locator_time", 0.0);
 	}
-	if (r.to <= r.from)
+	if (!(r.to > r.from))
 		throw std::runtime_error ("'to' must be after 'from'");
+	if (r.to - r.from > 4 * 3600)
+		throw std::runtime_error ("a render is at most four hours long; give a shorter range");
 	// Cubase hands some edits to the engine on its next idle pass (audio event fades, undo of event volume):
 	// a render that starts right after an edit can play the old state. One pass takes well under 50 ms.
 	std::this_thread::sleep_for (std::chrono::milliseconds (150));
@@ -589,7 +618,11 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 	RenderingScope rendering; // the event watcher leaves the mixer and the transport alone meanwhile
 	json solo; // with 'tracks': only those are audible during the render, the solo state is restored after
 	if (a.contains ("tracks"))
+	{
 		solo = P::soloOnly (a["tracks"]);
+		if (solo.is_object () && solo.contains ("error")) // never render the whole mix in place of the tracks asked for
+			throw std::runtime_error (solo["error"].is_string () ? solo["error"].get<std::string> () : std::string ("cannot solo those tracks"));
+	}
 	json resp;
 	bool cancelled = false;
 	try
@@ -685,7 +718,7 @@ static std::vector<TrackNotes> midiNotes (const json& a, const P::TimeMap& tm)
 	else if (a.contains ("track"))
 		wanted.push_back (a["track"]);
 	else
-		for (auto& t : P::overview (tm)["tracks"])
+		for (auto& t : json (P::overview (tm)["tracks"])) // a copy: the overview is a temporary
 		{
 			std::string type = t.value ("type", "");
 			if (type != "midi" && type != "instrument")
@@ -848,8 +881,10 @@ static json analyzeHarmony (const json& a)
 			                                                            : "two keys fit almost equally well";
 		int wb = std::clamp (a.value ("key_window_bars", 4), 1, 64);
 		json segs = json::array ();
-		for (double b = tm.barStartBeats (fromB + 1e-9); b < endB - 1e-9;)
+		int segments = 0;
+		for (double b = tm.barStartBeats (fromB + 1e-9); b < endB - 1e-9 && segments++ < 2000;)
 		{
+			throwIfCancelled ();
 			double e = b;
 			for (int i = 0; i < wb; ++i)
 				e += tm.barLengthBeats (e + 1e-9);
@@ -2263,6 +2298,8 @@ t.push_back ({"list_presets",
 		              json hz = json::object ();
 		              std::vector<std::string> bandOrder;
 		              std::string from, to;
+		              if (!a["tracks"].is_array () || a["tracks"].empty () || a["tracks"].size () > 12)
+			              throw std::runtime_error ("'tracks' is a list of 1 to 12 tracks (each one is a render)");
 		              tStages = (int)a["tracks"].size ();
 		              tStage = 0;
 		              for (auto& id : a["tracks"])
@@ -2579,9 +2616,10 @@ t.push_back ({"list_presets",
 	              [] (const json& a) {
 		              json r = json::array ();
 		              bool done = false;
+		              const long makeKey = a.contains ("make_key") ? a["make_key"].get<long> () : 0; // parsed here, not on the main thread
 		              MacUI::runOnMainAnyMode ([&] {
-			              if (a.contains ("make_key"))
-				              done = MacUI::makeKey (a["make_key"].get<long> ());
+			              if (makeKey)
+				              done = MacUI::makeKey (makeKey);
 			              for (auto& w : MacUI::windows ())
 				              r.push_back ({{"number", w.number}, {"title", w.title}, {"class", w.cls}, {"key", w.key}, {"main", w.main},
 				                            {"visible", w.visible}, {"size", {w.width, w.height}}});
@@ -3437,7 +3475,7 @@ static void recordChange (const Tool& t, const json& a, const Result& res, int u
 	std::string full = a.dump ();
 	r.fullArgs = full.size () <= 4000 ? a : r.args;
 	r.ok = !res.isError;
-	r.error = res.isError ? res.text.substr (0, 300) : "";
+	r.error = res.isError ? utf8Prefix (res.text, 300) : "";
 	r.undo = undo;
 	r.afterSnap = afterSnap;
 	r.hasAfter = hasAfter;
@@ -3856,7 +3894,7 @@ static json revertChanges (const json& a)
 				if (tool == "#delete_part_if_empty")
 				{
 					std::string part = args["part"];
-					for (auto& t : P::overview (tm)["tracks"])
+					for (auto& t : json (P::overview (tm)["tracks"])) // a copy: the overview is a temporary
 						for (auto& p : t.value ("parts", json::array ()))
 							if (p["id"] == part && p.value ("notes", 0) == 0 && p.value ("controller_events", 0) == 0)
 								checked (P::deleteEvents (json::array ({part})));
@@ -4011,11 +4049,16 @@ static AccessConfig accessConfig ()
 		}
 		else
 		{
-			c.paused = j.value ("paused", false);
-			if (auto d = parseAccess (j.value ("default", "full")))
+			// a value of the wrong type is a mistake in the file like an unknown mode: observe until it is fixed
+			c.paused = j.contains ("paused") && j["paused"].is_boolean () && j["paused"].get<bool> ();
+			if (j.contains ("paused") && !j["paused"].is_boolean ())
+				c.fallback = Access::Observe, c.error = "\"paused\" must be true or false: observe";
+			else if (j.contains ("default") && !j["default"].is_string ())
+				c.fallback = Access::Observe, c.error = "\"default\" must be a mode name (paused, observe, assist, full): observe";
+			else if (auto d = parseAccess (j.contains ("default") ? j["default"].get<std::string> () : std::string ("full")))
 				c.fallback = *d;
 			else
-				c.fallback = Access::Observe, c.error = "unknown default mode '" + j.value ("default", "") + "' (paused, observe, assist, full): observe";
+				c.fallback = Access::Observe, c.error = "unknown default mode '" + j["default"].get<std::string> () + "' (paused, observe, assist, full): observe";
 			if (j.contains ("clients") && j["clients"].is_object ())
 				for (auto& [k, v] : j["clients"].items ())
 					if (v.is_string ())
@@ -4068,6 +4111,13 @@ static json accessJson ()
 }
 
 /** empty: allowed; otherwise why not */
+/** a boolean argument; anything that is not a boolean counts as false (read outside the handlers, so it must not throw) */
+static bool flagArg (const json& a, const char* key) { return a.is_object () && a.contains (key) && a[key].is_boolean () && a[key].get<bool> (); }
+static std::string stringArg (const json& a, const char* key)
+{
+	return a.is_object () && a.contains (key) && a[key].is_string () ? a[key].get<std::string> () : std::string ();
+}
+
 static std::string accessRefusal (const Tool& t, const json& a, bool changes)
 {
 	if (t.name == "cubase_status" || t.name == "diagnostics")
@@ -4086,9 +4136,9 @@ static std::string accessRefusal (const Tool& t, const json& a, bool changes)
 		std::string need;
 		if (t.name == "run_command")
 			need = "run_command";
-		else if (t.name == "transport" && a.value ("action", "") == "record")
+		else if (t.name == "transport" && stringArg (a, "action") == "record")
 			need = "record";
-		else if (a.value ("discard", false))
+		else if (flagArg (a, "discard"))
 			need = "discard";
 		if (!need.empty () && !c.allow.count (need))
 			return "Refused by " + who + ": '" + need + "' needs the user's consent (add \"" + need + "\" to \"allow\", or mode full)." + fix;
@@ -4257,7 +4307,34 @@ json mayConflict (const std::vector<std::string>& trackIds, const std::vector<st
 	return out;
 }
 
+static Result callTool (const std::string& name, const json& args, CallContext* ctx);
+
+/** A tool call; nothing may escape from here (it runs on a connection thread, where an exception ends Cubase). */
 Result call (const std::string& name, const json& args, CallContext* ctx)
+{
+	try
+	{
+		return callTool (name, args, ctx);
+	}
+	catch (const std::exception& e)
+	{
+		log ("tool %s failed outside its handler: %s", name.c_str (), e.what ());
+		Result r;
+		r.isError = true;
+		r.text = std::string ("internal error: ") + e.what ();
+		return r;
+	}
+	catch (...)
+	{
+		log ("tool %s failed outside its handler", name.c_str ());
+		Result r;
+		r.isError = true;
+		r.text = "internal error";
+		return r;
+	}
+}
+
+static Result callTool (const std::string& name, const json& args, CallContext* ctx)
 {
 	Result r;
 	struct Scope
@@ -4360,7 +4437,7 @@ Result call (const std::string& name, const json& args, CallContext* ctx)
 	if (changes && name != "revert_changes")
 	{
 		int steps = P::undoStepsRecorded () - stepsBefore;
-		bool dry = called.value ("dry_run", false) || called.value ("check_only", false);
+		bool dry = flagArg (called, "dry_run") || flagArg (called, "check_only");
 		std::string kind = r.isError ? "" : r.structured.value ("recovery", json::object ()).value ("kind", "");
 		// a refused call, a dry run, a call that only read or changed nothing are not changes
 		if (!dry && ((!r.isError && !kind.empty () && kind != "unchanged") || (r.isError && steps > 0)))

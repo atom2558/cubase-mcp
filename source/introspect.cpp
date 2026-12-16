@@ -243,15 +243,63 @@ static json describePtr (FUnknown* obj)
 //------------------------------------------------------------------------
 // Signal guard for calls into host code
 //------------------------------------------------------------------------
+// Guarded calls run on the main thread only. A signal handler belongs to the whole process, so a fault on any other
+// thread (audio engine, another plug-in) while a guard is open goes to whatever handled it before, never to the jump.
 static sigjmp_buf gJmp;
 static volatile sig_atomic_t gGuardActive = 0;
-static void guardHandler (int sig)
+static int gGuardDepth = 0; // nested guards (main thread only)
+static struct sigaction gOldSegv {}, gOldBus {};
+static void guardHandler (int sig, siginfo_t* info, void* uc)
 {
-	if (gGuardActive)
+	if (gGuardActive && pthread_main_np ())
 		siglongjmp (gJmp, sig);
+	const struct sigaction& old = sig == SIGBUS ? gOldBus : gOldSegv;
+	if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction)
+	{
+		old.sa_sigaction (sig, info, uc);
+		return;
+	}
+	if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN && old.sa_handler)
+	{
+		old.sa_handler (sig);
+		return;
+	}
+	// nobody handled it before: the default action, at the faulting instruction (returning re-runs it)
 	signal (sig, SIG_DFL);
-	raise (sig);
 }
+
+/** Installs the handler (outermost guard only) and keeps the enclosing guard's jump target, restored at the end. */
+struct GuardScope
+{
+	sigjmp_buf saved;
+	sig_atomic_t savedActive;
+	GuardScope ()
+	{
+		memcpy (saved, gJmp, sizeof (sigjmp_buf));
+		savedActive = gGuardActive;
+		gGuardActive = 0;
+		if (gGuardDepth++ == 0)
+		{
+			struct sigaction sa {};
+			sa.sa_sigaction = guardHandler;
+			sa.sa_flags = SA_SIGINFO;
+			sigemptyset (&sa.sa_mask);
+			sigaction (SIGSEGV, &sa, &gOldSegv);
+			sigaction (SIGBUS, &sa, &gOldBus);
+		}
+	}
+	~GuardScope ()
+	{
+		gGuardActive = 0;
+		if (--gGuardDepth == 0)
+		{
+			sigaction (SIGSEGV, &gOldSegv, nullptr);
+			sigaction (SIGBUS, &gOldBus, nullptr);
+		}
+		memcpy (gJmp, saved, sizeof (sigjmp_buf));
+		gGuardActive = savedActive;
+	}
+};
 
 //------------------------------------------------------------------------
 // Public API (each wraps its work in onMain)
@@ -545,13 +593,9 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 		using FnD = double (*) (void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double,
 		                        double, double, double);
 
-		struct sigaction sa {}, oldSegv {}, oldBus {};
-		sa.sa_handler = guardHandler;
-		sigemptyset (&sa.sa_mask);
-		sigaction (SIGSEGV, &sa, &oldSegv);
-		sigaction (SIGBUS, &sa, &oldBus);
 		uint64_t rx = 0;
 		double rd = 0;
+		std::optional<GuardScope> guard (std::in_place);
 		int sig = sigsetjmp (gJmp, 1);
 		if (sig == 0)
 		{
@@ -561,9 +605,7 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 			else
 				rx = ((FnU)fn) (obj, x[0], x[1], x[2], x[3], x[4], x[5], x[6], d[0], d[1], d[2], d[3]);
 		}
-		gGuardActive = 0;
-		sigaction (SIGSEGV, &oldSegv, nullptr);
-		sigaction (SIGBUS, &oldBus, nullptr);
+		guard.reset ();
 		r["function"] = codeAddress (fn);
 		if (sig != 0)
 		{
@@ -670,11 +712,7 @@ bool runGuarded (const std::function<void ()>& fn, std::string& error)
 {
 	bool ok = true;
 	mainSync ([&] {
-		struct sigaction sa {}, oldSegv {}, oldBus {};
-		sa.sa_handler = guardHandler;
-		sigemptyset (&sa.sa_mask);
-		sigaction (SIGSEGV, &sa, &oldSegv);
-		sigaction (SIGBUS, &sa, &oldBus);
+		std::optional<GuardScope> guard (std::in_place);
 		int sig = sigsetjmp (gJmp, 1);
 		if (sig == 0)
 		{
@@ -688,10 +726,13 @@ bool runGuarded (const std::function<void ()>& fn, std::string& error)
 				ok = false;
 				error = e.what ();
 			}
+			catch (...)
+			{ // nothing may unwind through dispatch_sync into Cubase
+				ok = false;
+				error = "unknown exception";
+			}
 		}
-		gGuardActive = 0;
-		sigaction (SIGSEGV, &oldSegv, nullptr);
-		sigaction (SIGBUS, &oldBus, nullptr);
+		guard.reset ();
 		if (sig != 0)
 		{
 			ok = false;
