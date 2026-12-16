@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# bash -eo pipefail: a failing test piped to tee fails its step (the default shell has no pipefail)
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-and-test:
     runs-on: macos-15 # Apple silicon
