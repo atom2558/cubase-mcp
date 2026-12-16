@@ -37,10 +37,14 @@ body:
       label: Last version where it worked
       placeholder: e.g. Cubase MCP 1.0.0 with Cubase 16.0.5
   - type: textarea
+    id: setup
+    attributes:
+      label: Current setup
+      description: If diagnostics cannot run, include the current extension version, Cubase build, macOS version, and installation method. Use the fields above for the failing step and the error, with private names and paths removed.
+      placeholder: Cubase MCP 1.0.0 from the package; Cubase Pro 16.0.10.120; macOS 27.2.
+  - type: textarea
     id: diagnostics
     attributes:
-      label: Diagnostic report
-      description: Output of the `diagnostics` tool (ask your assistant to run it). It contains versions and feature checks, no project names, paths or musical content; check it before you paste it.
+      label: Diagnostic report (optional)
+      description: Output of the `diagnostics` tool (ask your assistant to run it). It contains versions and feature checks, no project names, paths or musical content; check it before you paste it. Leave this blank if the tool is unavailable.
       render: json
-    validations:
-      required: true

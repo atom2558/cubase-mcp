@@ -33,13 +33,17 @@ body:
     validations:
       required: true
   - type: textarea
+    id: setup
+    attributes:
+      label: Extension setup and failing step
+      description: If the extension fails to load or connect, include its version, how you installed it, the failing step, and any error with private names and paths removed.
+      placeholder: Installed Cubase MCP 1.0.0 from the package; the extension did not appear under Project Plug-ins after restart.
+  - type: textarea
     id: diagnostics
     attributes:
-      label: Diagnostic report
-      description: Output of the `diagnostics` tool. It lists which features were verified, are untested or unavailable on this build, without project names, paths or musical content.
+      label: Diagnostic report (optional)
+      description: Output of the `diagnostics` tool. It lists which features were verified, are untested or unavailable on this build, without project names, paths or musical content. Leave this blank if the tool is unavailable.
       render: json
-    validations:
-      required: true
   - type: textarea
     id: live
     attributes:

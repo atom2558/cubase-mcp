@@ -4,6 +4,11 @@ All notable changes to Cubase MCP. Versions follow [Semantic Versioning](https:/
 describes the MCP tool interface (tool names, parameters, results); support for new Cubase builds can come in any
 release.
 
+## [Unreleased]
+
+### Fixed
+- Compatibility and regression reports can be filed when the extension cannot load or run diagnostics.
+
 ## [1.0.0] - 2026-12-15
 
 First official release.
