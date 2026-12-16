@@ -1408,7 +1408,7 @@ static std::vector<Tool> makeTools ()
 	     "in [start, start + length) - use it to rewrite a section in place. One undo step (two when a part is created).",
 	     obj ({{"track", kTrack},
 	           {"start", kPos},
-	           {"length", number ("Length of the range in beats (default: up to the end of the last note)")},
+	           {"length", number ("Length of the range in beats, > 0 (default: up to the end of the last note; required for replace without notes)")},
 	           {"mode", oneOf ({"add", "replace"}, "add (default) or replace")},
 	           {"notes",
 	            {{"type", "array"},
@@ -3817,6 +3817,8 @@ static json revertChanges (const json& a)
 	std::vector<ChangeRecord> recs;
 	bool laterUndo = false;
 	std::string laterSet;
+	int firstUndo = std::numeric_limits<int>::max ();
+	bool setOpen = false;
 	{
 		std::lock_guard<std::mutex> lock (gHistMutex);
 		ChangeSet* c = findSet (id);
@@ -3827,36 +3829,48 @@ static json revertChanges (const json& a)
 		if (!c->project.empty () && c->project != projectNow)
 			throw std::runtime_error ("change set " + id + " was made in another project (or this one was closed and opened "
 			                          "again): nothing was changed. Its edits can only be taken back in that project.");
-		if (c->status == "open")
-		{
+		setOpen = c->status == "open";
+		if (c->status == "open" && confirm)
+		{ // only a confirmed revert closes the set: a preview changes nothing, so the client can keep adding to it
+		  // (issue #24); the plan is computed again from the history right here when it is confirmed
 			c->status = "finished";
 			c->finished = nowIso ();
 			gOpenSet.erase (c->client);
 		}
-		int last = 0;
 		for (int seq : c->records)
 			if (auto r = findRecord (seq))
-			{
 				recs.push_back (*r);
-				last = std::max (last, seq);
-			}
+		// Cubase undoes the newest steps of its history: undoing this set's steps is only right if every undo step
+		// from its first undo-kind change on is this set's own. A step of another call in between (A1, B, A2)
+		// would be undone instead of A1 (issue #22), so the whole segment is checked, not just what came after.
+		for (auto& r : recs)
+			if (!r.reverted && r.undo > 0)
+				firstUndo = std::min (firstUndo, r.seq);
 		for (auto& r : gHistory)
-			if (r.seq > last && r.undo > 0 && !(r.reverted && r.revertedByUndo) && r.project == projectNow && r.set != id)
-				laterUndo = true, laterSet = r.set;
+			if (r.seq > firstUndo && r.undo > 0 && !(r.reverted && r.revertedByUndo) && r.project == projectNow)
+			{
+				if (r.set != id)
+					laterUndo = true, laterSet = r.set;
+				else if (r.reverted)
+					laterUndo = true, laterSet = id; // taken back by deletion: its steps and the deletion's are still there
+			}
 	}
 	int undoSteps = 0;
 	std::string fpEnd;
-	unsigned long long handEditsEnd = 0;
+	unsigned long long handEditsStart = 0; // after the set's first undo-kind change
 	for (auto& r : recs)
 		if (!r.reverted)
 		{
 			undoSteps += r.undo;
 			if (!r.fpAfter.empty ())
-				fpEnd = r.fpAfter, handEditsEnd = r.handEdits;
+				fpEnd = r.fpAfter;
+			if (r.seq == firstUndo)
+				handEditsStart = r.handEdits;
 		}
-	// an edit by hand since then is on top of the undo history even when it left the content as it was (moved and
-	// moved back, an undo and a redo in Cubase): undoing would take it back instead of this set's steps
-	const bool handEdited = Watch::handEdits (true) > handEditsEnd;
+	// an edit by hand since the set's first undo step is in the undo history even when it left the content as it
+	// was (moved and moved back, an undo and a redo in Cubase), also between two of the set's changes (issue #22):
+	// undoing would take it back instead of one of this set's steps
+	const bool handEdited = firstUndo != std::numeric_limits<int>::max () && Watch::handEdits (true) > handEditsStart;
 	// restores newer than the last undo-kind change can explain a different fingerprint (a fixed tempo moves parts
 	// in seconds); they run first, and every undo is checked again right before it runs
 	bool restoreNewer = false;
@@ -3872,7 +3886,9 @@ static json revertChanges (const json& a)
 			}
 	}
 	const bool historyClean = !laterUndo && !handEdited && !fpEnd.empty () && (fpEnd == fpNow || restoreNewer);
-	std::string whyNotUndo = laterUndo ? "later changes by cubase-mcp (" + laterSet + ") put undo steps on top of this set's"
+	std::string whyNotUndo = laterUndo ? (laterSet == id ? std::string ("a change of this set was already taken back by deleting what it wrote, so "
+	                                                                    "its undo steps are no longer the newest")
+	                                                     : "other changes by cubase-mcp (" + laterSet + ") put undo steps among or on top of this set's")
 	                                   : "the project changed since this change set (a hand edit or another program): Cubase's "
 	                                     "undo history ends with those edits, and undoing would take them back";
 
@@ -3997,6 +4013,8 @@ static json revertChanges (const json& a)
 	if (!confirm)
 	{
 		out["applied"] = false;
+		if (setOpen)
+			out["set_open"] = true; // still open: later calls of the client join it; a confirmed revert closes it
 		out["note"] = std::string ("Nothing changed yet. confirm: true applies the ") + std::to_string (doable) +
 		              " items marked 'will do'; conflicts, refused and unsupported items stay as they are. "
 		              "To be safe with discarded settings, save a new version of the project first (File > Save New Version).";

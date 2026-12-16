@@ -168,6 +168,17 @@ A review of what the tools answer and do (not whether they hold up) found these,
   undo step for creating one) is removed again once it is empty, as its own undo step; Cubase's change notifications
   that arrive late after a tool's change are no longer taken for a hand edit (the watcher closed the tool's
   one-second window at its next pass, so a quick revert sometimes deleted instead of undoing).
+- Revert (issues #22, #24): native undo is used only if every undo step from the set's first undo-kind change on
+  is the set's own; a step of another client, a hand edit or a change already taken back by deletion between two of
+  the set's changes (A1, B, A2) made the undo take B back and leave A1 while reporting complete. Such a set is now
+  taken back by deleting what it wrote. A revert preview (no `confirm`) changes nothing: an open set stays open and
+  the client's next call still joins it (`set_open` in the preview); only a confirmed revert closes it.
+- `write_notes` (issue #27): `replace` without notes needs an explicit positive `length`, and a length of 0 or less
+  is refused before anything changes (an empty replace used to clear one bar by guess).
+- Plug-in and channel-strip parameters (issue #28): the whole batch is resolved and checked (name, index, read-only,
+  value) before the first value is written, so a meter or an unknown parameter later in the list no longer leaves
+  the earlier values applied; if Cubase refuses a value on the way, the ones already written are put back.
+  `set_channel_strip` switches the bypass only after the parameters were accepted.
 - Mixer: a level given as text must be a number or "-inf" (any text used to mean silence); a fader pulled to -inf
   by hand is reported as such (it read as 0 dB).
 - Watcher: the baseline is taken right when a tool's change ends, so a user edit made just after it is never
