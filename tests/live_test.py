@@ -1020,6 +1020,20 @@ def main():
         report(abs(a.get("length_s", 0) - 3 * 60 / bpm) < 0.01, "3/4 bar lasts three beats", str(a.get("length_s")))
         tool("undo")
         report(len(tool("project_overview")["time_signature"]) == 1, "undo of set_time_signature")
+        # a ramp: Cubase moves the parts (kept in PPQ) by its own conversion; ours must find them at their bars, and
+        # Cubase's seconds must be those of a tempo linear over the beats (bpm to bpm/2 over 16 beats)
+        tool("write_notes", {"track": T, "start": 3, "length": 4, "notes": [{"pitch": 64}]})
+        before = bars()
+        r = tool("set_tempo", {"bpm": bpm / 2, "at": 5, "ramp": True})
+        report([x.get("ramp", False) for x in r.get("tempo", [])] == [False, True], "set_tempo ramp: the tempo list shows the ramp", str(r.get("tempo")))
+        report(bars() == before, "ramp: parts and notes keep their bars in our conversion", f"{bars()} (before {before})")
+        secs = sorted(q["start_s"] for t in tool("project_overview")["tracks"] if t["name"] == T for q in t["parts"])
+        import math
+        want = [-1920 / bpm * math.log(0.75), -1920 / bpm * math.log(0.5)]  # bar 3 (beat 8) and bar 5 (beat 16)
+        report(len(secs) == 2 and all(abs(x - w) < 0.002 for x, w in zip(secs, want)),
+               "ramp: Cubase's own seconds are a tempo linear over the beats", f"{secs} (want {[round(w, 3) for w in want]}, a jump would give {[480 / bpm, 960 / bpm]})")
+        tool("undo")
+        report(len(tool("project_overview")["tempo"]) == 1, "undo of the ramp")
     step("tempo", tempo)
 
     # --- transport: the project cursor ------------------------------------------------------------

@@ -136,7 +136,9 @@ The extension runs inside Cubase, so nothing a client sends may end or freeze Cu
 
 ### Correctness
 A review of what the tools answer and do (not whether they hold up) found these, all fixed:
-- Musical time: tempo ramps are read from Cubase and followed (positions after a ramp were off by bars); a position
+- Musical time: tempo ramps are read from Cubase and followed (positions after a ramp were off by bars), with the
+  shape Cubase itself uses (tempo linear over the beats; checked against its own conversion); `set_tempo` can write
+  a ramp (`ramp: true`, an accelerando or ritardando up to 'at'); a position
   like "2.5" (beat 5 in 4/4) or "3.0" is refused instead of carried into the next bar; quantizing, quantize_audio,
   timing analysis and groove transfer also snap to the next bar line in odd meters (7/8) and with grids that do not
   divide the bar; the groove tools use note starts that are not rounded; `get_controllers` with only `controller`

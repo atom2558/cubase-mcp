@@ -14,7 +14,7 @@ URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7799/mcp"
 
 def rpc(method, params=None):
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json", "User-Agent": "gen_tool_docs"})  # own client name
     return json.load(urllib.request.urlopen(req))["result"]
 
 

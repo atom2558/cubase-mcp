@@ -736,12 +736,13 @@ Edit parts and audio events as a whole (ids from project_overview). move: the fi
 
 **Set the tempo of the song or a section**
 
-Tempo in bpm (30..300) from 'at' (default: song start) to 'until' (default: song end). Tempo changes inside the range are removed; with 'until' the tempo that was there before resumes. Bars keep their positions (notes and parts move in time with the tempo, audio events keep their bar). One undo step. The result shows the tempo list.
+Tempo in bpm (30..300) from 'at' (default: song start) to 'until' (default: song end). Tempo changes inside the range are removed; with 'until' the tempo that was there before resumes. Bars keep their positions (notes and parts move in time with the tempo, audio events keep their bar). With ramp: true the tempo changes gradually from the tempo change before 'at' to bpm at 'at' (an accelerando or ritardando; linear over the beats, as Cubase plays it). One undo step. The result shows the tempo list.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `at` | number or string |  | Position (format: see instructions) |
 | `bpm` | number | yes | Tempo in beats per minute |
+| `ramp` | boolean |  | Reach bpm gradually from the tempo change before 'at' (default false: a jump) |
 | `until` | number or string |  | Position (format: see instructions) |
 
 ## set_time_signature

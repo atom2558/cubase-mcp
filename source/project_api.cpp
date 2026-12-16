@@ -5337,13 +5337,16 @@ json setTempo (const json& a, const TimeMap& tm)
 	double until = hasUntil ? tm.parsePosition (a["until"]) : 0.0;
 	if (at < 0 || (hasUntil && until <= at + 1e-9))
 		throw std::runtime_error ("'until' must come after 'at'");
+	const bool ramp = a.value ("ramp", false) == true;
+	if (ramp && at <= 1e-9)
+		throw std::runtime_error ("a ramp leads from the tempo change before 'at' to 'at': give an 'at' after the song start");
 	return run ([&] {
 		Session s;
 		auto mt = musicalTrack (s, MusicSlot::TempoTrack);
 		if (tempoTrackOff (mt.track))
 		{
 			// the project plays one fixed tempo; Cubase keeps it outside the undo history
-			if (at > 1e-9 || hasUntil)
+			if (at > 1e-9 || hasUntil || ramp)
 				throw std::runtime_error ("the tempo track is switched off in this project (fixed tempo): only the tempo of "
 				                          "the whole song can be set (leave out 'at' and 'until'), or switch the tempo "
 				                          "track on in Cubase");
@@ -5378,14 +5381,21 @@ json setTempo (const json& a, const TimeMap& tm)
 			}
 		if (hasUntil && !eventAt (until))
 			e.insert (mt.ctx, newTempoEvent (s, mt, until, restore));
+		// type 1: a ramp from the event before to this one (Cubase checks the later event's type, 0x1008e6254)
+		const int32 type = ramp ? 1 : 0;
 		if (auto x = eventAt (at))
 		{
 			e.setBpm (x->to, mt.ctx, bpm);
-			if (vcall<int32> (x->to, MusicSlot::Type) != 0)
-				e.setTempoType (x->to, mt.ctx, 0);
+			if ((vcall<int32> (x->to, MusicSlot::Type) & 0xff) != type)
+				e.setTempoType (x->to, mt.ctx, type);
 		}
 		else
-			e.insert (mt.ctx, newTempoEvent (s, mt, at, bpm));
+		{
+			FUnknown* po = newTempoEvent (s, mt, at, bpm);
+			if (ramp) // set directly before the insert, like position and bpm
+				vcall<int32> (qiNoRef (po, kTempoEventCID), MusicSlot::SetType, mt.ctx, type, (FUnknown*)nullptr);
+			e.insert (mt.ctx, po);
+		}
 		e.commit ("MCP: Tempo");
 		json r = {{"undo_steps", 1}};
 		if (removed)

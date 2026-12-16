@@ -2088,9 +2088,12 @@ t.push_back ({"list_presets",
 	              "Set the tempo of the song or a section",
 	              "Tempo in bpm (30..300) from 'at' (default: song start) to 'until' (default: song end). Tempo changes "
 	              "inside the range are removed; with 'until' the tempo that was there before resumes. Bars keep their "
-	              "positions (notes and parts move in time with the tempo, audio events keep their bar). One undo step. "
-	              "The result shows the tempo list.",
-	              obj ({{"bpm", number ("Tempo in beats per minute")}, {"at", kPos}, {"until", kPos}}, {"bpm"}),
+	              "positions (notes and parts move in time with the tempo, audio events keep their bar). With ramp: true "
+	              "the tempo changes gradually from the tempo change before 'at' to bpm at 'at' (an accelerando or "
+	              "ritardando; linear over the beats, as Cubase plays it). One undo step. The result shows the tempo list.",
+	              obj ({{"bpm", number ("Tempo in beats per minute")}, {"at", kPos}, {"until", kPos},
+	                    {"ramp", boolean ("Reach bpm gradually from the tempo change before 'at' (default false: a jump)")}},
+	                   {"bpm"}),
 	              {false, true, false},
 	              [] (const json& a) { return withTimeline (checked (P::setTempo (a, timeMap ()))); }});
 

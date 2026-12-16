@@ -228,7 +228,7 @@ and `MTimeSignatureEvent` (`ISignatureObject` at +64, `08EB2289-6242-4422-96DF-6
 
 | Interface | Slot | Function |
 |---|---|---|
-| ITempoTrack | 3 / 5 / 6 | tempo at a position; seconds → PPQ; PPQ → seconds |
+| ITempoTrack | 3 / 5 / 6 | tempo at a position; `double secondsToPPQ(double)` (thunk −0x160 → `0x1008e6254`); PPQ → seconds (`0x1008e672c`) |
 | ITempoTrack | 7 / 8 | `setFixedTempo(float)` (direct, no undo) / `fixedTempo()` |
 | ITempoTrack | 9 / 10 | set / get "tempo track off" (the project plays the fixed tempo) |
 | ITempoObject | 3 / 4 | `bpm()` → float / `setBpm(ctx, edit, float)` (`MSetTempoCommand`) |
@@ -237,9 +237,16 @@ and `MTimeSignatureEvent` (`ISignatureObject` at +64, `08EB2289-6242-4422-96DF-6
 
 Recipe: all positions of new events are set (directly, before insert) while the old tempo map still applies;
 removals, `setBpm` and inserts go into one edit, so bars keep their place. `GetMusicalTrack` reports no ramps,
-so only jumps are written. To read ramps the time map asks each tempo event for its type (`ITempoObject` slot 5)
-and treats a ramp as a tempo that changes linearly over the beats between the two events (the events are stored
-in PPQ); that shape is an assumption, not yet compared with Cubase's own conversion (`ITempoTrack` slots 5/6).
+so the time map asks each tempo event for its type (`ITempoObject` slot 5). A ramp is set with `setType(ctx, 1,
+nullptr)` on a new event before its insert (`0x1008e5684` only writes +0x60 when no edit is given), or through the
+edit on an existing one.
+
+Ramp shape, verified: Cubase's seconds → PPQ (`0x1008e6254`) takes the events around the position; if the later
+one has type 1 it uses the slope k = (bpm₁ − bpm₀)·480 / ΔPPQ (bpm from the class vtable +0x498, PPQ at +0x58,
+seconds at +0x50) and returns PPQ = (exp(ln bpm₀ + k·Δt/60) − c)·480/k with c = bpm₀ − k·PPQ₀/480: the closed
+form of a tempo linear over the beats, the model `TimeMap` uses. The live suite sets a ramp 120 → 60 bpm over
+bars 1–5 and compares Cubase's own part positions in seconds with the model (bar 3 at 4.603 s, bar 5 at
+11.090 s; a jump would give 4 s and 8 s).
 
 ### Audio events (MAudioEvent) — verified
 
