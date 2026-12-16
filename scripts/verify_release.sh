@@ -25,9 +25,9 @@ VERSION="$(sed -n 's/^project(CubaseMCP VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMake
 FAILS=0
 ok() { echo "ok    $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
-check() { # check "label" command...
-    local label="$1"; shift
-    if "$@" >/dev/null 2>&1; then ok "$label"; else fail "$label"; fi
+check() { # check "label" command...  (the command's output is shown when it fails)
+    local label="$1" out; shift
+    if out="$("$@" 2>&1)"; then ok "$label"; else fail "$label"; [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/      /' | tail -20; fi
 }
 
 echo "Verifying $DIST for version $VERSION"
