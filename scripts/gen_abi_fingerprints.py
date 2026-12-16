@@ -123,6 +123,10 @@ FUNCTIONS = [
     ("MMacroCommand::MMacroCommand", 0x1008686b0),
     ("FolderGroup::Services::createTrack", 0x100a5fa40),
     ("CommandManager::registerExecuted", 0x100866d70),
+    # (MEvent* lane or track, MTrackList* list) -> new MMacroCommand that removes it from the list: what
+    # PProjectEdit::remove builds for a track event, with the context's track list. An automation lane's list is
+    # its track's MAutomationNode (an MTrackList), which no edit context hands out.
+    ("MTrackList::removeCommand", 0x100912a88),
     ("projectOf(MTrackEvent)", 0x1008a7f14),
     ("ResourceString::get", 0x103212ebc),
     # MixConsole: a plug-in dropped on empty space becomes an FX channel. Builds the GAction "AddTrack" /

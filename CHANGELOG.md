@@ -127,7 +127,8 @@ The extension runs inside Cubase, so nothing a client sends may end or freeze Cu
 - Debug tools run guarded; their handles say whether they hold a reference, borrowed ones are forgotten when the
   project changes, at most 1000 are kept, and everything they registered is removed before Cubase unloads the
   extension.
-- `write_automation` checks its input before Cubase creates the automation lane: a refused call leaves no empty lane
+- `write_automation` can remove a lane with its points (`remove_lane`, one undo step, as Cubase's Remove
+  Parameter); it checks its input before Cubase creates the automation lane: a refused call leaves no empty lane
   (which would have no undo step). Objects made for an edit that is then refused are released, and the preset
   loading paths look up every Cubase function before they allocate anything.
 - The log (`~/Library/Logs/CubaseMCP.log`) is rotated at 10 MB and keeps one older file.
@@ -158,7 +159,10 @@ A review of what the tools answer and do (not whether they hold up) found these,
   (also one that left the content as it was: a note moved and moved back, an undo and a redo in Cubase) is
   recognized from Cubase's change notifications, so the revert no longer undoes it instead of the set's steps;
   mixer, send, EQ and plug-in parameter restores put back the exact value (they were rounded to 0.1 dB, one pan
-  step, the EQ's shown digits and 0.0001 normalized).
+  step, the EQ's shown digits and 0.0001 normalized); an automation lane the reverted call created (Cubase has no
+  undo step for creating one) is removed again once it is empty, as its own undo step; Cubase's change notifications
+  that arrive late after a tool's change are no longer taken for a hand edit (the watcher closed the tool's
+  one-second window at its next pass, so a quick revert sometimes deleted instead of undoing).
 - Mixer: a level given as text must be a number or "-inf" (any text used to mean silence); a fader pulled to -inf
   by hand is reported as such (it read as 0 dB).
 - Watcher: the baseline is taken right when a tool's change ends, so a user edit made just after it is never

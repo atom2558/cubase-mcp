@@ -730,6 +730,32 @@ def main():
         mix1 = tool("get_mixer", {"track": A})["channels"][0]
         report(r5["complete"] and abs(mix1["volume_db"] - mix0["volume_db"]) < 0.11 and abs(mix1["pan"] - mix0["pan"]) < 0.6,
                "revert of two changes to one channel restores both", json.dumps(r5["plan"])[:300])
+        # an automation lane a call creates has no undo step of its own: the revert removes it once it is empty,
+        # as its own undo step (undo brings the lane back); remove_lane takes a lane with its points
+        Z = PREFIX + "Lane"
+        z = tool("add_track", {"type": "audio", "name": Z})["id"]
+        created.append(z)
+        cs6 = tool("begin_changes", {"name": "LiveTest lane"})["change_set"]
+        # (pan: a new audio track already has its empty volume lane, which Cubase made and the revert keeps)
+        w6 = tool("write_automation", {"track": z, "param": "pan", "points": [{"pos": 2, "value": -50}, {"pos": 3, "value": 50}]})
+        tool("end_changes")
+        r6 = tool("revert_changes", {"change_set": cs6, "confirm": True})
+        gone = "lane" not in tool("get_automation", {"track": z, "param": "pan"})
+        report(w6.get("lane_created") and r6["complete"] and gone, "revert removes the automation lane the call created",
+               json.dumps(r6["plan"])[:300])
+        if gone:
+            tool("undo")
+        back = tool("get_automation", {"track": z, "param": "pan"})
+        report("lane" in back and not back["points"], "undo after the revert brings the empty lane back", json.dumps(back)[:200])
+        tool("write_automation", {"track": z, "param": "pan", "points": [{"pos": 2, "value": -50}]})
+        rl = tool("write_automation", {"track": z, "param": "pan", "remove_lane": True})
+        after = tool("get_automation", {"track": z, "param": "pan"})
+        tool("undo")
+        undone = tool("get_automation", {"track": z, "param": "pan"})
+        report(rl.get("lane_removed") and rl.get("points_removed", 0) >= 1 and "lane" not in after and len(undone.get("points", [])) == rl.get("points_removed"),
+               "write_automation remove_lane: lane and points gone, undo brings both back", json.dumps(rl))
+        tool("update_track", {"track": z, "delete": True})
+        created.remove(z)
         # write_notes replace over two parts: both are cleared, the first does not grow over the second
         for q in tool("get_notes", {"track": Y})["parts"]:
             tool("edit_arrangement", {"op": "delete", "ids": [q["id"]]})

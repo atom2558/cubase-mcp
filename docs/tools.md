@@ -653,7 +653,7 @@ Automation points of a track's volume (dB), pan (-100..100) or mute (true/false)
 
 **Write automation**
 
-Write automation points and ramps (fades, swells, pan sweeps) for a track's volume, pan or mute, in one undo step. Positions: 'pos', or 'start' beats after the top-level 'start'. mode 'replace' first removes the existing points between the first and last written point, or in [from, to) (from alone: to the end). On an empty lane the channel's current value is anchored at the project start, so the shape only takes effect from its first point. Switches the track's automation read (R) on so playback and export follow it (read: false switches it off).
+Write automation points and ramps (fades, swells, pan sweeps) for a track's volume, pan or mute, in one undo step. Positions: 'pos', or 'start' beats after the top-level 'start'. mode 'replace' first removes the existing points between the first and last written point, or in [from, to) (from alone: to the end). On an empty lane the channel's current value is anchored at the project start, so the shape only takes effect from its first point. Switches the track's automation read (R) on so playback and export follow it (read: false switches it off). A lane the call creates has no undo step of its own: reverting the call removes it again once it is empty.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -673,6 +673,7 @@ Write automation points and ramps (fades, swells, pan sweeps) for a track's volu
 | `ramps[].start` | number |  | Beats after 'start' |
 | `ramps[].to_value` | number or string | yes |  |
 | `read` | boolean |  | Track automation read (R): on by default |
+| `remove_lane` | boolean |  | Remove the parameter's whole lane with its points (one undo step), as Cubase's Remove Parameter does; no points or ramps with it |
 | `section` | string |  | Cycle marker name: its range instead of from/to |
 | `start` | number or string |  | Position (format: see instructions) |
 | `to` | number or string |  | Position (format: see instructions) |

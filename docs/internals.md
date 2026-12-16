@@ -387,6 +387,17 @@ nor connects playback. The R button is the channel value `readEnable` (IControll
 protocol makes written curves audible. write_automation adds an anchor point at 0 with the current channel value when
 it writes the first points of an empty lane after the start (otherwise Cubase plays the first value from 0).
 
+### Removing an automation lane — verified
+A lane is a `MAutomationTrackEvent` (an `MTrackEvent`; `IAutomationTrack` at +352) in its track's `MAutomationNode`,
+which is itself an `MTrackList` (IAutomation at +272). Creating one (`IAutomation::trackFor(kind, 1)`) is no undo step,
+and a new audio track already has its empty volume lane. `PProjectEdit::remove` (`0x100880628`) builds, for a track
+event, `MTrackList::removeCommand(event, list)` (`0x100912a88`, returns a new `MMacroCommand`) with the edit context's
+track list and hands it to `ProjectEdit::addCommand`; but the context of a lane (`IProject4::editContext`) only gives
+the project's own track list (`MEditContext +0x28`). cubase-mcp calls the same two functions with the lane's
+`MAutomationNode` as the list, in its own edit: one undo step "MCP: Automationsspur entfernen". Undo brings the lane
+back with its points, redo removes it again (checked live). `write_automation remove_lane` uses it, and a revert of a
+call that created a lane runs it after all undo batches, only while the lane is empty.
+
 ### Undo history and hand edits — verified
 The project's undo manager is `*(*(project + 0x178) + 0xd0)` (`0x1008c7fd4`), the `IUndoManager<GAction>` subobject
 (+16) of `GUndoManager`; its slot 4 (`0x102beeffc`) takes a new action and forwards to the primary vtable slot 27
@@ -394,7 +405,8 @@ The project's undo manager is `*(*(project + 0x178) + 0xd0)` (`0x1008c7fd4`), th
 watcher, which counts every change notification of the project root (`IUpdateHandler`, see events.md) that arrives
 while no tool changes the project. Cubase sends one for every step in the undo history, including an undo or redo
 from the Edit menu, so an edit that leaves the content as it was (moved and moved back) still counts. Notifications
-within a second after a tool's change are that tool's. `revert_changes` undoes only if the count is the same as
+within a second after a tool's change are that tool's (the window stays open the whole second, also across calls
+that change nothing: Cubase posts some of them after the watcher's next pass). `revert_changes` undoes only if the count is the same as
 after the set's last change and the content fingerprint matches; otherwise it deletes what the set wrote. Checked
 live: a change set, then Undo and Redo from Cubase's Edit menu: the plan switches from "undo (2 steps)" to "delete
 the notes it wrote".

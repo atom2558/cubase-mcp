@@ -2019,7 +2019,8 @@ t.push_back ({"list_presets",
 		              "the existing points between the first and last written point, or in [from, to) (from alone: to the "
 		              "end). On an empty lane the channel's current value is anchored at the project start, so the shape "
 		              "only takes effect from its first point. Switches the track's automation read (R) on so playback "
-		              "and export follow it (read: false switches it off).",
+		              "and export follow it (read: false switches it off). A lane the call creates has no undo step of "
+		              "its own: reverting the call removes it again once it is empty.",
 		              obj ({{"track", kTrack},
 		                    {"param", oneOf ({"volume", "pan", "mute"}, "default volume")},
 		                    {"start", kPos},
@@ -2028,7 +2029,9 @@ t.push_back ({"list_presets",
 		                    {"to", kPos},
 		                    {"points", {{"type", "array"}, {"items", point}}},
 		                    {"ramps", {{"type", "array"}, {"items", ramp}}},
-		                    {"read", boolean ("Track automation read (R): on by default")}},
+		                    {"read", boolean ("Track automation read (R): on by default")},
+		                    {"remove_lane", boolean ("Remove the parameter's whole lane with its points (one undo step), as "
+		                                             "Cubase's Remove Parameter does; no points or ramps with it")}},
 		                   {"track"}),
 		              {false, true, false},
 		              [] (const json& a) { return checked (P::writeAutomation (a, timeMap ())); }});
@@ -3353,6 +3356,14 @@ static const std::map<std::string, Recovery>& recoveries ()
 			      else
 				      addRestore (rec, restoreCall ("write_automation", r));
 		      }
+		      if (out.value ("lane_created", false))
+		      { // not in the undo history: removed after the whole revert (the removal is an undo step of its own,
+		        // which must not land between the undo batches), and only while the lane is still empty
+			      json r = {{"track", a["track"]}, {"remove_lane", true}, {"_if_empty", true}};
+			      if (a.contains ("param"))
+				      r["param"] = a["param"];
+			      rec["after_revert"] = json::array ({restoreCall ("write_automation", r)});
+		      }
 	      }}},
 	    {"import_audio", // Cubase's CreateTracks service records one undo step (checked with Cubase 16.0.5); the
 	                     // counter only sees the extension's own transactions
@@ -3922,6 +3933,8 @@ static json revertChanges (const json& a)
 			if (historyClean)
 			{
 				item.action = "undo (" + std::to_string (r.undo) + " step" + (r.undo == 1 ? "" : "s") + ")";
+				if (!r.recovery.value ("after_revert", json::array ()).empty ())
+					item.action += ", then remove the automation lane it created if it is empty";
 				item.status = "will do";
 				plan.push_back (item);
 				continue;
@@ -3994,6 +4007,7 @@ static json revertChanges (const json& a)
 	// of undo-kind changes is undone together, each checked right before it runs
 	int done = 0, failed = 0;
 	std::vector<int> revertedSeqs, undoneSeqs;
+	std::vector<std::pair<size_t, json>> afterRevert; // plan index, call: once every undo batch has run
 	const int stepsAtStart = P::undoStepsRecorded ();
 	auto runCalls = [&] (Item& i) {
 		for (auto& c : i.calls)
@@ -4117,6 +4131,8 @@ static json revertChanges (const json& a)
 						{ // what the undo history does not hold (automation read)
 							for (auto& c : plan[m].rec->recovery.value ("after_undo", json::array ()))
 								runDirect (c["tool"], c["arguments"]);
+							for (auto& c : plan[m].rec->recovery.value ("after_revert", json::array ()))
+								afterRevert.push_back ({m, c});
 						}
 						catch (const std::exception& ex)
 						{
@@ -4158,6 +4174,23 @@ static json revertChanges (const json& a)
 			i.status = "failed";
 			i.why = e.what ();
 			++failed;
+		}
+	}
+	for (auto& [m, c] : afterRevert)
+	{ // internal calls (arguments like "_if_empty" are not part of the tool's schema)
+		try
+		{
+			auto it = std::find_if (tools ().begin (), tools ().end (), [&] (const Tool& t) { return t.name == c["tool"]; });
+			if (it == tools ().end ())
+				throw std::runtime_error ("internal: no tool " + c["tool"].get<std::string> ());
+			json r = it->run (c["arguments"]);
+			if (r.contains ("lane_kept"))
+				plan[m].why += (plan[m].why.empty () ? "" : "; ") + std::string ("the automation lane it created stays: ") +
+				               r["lane_kept"].get<std::string> ();
+		}
+		catch (const std::exception& ex)
+		{
+			plan[m].why += (plan[m].why.empty () ? "" : "; ") + std::string ("the automation lane it created stays: ") + ex.what ();
 		}
 	}
 	items = json::array ();

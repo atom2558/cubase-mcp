@@ -753,6 +753,26 @@ struct Edit
 		add (edit, cmd);
 		++changes;
 	}
+	/** Remove an automation lane with its points, as Cubase's "Remove Parameter" does: the remove command
+	 *  PProjectEdit::remove builds for a track event (MTrackList::removeCommand), but with the lane's own list,
+	 *  its track's MAutomationNode (the edit context of a lane only hands out the project's track list). */
+	void removeLane (FUnknown* lane, void* automation)
+	{
+		using Make = void* (*) (void* event, void* list);
+		using Add = void (*) (void* edit, void* command);
+		auto make = (Make)Abi::function ("MTrackList::removeCommand");
+		auto add = (Add)Abi::function ("ProjectEdit::addCommand");
+		void* event = objectTop (lane);
+		void* list = objectTop ((FUnknown*)automation);
+		if (Introspect::className (event).find ("MAutomationTrackEvent") == std::string::npos ||
+		    Introspect::className (list).find ("MAutomationNode") == std::string::npos)
+			throw std::runtime_error ("internal: unexpected objects for removing an automation lane");
+		void* cmd = make (event, list);
+		if (!cmd)
+			throw std::runtime_error ("Cubase refused to remove the automation lane");
+		add (objectTop (e), cmd);
+		++changes;
+	}
 	void setBpm (FUnknown* to, FUnknown* ctx, double bpm) { check (vcall<int32> (to, MusicSlot::SetBpm, ctx, e, (float)bpm), "tempo"); }
 	void setTempoType (FUnknown* to, FUnknown* ctx, int t) { check (vcall<int32> (to, MusicSlot::SetType, ctx, (int32)t, e), "tempo type"); }
 	void setSignature (FUnknown* so, FUnknown* ctx, int num, int den)
@@ -5012,6 +5032,38 @@ json writeAutomation (const json& args, const TimeMap& tm)
 				pts.push_back ({tm.beatsToSeconds (t0 + x * len), v0 + (v1 - v0) * y});
 			}
 		}
+		if (args.value ("remove_lane", false))
+		{ // the whole lane with its points, one undo step; "_if_empty" (revert) keeps a lane that has points
+			if (!pts.empty ())
+				throw std::runtime_error ("remove_lane cannot be combined with points or ramps");
+			const std::string param = args.value ("param", "volume");
+			json out = {{"track", Session::name (a.track->po)}, {"param", param}};
+			if (args.contains ("read") && args["read"].is_boolean ())
+			{
+				out["read_before"] = readState (a);
+				setReadState (a, args["read"].get<bool> ());
+				out["read"] = readState (a);
+			}
+			if (!a.lane)
+			{
+				if (args.value ("_if_empty", false))
+					return out;
+				throw std::runtime_error ("track '" + Session::name (a.track->po) + "' has no " + param + " automation lane");
+			}
+			size_t n = pointsOf (s, a.lane).size ();
+			out["lane"] = Session::name (a.lane);
+			if (n && args.value ("_if_empty", false))
+			{
+				out["lane_kept"] = "it has " + std::to_string (n) + " points";
+				return out;
+			}
+			Edit e (s);
+			e.removeLane (a.lane, a.automation);
+			e.commit ("MCP: Automationsspur entfernen");
+			out["lane_removed"] = true;
+			out["points_removed"] = n;
+			return out;
+		}
 		if (pts.empty () && args.contains ("read") && args["read"].is_boolean () && args.value ("mode", "add") == "add")
 		{ // only the read switch (R): what a revert uses to put it back
 			if (!a.lane)
@@ -5029,7 +5081,8 @@ json writeAutomation (const json& args, const TimeMap& tm)
 		const bool halfOpen = args.contains ("from") || args.contains ("to");
 		const double fromArg = args.contains ("from") ? tm.parsePosition (args["from"]) : 0;
 		const double toArg = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
-		if (!a.lane)
+		const bool laneCreated = !a.lane;
+		if (laneCreated)
 			a = autoTarget (s, args, true);
 		auto ctx = s.context (a.lane);
 		// An empty lane holds its first point's value back to the project start. Anchor the
@@ -5084,6 +5137,8 @@ json writeAutomation (const json& args, const TimeMap& tm)
 		            {"read", readState (a)}, {"read_before", readBefore}};
 		if (!anchor.is_null ())
 			out["anchor"] = anchor;
+		if (laneCreated)
+			out["lane_created"] = true; // Cubase has no undo step for it: a revert removes the lane once empty
 		return out;
 	});
 }

@@ -683,14 +683,18 @@ static void step (long long now, long long& lastProject, long long& lastSelectio
 			checkProject ();
 		}
 		if (gClientChanged && now - gClientChangedMs < 1000)
-		{ // the notifications Cubase sends for the tool's change afterwards (the baseline was taken when it ended)
-			gClientChanged = false;
-			gDirty = false;
-			checkContent (true);
-			if (!Tools::rendering (1500))
-				checkMixer (true, false);
-			else
-				gMixer = nullptr; // taken fresh after the render
+		{ // the notifications Cubase sends for the tool's change afterwards (the baseline was taken when it ended).
+		  // The window stays open its whole second: Cubase posts some of them later than the next pass, and one
+		  // arriving after the window was closed early would be counted as the user's edit.
+			if (gDirty)
+			{
+				gDirty = false;
+				checkContent (true);
+				if (!Tools::rendering (1500))
+					checkMixer (true, false);
+				else
+					gMixer = nullptr; // taken fresh after the render
+			}
 		}
 		else if (gClientChanged)
 			gClientChanged = false; // later than that: an edit now is the user's, compared with that baseline
@@ -733,8 +737,10 @@ void start ()
 		    if (!gRunning)
 			    return; // stopping: no more reads that need the main thread
 		    if (gClientChanged)
-		    { // the previous tool's change, not yet taken as the new baseline
-			    gClientChanged = false;
+		    { // the previous tool's change, not yet taken as the new baseline. Its window stays open: a tool that
+		      // changes nothing (end_changes, a read) must not close it before Cubase's late notifications came.
+			    if (steadyMs () - gClientChangedMs >= 1000)
+				    gClientChanged = false;
 			    gDirty = false;
 			    checkContent (true);
 			    if (!Tools::rendering (1500))
