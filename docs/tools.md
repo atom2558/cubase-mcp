@@ -146,7 +146,7 @@ Write notes onto a MIDI or instrument track. Note start is given in beats after 
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `length` | number |  | Length of the range in beats (default: up to the end of the last note) |
+| `length` | number |  | Length of the range in beats, > 0 (default: up to the end of the last note; required for replace without notes) |
 | `mode` | `add` \| `replace` |  | add (default) or replace |
 | `notes` | array of objects | yes |  |
 | `notes[].channel` | integer |  | 1-16 (default 1) |

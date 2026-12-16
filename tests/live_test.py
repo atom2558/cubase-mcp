@@ -449,6 +449,13 @@ def main():
             report(False, "writing a meter is refused")
         except ToolError as e:
             report("read-only" in str(e), "writing a meter is refused", str(e)[:100])
+        # issue #28: a valid value before the meter in one batch is not written either
+        mid = lambda: next(p["normalized"] for p in tool("get_plugin_params", {"track": A, "slot": 1})["params"] if p["name"] == "MidGain")
+        m0 = mid()
+        e = refused("set_plugin_params", {"track": A, "slot": 1, "params": [{"name": "MidGain", "value": -6}, {"name": "OutVu Max", "normalized": 0.1}]})
+        report("read-only" in e and mid() == m0, "a batch with a meter after a valid value changes nothing", f"MidGain {m0} -> {mid()}; {e[:80]}")
+        e = refused("set_plugin_params", {"track": A, "slot": 1, "params": [{"name": "MidGain", "value": -6}, {"name": "NoSuchParam", "value": 1}]})
+        report("no parameter" in e and mid() == m0, "a batch with an unknown parameter after a valid value changes nothing", e[:80])
         e = refused("set_insert", {"track": A, "slot": 1, "plugin": "Compressor"})
         report("discard" in e and "DJ-Eq" in json.dumps(tool("get_inserts", {"track": A})),
                "recovery: replacing a plug-in is refused without discard and changes nothing", e[:120])
@@ -730,6 +737,34 @@ def main():
         mix1 = tool("get_mixer", {"track": A})["channels"][0]
         report(r5["complete"] and abs(mix1["volume_db"] - mix0["volume_db"]) < 0.11 and abs(mix1["pan"] - mix0["pan"]) < 0.6,
                "revert of two changes to one channel restores both", json.dumps(r5["plan"])[:300])
+        # issue #24: a revert preview of an open set changes nothing: the set stays open and the next call joins it
+        cs7 = tool("begin_changes", {"name": "LiveTest preview"})["change_set"]
+        tool("write_notes", {"track": Y, "start": 3, "notes": [{"pitch": 67, "length": 1}]})
+        p7 = tool("revert_changes", {"change_set": cs7})
+        tool("write_notes", {"track": Y, "start": 4, "notes": [{"pitch": 69, "length": 1}]})
+        e7 = tool("end_changes")
+        report(not p7["applied"] and p7.get("set_open") and e7["change_set"] == cs7 and e7["changes"] == 2,
+               "revert preview of an open set: the set stays open, the next call joins it", json.dumps({k: e7.get(k) for k in ("change_set", "changes")}))
+        r7 = tool("revert_changes", {"change_set": cs7, "confirm": True})
+        pitches = sorted(n["pitch"] for p in tool("get_notes", {"track": Y})["parts"] for n in p["notes"])
+        report(r7["complete"] and 67 not in pitches and 69 not in pitches, "then the confirmed revert takes back both", json.dumps(pitches))
+        # issue #22: another client's undo step between two of the set's (A1, B, A2): no undo, which would take B back
+        cs8 = tool("begin_changes", {"name": "LiveTest interleaved"})["change_set"]
+        tool("write_notes", {"track": Y, "start": 3, "notes": [{"pitch": 71, "length": 1}]})
+        tool("write_notes", {"track": Y, "start": 5, "notes": [{"pitch": 72, "length": 1}]}, client=other)
+        tool("write_notes", {"track": Y, "start": 4, "notes": [{"pitch": 74, "length": 1}]})
+        tool("end_changes")
+        p8 = tool("revert_changes", {"change_set": cs8})
+        report(not any(p.get("action", "").startswith("undo") and p["status"] == "will do" for p in p8["plan"]),
+               "revert: no undo across another client's step between the set's changes", json.dumps(p8["plan"])[:300])
+        r8 = tool("revert_changes", {"change_set": cs8, "confirm": True})
+        pitches = sorted(n["pitch"] for p in tool("get_notes", {"track": Y})["parts"] for n in p["notes"])
+        report(72 in pitches and 71 not in pitches and 74 not in pitches, "revert: the other client's note between them survives, the set's are gone",
+               json.dumps(pitches))
+        for q in tool("get_notes", {"track": Y})["parts"]:  # back to the one note the later checks expect
+            ids = [n["id"] for n in q["notes"] if n["pitch"] == 72]
+            if ids:
+                tool("edit_notes", {"delete": ids})
         # an automation lane a call creates has no undo step of its own: the revert removes it once it is empty,
         # as its own undo step (undo brings the lane back); remove_lane takes a lane with its points
         Z = PREFIX + "Lane"
@@ -895,6 +930,13 @@ def main():
         notes = [n for p in tool("get_notes", {"track": M})["parts"] for n in p["notes"]]
         report([(n["pitch"], n["velocity"], n["start"]) for n in notes] == [(62, 90, 0.0), (64, 80, 1.5)],
                "edit_notes transpose / velocity / move", str([(n["pitch"], n["velocity"], n["start"]) for n in notes]))
+        # issue #27: a replace without notes needs an explicit positive length; nothing is cleared by a guess
+        before = [n["id"] for p in tool("get_notes", {"track": M})["parts"] for n in p["notes"]]
+        errs = [tool_error("write_notes", {"track": M, "start": 1, "mode": "replace", "notes": [], **extra})[1]
+                for extra in ({}, {"length": 0}, {"length": -4})]
+        after = [n["id"] for p in tool("get_notes", {"track": M})["parts"] for n in p["notes"]]
+        report(all("length" in e for e in errs) and after == before, "write_notes replace without notes and length: refused, notes kept",
+               json.dumps([e[:60] for e in errs]))
         r = tool("update_track", {"track": M, "name": M + "2"})
         created[created.index(M)] = M + "2"
         report(r.get("name") == M + "2", "update_track rename")

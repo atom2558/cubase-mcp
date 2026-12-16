@@ -1325,9 +1325,17 @@ json writeNotes (const json& args, const TimeMap& tm)
 			maxEndB = std::max (maxEndB, sb + len);
 			notes.push_back (d);
 		}
-		double rangeEndB = args.contains ("length") ? startB + num (args["length"], 0) : maxEndB;
-		if (rangeEndB <= startB)
-			rangeEndB = startB + tm.barLengthBeats (startB);
+		// the range replace clears: [start, start + length), or up to the end of the last note given. Never a guess
+		// (it used to fall back to one bar): an empty replace needs an explicit positive length (issue #27)
+		if (args.contains ("length"))
+		{
+			double l = args["length"].is_number () ? args["length"].get<double> () : -1;
+			if (!(l > 0) || !std::isfinite (l))
+				throw std::runtime_error ("length must be a positive number of beats; nothing was changed");
+		}
+		else if (mode == "replace" && notes.empty ())
+			throw std::runtime_error ("replace without notes clears a range: give its 'length' in beats (> 0); nothing was changed");
+		double rangeEndB = args.contains ("length") ? startB + args["length"].get<double> () : maxEndB;
 		double rangeEndS = tm.beatsToSeconds (rangeEndB);
 
 		auto tctx = s.context (t.po);
@@ -3529,12 +3537,17 @@ float parsedNormalized (void* v, const std::string& text)
 /** parameter changes [{name|index, value|normalized}] applied through the edit protocol; returns the new values */
 json applyParams (const std::vector<Param>& params, const json& changes)
 {
-	json changed = json::array ();
+	// the whole batch is resolved and checked before the first value changes (issue #28): an unknown, ambiguous or
+	// read-only parameter or a bad value later in the list must not leave the earlier ones applied
+	struct Step { const Param* p; float target, before; };
+	std::vector<Step> steps;
 	for (auto& c : changes)
 	{
 		const Param* p = nullptr;
 		if (c.contains ("index"))
 		{
+			if (!c["index"].is_number_integer ())
+				throw std::runtime_error ("parameter index must be an integer: " + c.dump () + ". Nothing was changed.");
 			int i = c["index"].get<int> ();
 			for (auto& x : params)
 				if (x.index == i)
@@ -3547,33 +3560,60 @@ json applyParams (const std::vector<Param>& params, const json& changes)
 				if (lower (x.title) == n)
 				{
 					if (p)
-						throw std::runtime_error ("parameter name '" + c.value ("name", "") + "' is ambiguous; use index");
+						throw std::runtime_error ("parameter name '" + c.value ("name", "") + "' is ambiguous; use index. Nothing was changed.");
 					p = &x;
 				}
 		}
 		if (!p)
-			throw std::runtime_error ("no parameter " + c.dump () + " (see the parameter list)");
+			throw std::runtime_error ("no parameter " + c.dump () + " (see the parameter list). Nothing was changed.");
 		if (p->readOnly)
 			throw std::runtime_error ("parameter '" + p->title + "' is read-only (a meter or display the plug-in sets itself). Nothing was changed.");
+		float target;
 		if (c.contains ("normalized"))
-			editValue (p->value, MixSlot::SetNormalized, (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0));
+		{
+			if (!c["normalized"].is_number ())
+				throw std::runtime_error ("'normalized' of '" + p->title + "' must be a number 0..1. Nothing was changed.");
+			target = (float)std::clamp (c["normalized"].get<double> (), 0.0, 1.0);
+		}
 		else if (c.contains ("value"))
 		{
 			std::string v = c["value"].is_string () ? c["value"].get<std::string> () : c["value"].dump ();
 			std::string lv = lower (v);
-			float target;
 			if (c["value"].is_boolean () || lv == "on" || lv == "off")
 				target = (c["value"].is_boolean () ? c["value"].get<bool> () : lv == "on") ? 1.0f : 0.0f;
-			else
-			{
-				// fromString alone only changes the model and the plug-in never hears about it
+			else // the model only, put back right away (fromString alone never reaches the plug-in)
 				target = parsedNormalized (p->value, v);
-			}
-			editValue (p->value, MixSlot::SetNormalized, target);
 		}
 		else
-			throw std::runtime_error ("give 'value' (as shown, e.g. \"300 ms\", \"On\") or 'normalized' (0..1)");
-		changed.push_back (paramJson (*p));
+			throw std::runtime_error ("give 'value' (as shown, e.g. \"300 ms\", \"On\") or 'normalized' (0..1) for '" + p->title +
+			                          "'. Nothing was changed.");
+		steps.push_back ({p, target, vcall<float> (p->value, MixSlot::GetNormalized)});
+	}
+	json changed = json::array ();
+	size_t done = 0;
+	try
+	{
+		for (; done < steps.size (); ++done)
+		{
+			editValue (steps[done].p->value, MixSlot::SetNormalized, steps[done].target);
+			changed.push_back (paramJson (*steps[done].p));
+		}
+	}
+	catch (const std::exception& e)
+	{ // Cubase refused one on the way: put back the ones already written, newest first
+		std::string notBack;
+		for (size_t k = done; k-- > 0;)
+			try
+			{
+				editValue (steps[k].p->value, MixSlot::SetNormalized, steps[k].before);
+			}
+			catch (...)
+			{
+				notBack += (notBack.empty () ? "" : ", ") + steps[k].p->title;
+			}
+		throw std::runtime_error (std::string ("setting '") + steps[done].p->title + "' failed: " + e.what () +
+		                          (notBack.empty () ? ". The values set before it were put back."
+		                                            : ". Could not put back: " + notBack + " (check them)."));
 	}
 	return changed;
 }
@@ -4472,16 +4512,17 @@ json setChannelStrip (const json& args)
 		bool loaded = vcall<int32> (et, MixSlot::GetValue) > 0;
 		if ((args.contains ("bypass") || args.contains ("params")) && !loaded)
 			throw std::runtime_error ("no module loaded in this slot: give 'load' (one of the available modules)");
-		if (args.contains ("bypass"))
-		{
-			void* b = lookupValue (ctl, slotValue ("strips", slot, "bypass"), nullptr);
-			if (!b)
-				throw std::runtime_error ("module has no bypass switch");
-			setSwitch (b, args["bypass"].get<bool> ());
-		}
+		void* bypass = nullptr;
+		if (args.contains ("bypass") && !(bypass = lookupValue (ctl, slotValue ("strips", slot, "bypass"), nullptr)))
+			throw std::runtime_error ("module has no bypass switch");
+		json changedParams;
+		if (args.contains ("params")) // before the bypass: a refused batch leaves the switch as it was (issue #28)
+			changedParams = applyParams (paramsOf (ctl, slot, "strips"), args["params"]);
+		if (bypass)
+			setSwitch (bypass, args["bypass"].get<bool> ());
 		json mod = stripModuleJson (ctl, slot, choices, false);
 		if (args.contains ("params"))
-			mod["changed"] = applyParams (paramsOf (ctl, slot, "strips"), args["params"]);
+			mod["changed"] = changedParams;
 		else if (loaded)
 		{
 			json ps = json::array ();
