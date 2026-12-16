@@ -112,7 +112,8 @@ and lengths are beats; pitches are MIDI numbers or names (C3 = 60). Example `wri
 
 ## Requirements
 
-- Cubase Pro 16 on macOS with Apple Silicon
+- Cubase Pro 16 on macOS 15 (Sequoia) or later, the macOS versions Cubase 16 itself supports
+- A Mac with Apple Silicon, with Cubase running natively (not "Open using Rosetta": the extension is arm64 only)
 
 ## Install
 

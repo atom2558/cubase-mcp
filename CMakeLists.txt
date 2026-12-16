@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
+# Cubase 16 runs on macOS 15 (Sequoia) and later: build for that, not for the macOS of the build machine
+# (without it the binaries only load on the build machine's macOS or newer). Before project(), as CMake requires.
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS" FORCE)
+endif()
+
 project(CubaseMCP VERSION 1.0.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)

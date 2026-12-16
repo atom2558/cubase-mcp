@@ -135,6 +135,11 @@ The extension runs inside Cubase, so nothing a client sends may end or freeze Cu
 - `tests/robustness_test.py` sends malformed and hostile input to the test host (which, like Cubase, does not ignore
   SIGPIPE) and checks that it keeps answering.
 
+### Build
+- The extension, the bridge and the test tools are built for macOS 15, the oldest macOS Cubase 16 supports (they
+  carried the build machine's macOS as their minimum and would not have loaded on older systems); the release
+  check refuses binaries with a newer minimum.
+
 ### Correctness
 A review of what the tools answer and do (not whether they hold up) found these, all fixed:
 - Musical time: tempo ramps are read from Cubase and followed (positions after a ramp were off by bars), with the

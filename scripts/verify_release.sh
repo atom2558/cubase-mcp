@@ -56,6 +56,11 @@ check "zip: LICENSE and NOTICE" test -f "$WORK/zip/LICENSE" -a -f "$WORK/zip/NOT
 check "zip: no __MACOSX entries" bash -c "! unzip -l '$DIST/CubaseMCP-macos-arm64.zip' | grep -q __MACOSX"
 check "extension is arm64" bash -c "lipo -archs '$VST3/Contents/MacOS/CubaseMCP' | grep -qw arm64"
 check "bridge is arm64" bash -c "lipo -archs '$BRIDGE' | grep -qw arm64"
+# Cubase 16 runs on macOS 15 and later: a binary built for a newer minimum would not load there
+minos () { otool -l "$1" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}'; }
+loads_on_15 () { m="$(minos "$1")"; [ -n "$m" ] && [ "$(printf '%s\n15.0\n' "$m" | sort -V | tail -1)" = "15.0" ]; }
+check "extension loads on macOS 15 (minos $(minos "$VST3/Contents/MacOS/CubaseMCP"))" loads_on_15 "$VST3/Contents/MacOS/CubaseMCP"
+check "bridge runs on macOS 15 (minos $(minos "$BRIDGE"))" loads_on_15 "$BRIDGE"
 PLIST="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$VST3/Contents/Info.plist" 2>/dev/null || true)"
 [ "$PLIST" = "$VERSION" ] && ok "bundle version $PLIST" || fail "bundle version '$PLIST' != $VERSION"
 BV="$("$BRIDGE" --version 2>/dev/null || true)"
@@ -67,6 +72,7 @@ if [ -d "$APP" ]; then
     AV="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || true)"
     [ "$AV" = "$VERSION" ] && ok "companion version $AV" || fail "companion version '$AV' != $VERSION"
     check "companion is arm64" bash -c "lipo -archs '$APP/Contents/MacOS/Cubase MCP' | grep -qw arm64"
+    check "companion runs on macOS 15" loads_on_15 "$APP/Contents/MacOS/Cubase MCP"
     check "companion signature valid" codesign --verify --deep --strict "$APP"
     check "companion is a menu bar app (LSUIElement)" bash -c "/usr/libexec/PlistBuddy -c 'Print :LSUIElement' '$APP/Contents/Info.plist' | grep -q true"
     check "companion carries the MCP bundle" cmp "$APP/Contents/Resources/cubase-mcp.mcpb" "$DIST/cubase-mcp.mcpb"

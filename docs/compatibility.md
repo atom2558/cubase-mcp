@@ -1,6 +1,8 @@
 # Compatibility
 
-cubase-mcp needs **Cubase Pro 16 on macOS with Apple silicon**. It is not pinned to a Cubase build: it finds the
+cubase-mcp needs **Cubase Pro 16 on macOS 15 or later with Apple silicon**, Cubase running natively (under Rosetta
+Cubase loads only x86_64 plug-ins, and the extension is arm64 only; so are its fingerprints, taken from the arm64
+slice). It is not pinned to a Cubase build: it finds the
 internals it needs by their code in whatever build runs ([robustness.md](robustness.md)). After a Cubase update,
 features keep working unless Cubase changed exactly what they need; only those features stop, with a reason.
 
