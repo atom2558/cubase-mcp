@@ -38,7 +38,7 @@ jobs:
       - name: Verify release files
         run: scripts/verify_release.sh dist | tee -a test-results/verify_release.log
 
-      - name: Installer test (throwaway home folder: install, upgrade, rollback, deferral, failures, uninstall)
+      - name: "Installer test (throwaway home folder: install, upgrade, rollback, deferral, failures, uninstall)"
         run: tests/installer_test.sh dist | tee -a test-results/installer_test.log
       # The tests that need Cubase (tests/live_test.py, tests/agent_eval.py) run on a Mac with Cubase; see CONTRIBUTING.md.
 
