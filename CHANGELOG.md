@@ -173,6 +173,10 @@ A review of what the tools answer and do (not whether they hold up) found these,
   the set's changes (A1, B, A2) made the undo take B back and leave A1 while reporting complete. Such a set is now
   taken back by deleting what it wrote. A revert preview (no `confirm`) changes nothing: an open set stays open and
   the client's next call still joins it (`set_open` in the preview); only a confirmed revert closes it.
+- Documentation (issue #42): the tool reference no longer claims that every destructive tool is undoable in Cubase;
+  it points to the result's `recovery` field and gives an example of each kind. README and server instructions say
+  when a revert uses Cubase's undo and when it is selective, partial, or deletes edited notes (issue #23). The
+  offline CI regenerates `docs/tools.md` and fails when it differs from the checked-in file.
 - `write_notes` (issue #27): `replace` without notes needs an explicit positive `length`, and a length of 0 or less
   is refused before anything changes (an empty replace used to clear one bar by guess).
 - Plug-in and channel-strip parameters (issue #28): the whole batch is resolved and checked (name, index, read-only,

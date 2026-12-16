@@ -4779,9 +4779,10 @@ const char* instructions ()
 	       "effects, sends, EQ): run the calls in 'restore' to put the old values back; 'lost' = the settings listed in "
 	       "'lost' cannot be reconstructed; 'unchanged'; 'unknown'. Tools refuse to throw settings away (replacing a "
 	       "plug-in or instrument) unless the call passes discard: true. For a request with several edits, call "
-	       "begin_changes with the user's words first and end_changes after; revert_changes takes the whole set back "
-	       "and keeps what the user did since. A refusal that names the access mode is the user's decision: tell them, "
-	       "do not work around it. The user works in Cubase too: a result's since_your_last_call lists what happened "
+	       "begin_changes with the user's words first and end_changes after; revert_changes takes a set back with Cubase's "
+	       "undo only if nothing else happened in between, otherwise selectively, which can be partial and can delete "
+	       "what the user edited inside the set's own notes or tracks: show the user the plan first. A refusal that "
+	       "names the access mode is the user's decision: tell them, do not work around it. The user works in Cubase too: a result's since_your_last_call lists what happened "
 	       "that you did not do (edits by hand, another project opened, a new selection, another client's change); "
 	       "re-read what it names before you change it again. When the user wants to do something in Cubase first, "
 	       "wait_for_event waits for it.";

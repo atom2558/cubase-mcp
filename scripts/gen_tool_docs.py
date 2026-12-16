@@ -54,7 +54,15 @@ out = ["# Tool reference", "",
        "- **Durations** of notes and ranges are in beats (quarter notes).",
        "- **Pitches** are MIDI numbers or names, C3 = 60 (Cubase convention).",
        "- **Results** come as `structuredContent` and as JSON text. Failures are tool results with `isError: true`.",
-       "- **Hints**: `read-only` tools change nothing; `destructive` tools overwrite or remove existing material (always undoable in Cubase).",
+       "- **Hints**: `read-only` tools change nothing. A `destructive` hint means a tool can overwrite or remove "
+       "existing material; it does not say whether you can undo the change. Check the result's `recovery` field.",
+       "",
+       "| Recovery kind | Example |",
+       "|---|---|",
+       "| `undo` | `write_notes`: the `undo` tool with `steps` = `undo_steps`, or `revert_changes`, takes it back. |",
+       "| `restore` | `set_mixer`: run the returned restoration call; this is not in Cubase's undo history. |",
+       "| `lost` | `set_insert` with `discard: true`: the replaced plug-in's old settings cannot be reconstructed. |",
+       "| `unknown` | `run_command`: recovery depends on the command; do not assume it can be undone. |",
        "", "## Overview", "", "| Tool | Title | Hints |", "|---|---|---|"]
 for t in tools:
     a = t.get("annotations", {})

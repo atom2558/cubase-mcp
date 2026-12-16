@@ -18,10 +18,13 @@ Changes appear in Cubase's editors immediately. Every result of a change says ho
 
 Changes are grouped into change sets: `begin_changes` / `end_changes` give a request like "make the chorus
 punchier" a name, and every call outside a named set is a set of its own. `list_changes` shows what was changed,
-by which client, with what recovery. `revert_changes` takes a set back without taking your own work with it: it
-shows a plan first, restores mixer values only where nobody changed them since, uses Cubase's undo only when
-nothing else happened after the set (it compares the project's content, never undoes a guessed number of steps),
-and otherwise deletes just the notes, parts and tracks the set created.
+by which client, with what recovery. `revert_changes` shows a plan first and takes a set back in one of two ways:
+Cubase's undo, only when every undo step from the set's first one on is the set's own (no hand edit and no other
+client's change in between; it compares the project's content, never undoes a guessed number of steps), or
+selectively: mixer values are restored only where nobody changed them since, and the notes, parts and tracks the
+set created are deleted. A selective revert can be partial (the result says what it could not take back), and it
+does not yet tell a note the set created from one you edited afterwards: such a note is deleted too, as is a track
+the set created that you have since filled (issue #23). Read the plan before confirming.
 
 ## Quick start
 

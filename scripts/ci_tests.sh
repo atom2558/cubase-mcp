@@ -26,6 +26,19 @@ trap 'kill $HOST 2>/dev/null' EXIT
 for _ in $(seq 50); do nc -z 127.0.0.1 "$PORT" 2>/dev/null && break; sleep 0.1; done
 sleep 0.2
 kill -0 $HOST 2>/dev/null || { echo "test host did not start:"; cat "$OUT/testhost.log"; exit 1; }
+# The checked-in reference includes debug tools; use a separate test host so
+# the protocol suite can still verify those tools are hidden by default.
+check_tool_docs() (
+    local docs_port="$((PORT + 4))" docs_host
+    CUBASE_MCP_DEBUG=1 "$BIN/cubase-mcp-testhost" "$docs_port" >"$OUT/docs_testhost.log" 2>&1 &
+    docs_host=$!
+    trap 'kill "$docs_host" 2>/dev/null || true' EXIT
+    for _ in $(seq 50); do nc -z 127.0.0.1 "$docs_port" 2>/dev/null && break; sleep 0.1; done
+    kill -0 "$docs_host" 2>/dev/null || { cat "$OUT/docs_testhost.log"; return 1; }
+    python3 scripts/gen_tool_docs.py "http://127.0.0.1:$docs_port/mcp" >"$OUT/generated_tools.md" &&
+        diff -u docs/tools.md "$OUT/generated_tools.md"
+)
+run tool_docs check_tool_docs
 run protocol_test python3 tests/protocol_test.py "http://127.0.0.1:$PORT/mcp"
 run audio_test python3 tests/audio_test.py "http://127.0.0.1:$PORT/mcp"
 run stdio_test python3 tests/stdio_test.py "$BIN/cubase-mcp-stdio" "$PORT"
