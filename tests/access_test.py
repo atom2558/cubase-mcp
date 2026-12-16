@@ -141,6 +141,28 @@ try:
     report("Refused" not in t2, "stdio: the client named in initialize gets its mode (assist allows set_tempo)", t2[:100])
     report("Refused" in t3 and "stdio-access-test" in t3, "stdio: and assist refuses run_command", t3[:140])
 
+    # two bridges at once: each keeps its own name (the server used to tell bridges apart only by User-Agent,
+    # the same for all, so the last initialize named both)
+    def bridge(name):
+        b = subprocess.Popen([BRIDGE, "--port", str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        def ask(m):
+            b.stdin.write(json.dumps(m) + "\n")
+            b.stdin.flush()
+            return json.loads(b.stdout.readline()) if "id" in m else None
+        ask({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": "1"}}})
+        ask({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return b, ask
+    a1, ask1 = bridge("stdio-access-test")
+    a2, ask2 = bridge("stdio-observer")
+    t1 = ask1({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_tempo", "arguments": {"bpm": 120}}})["result"]["content"][0]["text"]
+    t2 = ask2({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "set_tempo", "arguments": {"bpm": 120}}})["result"]["content"][0]["text"]
+    report("Refused" not in t1 and "Refused" in t2 and "stdio-observer" in t2,
+           "stdio: two bridges at once keep their own names and modes (assist / observe)", (t1[:80] + " | " + t2[:120]))
+    for b in (a1, a2):
+        b.stdin.close()
+        b.wait(5)
+
     os.remove(cfg)
     report(not refused("set_tempo", {"bpm": 120})[0], "access.json removed: back to full")
 finally:

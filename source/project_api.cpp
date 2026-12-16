@@ -87,12 +87,25 @@ TimeMap TimeMap::fromCubase (const json& tempoResp, const json& sigResp)
 		return ev;
 	};
 	for (auto& e : events (tempoResp))
-		m.tempi.push_back ({num (e.value ("start_time", json (0.0)), 0), num (e.value ("tempo", json (120.0)), 120), 0});
-	if (m.tempi.empty () || m.tempi.front ().sec > 0)
-		m.tempi.insert (m.tempi.begin (), {0, m.tempi.empty () ? 120.0 : m.tempi.front ().bpm, 0});
+	{
+		double bpm = num (e.value ("tempo", json (120.0)), 120);
+		if (!(bpm > 0))
+			continue;
+		m.tempi.push_back ({num (e.value ("start_time", json (0.0)), 0), bpm, 0, e.value ("ramp", false) == true});
+	}
 	std::sort (m.tempi.begin (), m.tempi.end (), [] (auto& a, auto& b) { return a.sec < b.sec; });
+	if (m.tempi.empty () || m.tempi.front ().sec > 0)
+		m.tempi.insert (m.tempi.begin (), {0, m.tempi.empty () ? 120.0 : m.tempi.front ().bpm, 0, false});
+	m.tempi.front ().ramp = false;
 	for (size_t i = 1; i < m.tempi.size (); ++i)
-		m.tempi[i].beat = m.tempi[i - 1].beat + (m.tempi[i].sec - m.tempi[i - 1].sec) * m.tempi[i - 1].bpm / 60.0;
+	{
+		auto& a = m.tempi[i - 1];
+		auto& b = m.tempi[i];
+		double T = b.sec - a.sec, d = b.bpm - a.bpm;
+		// a ramp changes the tempo linearly over the beats: t(x) = 60 B / d * ln (1 + d x / (B bpm0)), so the
+		// segment spans B = T d / (60 ln (bpm1 / bpm0)) beats
+		b.beat = a.beat + (b.ramp && std::fabs (d) > 1e-9 ? T * d / (60.0 * std::log (b.bpm / a.bpm)) : T * a.bpm / 60.0);
+	}
 
 	for (auto& e : events (sigResp))
 	{
@@ -115,20 +128,36 @@ TimeMap TimeMap::fromCubase (const json& tempoResp, const json& sigResp)
 
 double TimeMap::secondsToBeats (double s) const
 {
-	const Tempo* t = &tempi.front ();
-	for (auto& x : tempi)
-		if (x.sec <= s)
-			t = &x;
-	return t->beat + (s - t->sec) * t->bpm / 60.0;
+	size_t i = 0;
+	for (size_t k = 0; k < tempi.size (); ++k)
+		if (tempi[k].sec <= s)
+			i = k;
+	const Tempo& t = tempi[i];
+	if (i + 1 < tempi.size () && tempi[i + 1].ramp && s >= t.sec)
+	{
+		const Tempo& n = tempi[i + 1];
+		double d = n.bpm - t.bpm, B = n.beat - t.beat;
+		if (std::fabs (d) > 1e-9 && B > 0)
+			return t.beat + B * t.bpm / d * (std::exp ((s - t.sec) * d / (60.0 * B)) - 1.0);
+	}
+	return t.beat + (s - t.sec) * t.bpm / 60.0;
 }
 
 double TimeMap::beatsToSeconds (double b) const
 {
-	const Tempo* t = &tempi.front ();
-	for (auto& x : tempi)
-		if (x.beat <= b)
-			t = &x;
-	return t->sec + (b - t->beat) * 60.0 / t->bpm;
+	size_t i = 0;
+	for (size_t k = 0; k < tempi.size (); ++k)
+		if (tempi[k].beat <= b)
+			i = k;
+	const Tempo& t = tempi[i];
+	if (i + 1 < tempi.size () && tempi[i + 1].ramp && b >= t.beat)
+	{
+		const Tempo& n = tempi[i + 1];
+		double d = n.bpm - t.bpm, B = n.beat - t.beat;
+		if (std::fabs (d) > 1e-9 && B > 0)
+			return t.sec + 60.0 * B / d * std::log (1.0 + d * (b - t.beat) / (B * t.bpm));
+	}
+	return t.sec + (b - t.beat) * 60.0 / t.bpm;
 }
 
 const TimeMap::Sig& TimeMap::sigAtBeats (double b) const
@@ -221,6 +250,24 @@ double TimeMap::parsePositionRaw (const json& v) const
 			break;
 		start = dot + 1;
 	}
+	if (n >= 2)
+	{ // "2.5" is bar 2 beat 5, not half-way through bar 2: a beat the bar does not have is a mistake, not a carry
+		const Sig* g = &sigs.front ();
+		for (auto& x : sigs)
+			if (x.bar <= parts[0] - 1.0 + 1e-9)
+				g = &x;
+		double sixteenths = std::max (1.0, 16.0 / g->den);
+		auto bad = [&] (const std::string& what) {
+			throw std::runtime_error ("bad position '" + s + "': " + what + " (bar.beat.sixteenth.tick, counted from 1, tick 0-119; " +
+			                          "a fraction of a bar is a number, e.g. 2.5)");
+		};
+		if (parts[1] < 1 || parts[1] >= g->num + 1)
+			bad ("bar " + std::to_string ((int)parts[0]) + " has beats 1-" + std::to_string (g->num) + " (" + std::to_string (g->num) + "/" + std::to_string (g->den) + ")");
+		if (n >= 3 && (parts[2] < 1 || parts[2] >= sixteenths + 1))
+			bad ("a beat has sixteenths 1-" + std::to_string ((int)sixteenths));
+		if (n >= 4 && (parts[3] < 0 || parts[3] >= 120))
+			bad ("tick out of range");
+	}
 	return beatsToSeconds (barToBeats (parts[0], parts[1], parts[2], parts[3]));
 }
 
@@ -228,7 +275,12 @@ json TimeMap::describe () const
 {
 	json t = json::array (), g = json::array ();
 	for (auto& x : tempi)
-		t.push_back ({{"at", format (x.sec)}, {"bpm", x.bpm}});
+	{
+		json e = {{"at", format (x.sec)}, {"bpm", x.bpm}};
+		if (x.ramp)
+			e["ramp"] = true; // the tempo changes gradually from the event before to this one
+		t.push_back (e);
+	}
 	for (auto& x : sigs)
 		g.push_back ({{"bar", (int)x.bar + 1}, {"signature", std::to_string (x.num) + "/" + std::to_string (x.den)}});
 	return {{"tempo", t}, {"time_signature", g}};
@@ -1023,6 +1075,24 @@ void requireMidiTrack (Node& t)
 //========================================================================
 // Tools
 //========================================================================
+std::map<std::string, std::pair<double, double>> eventSpans ()
+{
+	std::map<std::string, std::pair<double, double>> m;
+	run ([&] {
+		Session s;
+		for (auto t : s.tracks ())
+			if (t->kind == Kind::Track)
+			{
+				auto ctx = s.context (t->po);
+				for (auto& p : t->kids)
+					if (p.kind == Kind::MidiPart || p.kind == Kind::AudioPart)
+						m[idOf ("prt_", p.po)] = {Session::start (p.po, ctx), Session::end (p.po, ctx)};
+			}
+		return json ();
+	});
+	return m;
+}
+
 json overview (const TimeMap& tm)
 {
 	return run ([&] {
@@ -1130,6 +1200,7 @@ json getNotes (const json& args, const TimeMap& tm)
 		double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e18;
 		double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
 		double anchor = args.contains ("from") ? tm.secondsToBeats (from) : 0.0;
+		const bool exact = args.value ("_exact", false) == true; // internal (the analyses), not in the schema
 		auto tctx = s.context (t.po);
 		json parts = json::array ();
 		int total = 0;
@@ -1146,6 +1217,8 @@ json getNotes (const json& args, const TimeMap& tm)
 				if (d.start < from || d.start >= to)
 					continue;
 				notes.push_back (noteJson (s, n, d, tm, anchor));
+				if (exact) // for the analyses: the start without rounding (a move is applied to the exact one)
+					notes.back ()["beat_exact"] = tm.secondsToBeats (d.start);
 			}
 			std::sort (notes.begin (), notes.end (), [] (auto& a, auto& b) {
 				return a["start"].template get<double> () < b["start"].template get<double> () ||
@@ -1238,35 +1311,91 @@ json writeNotes (const json& args, const TimeMap& tm)
 		double rangeEndS = tm.beatsToSeconds (rangeEndB);
 
 		auto tctx = s.context (t.po);
+		{ // checked before a part is made (its own undo step): every note must start in a part that will hold it
+			double capAfter = 1e18;
+			for (auto p : midiParts (t))
+				if (Session::start (p->po, tctx) > startS + 1e-9)
+					capAfter = std::min (capAfter, Session::start (p->po, tctx));
+			for (auto& d : notes)
+			{
+				if (d.start >= startS - 1e-9 && d.start < capAfter - 1e-9)
+					continue;
+				bool inPart = false;
+				for (auto p : midiParts (t))
+					inPart = inPart || (Session::start (p->po, tctx) <= d.start + 1e-9 && d.start < Session::end (p->po, tctx) - 1e-9);
+				if (!inPart)
+					throw std::runtime_error ("a note at " + tm.format (d.start) + " starts " + (d.start < startS ? "before 'start' (" + tm.format (startS) + ")" : "after the next part (" + tm.format (capAfter) + ")") +
+					                          " and in no part, so it would not play. Nothing was changed; write it with its own 'start'.");
+			}
+		}
 		bool created = false;
 		FUnknown* part = targetPart (s, t, startS, rangeEndB, tm, created);
+		const double partStart = Session::start (part, tctx);
+		// the target part grows to hold its notes (and the range), never over the next part: a note goes into the
+		// part its start is in, and one that starts in no part at all is refused (it would not play)
+		double cap = 1e18;
+		for (auto p : midiParts (t))
+			if (p->po != part && Session::start (p->po, tctx) >= partStart + 1e-9)
+				cap = std::min (cap, Session::start (p->po, tctx));
+		auto containing = [&] (double sec) -> FUnknown* {
+			for (auto p : midiParts (t))
+				if (p->po != part && Session::start (p->po, tctx) <= sec + 1e-9 && sec < Session::end (p->po, tctx) - 1e-9)
+					return p->po;
+			return nullptr;
+		};
+		std::vector<FUnknown*> home (notes.size (), part);
+		double needEndB = rangeEndB;
+		for (size_t i = 0; i < notes.size (); ++i)
+		{
+			const auto& d = notes[i];
+			if (d.start >= partStart - 1e-9 && d.start < cap - 1e-9)
+			{
+				needEndB = std::max (needEndB, tm.secondsToBeats (d.end));
+				continue;
+			}
+			if (FUnknown* other = containing (d.start))
+				home[i] = other;
+			else
+				throw std::runtime_error ("a note at " + tm.format (d.start) + " starts outside the part being written (" + tm.format (partStart) +
+				                          (cap < 1e17 ? " to the next part at " + tm.format (cap) : std::string (" on")) +
+				                          ") and in no other part, so it would not play. Nothing was changed; write it with its own 'start'.");
+		}
+		double newEnd = std::min (cap, tm.beatsToSeconds (tm.barStartBeats (needEndB - 1e-6) + tm.barLengthBeats (needEndB - 1e-6)));
 		auto pctx = partCtx (s, part, &t);
 		Edit e (s);
-		if (Session::end (part, tctx) < rangeEndS - 1e-9)
-			e.setEnd (part, tctx, tm.beatsToSeconds (tm.barStartBeats (rangeEndB - 1e-6) + tm.barLengthBeats (rangeEndB - 1e-6)));
+		if (Session::end (part, tctx) < newEnd - 1e-9)
+			e.setEnd (part, tctx, newEnd);
 		int removed = 0;
-		if (mode == "replace")
-			for (auto n : notesOf (part))
+		if (mode == "replace") // every part of the track: the range may cross parts
+			for (auto p : midiParts (t))
 			{
-				auto d = readNote (n, pctx);
-				if (d.start >= startS - 1e-9 && d.start < rangeEndS - 1e-9)
+				auto c = partCtx (s, p->po, &t);
+				for (auto n : notesOf (p->po))
 				{
-					e.remove (pctx.ctx, n);
-					++removed;
+					auto d = readNote (n, c);
+					if (d.start >= startS - 1e-9 && d.start < rangeEndS - 1e-9)
+					{
+						e.remove (c.ctx, n);
+						++removed;
+					}
 				}
 			}
 		json ids = json::array ();
-		for (auto& d : notes)
+		std::set<FUnknown*> used;
+		for (size_t i = 0; i < notes.size (); ++i)
 		{
-			FUnknown* me = makeNote (s, pctx, d);
-			e.insert (pctx.ctx, me);
+			auto c = home[i] == part ? pctx : partCtx (s, home[i], &t);
+			FUnknown* me = makeNote (s, c, notes[i]);
+			e.insert (c.ctx, me);
 			ids.push_back (idOf ("note_", qiNoRef (me, kProjectObject2IID)));
+			used.insert (home[i]);
 		}
 		e.commit (mode == "replace" ? "MCP: Noten ersetzen" : "MCP: Noten schreiben");
 		return json {{"track", Session::name (t.po)},
 		             {"part_id", idOf ("prt_", part)},
 		             {"part_created", created},
 		             {"range", {tm.format (startS), tm.format (rangeEndS)}},
+		             {"parts_written", (int)std::max<size_t> (1, used.size ())},
 		             {"added", (int)notes.size ()},
 		             {"removed", removed},
 		             {"note_ids", ids},
@@ -1621,7 +1750,7 @@ json moveEvents (const json& moves, const TimeMap& tm)
 	json r = run ([&] {
 		Session s;
 		probes = takeProbes (s);
-		struct M { Node* p; Node* t; double to, len; };
+		struct M { Node* p; Node* t; double to, len, lenB; };
 		std::vector<M> ms;
 		for (auto& m : moves)
 		{
@@ -1631,7 +1760,8 @@ json moveEvents (const json& moves, const TimeMap& tm)
 			if (!p)
 				throw std::runtime_error ("no part or audio event '" + id + "' (see project_overview)");
 			auto ctx = s.context (t->po);
-			ms.push_back ({p, t, tm.parsePosition (m.value ("to", json ())), Session::end (p->po, ctx) - Session::start (p->po, ctx)});
+			double a0 = Session::start (p->po, ctx), b0 = Session::end (p->po, ctx);
+			ms.push_back ({p, t, tm.parsePosition (m.value ("to", json ())), b0 - a0, tm.secondsToBeats (b0) - tm.secondsToBeats (a0)});
 		}
 		Edit e (s);
 		for (auto& m : ms)
@@ -1642,7 +1772,10 @@ json moveEvents (const json& moves, const TimeMap& tm)
 		{
 			auto ctx = s.context (m.t->po);
 			double a = Session::start (m.p->po, ctx), b = Session::end (m.p->po, ctx);
-			if (std::fabs (a - m.to) > 1e-6 || std::fabs ((b - a) - m.len) > 1e-6)
+			// a part in musical time keeps its length in beats (into another tempo its seconds change), one in
+			// linear time its seconds: either is moved as a whole
+			bool whole = std::fabs ((b - a) - m.len) <= 1e-6 || std::fabs ((tm.secondsToBeats (b) - tm.secondsToBeats (a)) - m.lenB) <= 1e-6;
+			if (std::fabs (a - m.to) > 1e-6 || !whole)
 				throw std::runtime_error ("Cubase did not move '" + idOf ("prt_", m.p->po) + "' as a whole (undo to restore)");
 			out.push_back ({{"id", idOf ("prt_", m.p->po)}, {"start", tm.format (a)}, {"end", tm.format (b)}});
 		}
@@ -1799,9 +1932,9 @@ json getControllers (const json& args, const TimeMap& tm)
 		double from = args.contains ("from") ? tm.parsePosition (args["from"]) : -1e18;
 		double to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
 		double anchor = args.contains ("from") ? tm.secondsToBeats (from) : 0.0;
-		bool filterType = args.contains ("type");
-		Ev type = filterType ? evFromName (args["type"].get<std::string> ()) : Ev::Other;
 		int controller = args.contains ("controller") ? ccNumber (args["controller"]) : -1;
+		bool filterType = args.contains ("type") || controller >= 0; // a controller alone means that CC
+		Ev type = args.contains ("type") ? evFromName (args["type"].get<std::string> ()) : filterType ? Ev::CC : Ev::Other;
 		std::vector<std::pair<CtlData, json>> rows;
 		std::map<std::string, int> lanes;
 		for (auto p : midiParts (t))
@@ -1944,12 +2077,34 @@ json writeControllers (const json& args, const TimeMap& tm)
 				return json {{"track", Session::name (t.po)}, {"added", 0}, {"removed", 0}};
 		}
 		else
+		{ // as write_notes: every event must start in a part that will hold it (checked before a part is made)
+			double capAfter = 1e18;
+			for (auto p : midiParts (t))
+				if (Session::start (p->po, tctx) > startS + 1e-9)
+					capAfter = std::min (capAfter, Session::start (p->po, tctx));
+			for (auto& d : out)
+			{
+				if (d.start >= startS - 1e-9 && d.start < capAfter - 1e-9)
+					continue;
+				bool inPart = false;
+				for (auto p : midiParts (t))
+					inPart = inPart || (Session::start (p->po, tctx) <= d.start + 1e-9 && d.start < Session::end (p->po, tctx) - 1e-9);
+				if (!inPart)
+					throw std::runtime_error ("an event at " + tm.format (d.start) + " starts " + (d.start < startS ? "before 'start' (" + tm.format (startS) + ")" : "after the next part (" + tm.format (capAfter) + ")") +
+					                          " and in no part, so it would not play. Nothing was changed; write it with its own 'start'.");
+			}
 			part = targetPart (s, t, startS, std::max (rangeEndB, maxB + 1e-3), tm, created);
+		}
 		auto pctx = partCtx (s, part, &t);
+		const double partStart = Session::start (part, tctx);
+		double cap = 1e18;
+		for (auto p : midiParts (t))
+			if (p->po != part && Session::start (p->po, tctx) >= partStart + 1e-9)
+				cap = std::min (cap, Session::start (p->po, tctx));
 		Edit e (s);
 		double needEndB = std::max (rangeEndB, maxB + 1e-3);
 		if (!out.empty () && Session::end (part, tctx) < tm.beatsToSeconds (needEndB) - 1e-9)
-			e.setEnd (part, tctx, tm.beatsToSeconds (tm.barStartBeats (needEndB - 1e-6) + tm.barLengthBeats (needEndB - 1e-6)));
+			e.setEnd (part, tctx, std::min (cap, tm.beatsToSeconds (tm.barStartBeats (needEndB - 1e-6) + tm.barLengthBeats (needEndB - 1e-6))));
 		int removed = 0;
 		if (mode == "replace")
 			for (auto p : midiParts (t))
@@ -1972,7 +2127,15 @@ json writeControllers (const json& args, const TimeMap& tm)
 				}
 			}
 		for (auto& d : out)
-			e.insert (pctx.ctx, makeCtl (s, pctx, d));
+		{ // into the target part, or the part the event starts in (the target never grows over the next part)
+			FUnknown* home = part;
+			if (d.start < partStart - 1e-9 || d.start >= cap - 1e-9)
+				for (auto p : midiParts (t))
+					if (p->po != part && Session::start (p->po, tctx) <= d.start + 1e-9 && d.start < Session::end (p->po, tctx) - 1e-9)
+						home = p->po;
+			auto c = home == part ? pctx : partCtx (s, home, &t);
+			e.insert (c.ctx, makeCtl (s, c, d));
+		}
 		e.commit (mode == "replace" ? "MCP: Controller ersetzen" : "MCP: Controller schreiben");
 		return json {{"track", Session::name (t.po)},
 		             {"part_id", idOf ("prt_", part)},
@@ -2029,7 +2192,8 @@ FUnknown* newPart (Session& s, Edit& e, Node& t, double a, double b)
 }
 
 /** content events with take(start) into an inserted part starting at a, shifted by dt; returns their count */
-size_t fillPart (Session& s, Edit& e, FUnknown* part, double a, const PartContent& c, double dt,
+/** shift: where an event at a time (seconds) of the source goes (musical copies move by beats, not seconds) */
+size_t fillPart (Session& s, Edit& e, FUnknown* part, double a, const PartContent& c, const std::function<double (double)>& shift,
                  const std::function<bool (double)>& take)
 {
 	PartCtx pctx {s.context (part)};
@@ -2037,14 +2201,14 @@ size_t fillPart (Session& s, Edit& e, FUnknown* part, double a, const PartConten
 	for (auto x : c.notes)
 		if (take (x.start))
 		{
-			x.start += dt, x.end += dt;
+			x.start = shift (x.start), x.end = shift (x.end);
 			e.insert (pctx.ctx, makeNote (s, pctx, x));
 			++n;
 		}
 	for (auto k : c.ctls)
 		if (take (k.start))
 		{
-			k.start += dt;
+			k.start = shift (k.start);
 			e.insert (pctx.ctx, makeCtl (s, pctx, k));
 			++n;
 		}
@@ -2103,7 +2267,7 @@ json copyParts (const json& copies, const TimeMap& tm)
 			{
 				auto tctx = s.context (c.t->po);
 				if (c.midi)
-					c.made = newPart (s, e, *c.t, c.to, c.to + (c.b - c.a));
+					c.made = newPart (s, e, *c.t, c.to, tm.beatsToSeconds (tm.secondsToBeats (c.to) + tm.secondsToBeats (c.b) - tm.secondsToBeats (c.a)));
 				else
 				{
 					c.made = cloneAudioEvent (c.p->po);
@@ -2118,7 +2282,11 @@ json copyParts (const json& copies, const TimeMap& tm)
 			Edit e (s);
 			for (auto& c : cs)
 				if (c.midi)
-					c.events = fillPart (s, e, c.made, c.to, c.c, c.to - c.a, [] (double) { return true; });
+				{
+					const double dB = tm.secondsToBeats (c.to) - tm.secondsToBeats (c.a);
+					c.events = fillPart (s, e, c.made, c.to, c.c, [&tm, dB] (double x) { return tm.beatsToSeconds (tm.secondsToBeats (x) + dB); },
+					                     [] (double) { return true; });
+				}
 			e.commit ("MCP: Kopieren (Inhalt)");
 		}
 		json out = json::array ();
@@ -2126,7 +2294,10 @@ json copyParts (const json& copies, const TimeMap& tm)
 		{
 			auto tctx = s.context (c.t->po);
 			double a = Session::start (c.made, tctx), b = Session::end (c.made, tctx);
-			if (std::fabs (a - c.to) > 1e-6 || std::fabs ((b - a) - (c.b - c.a)) > 1e-6)
+			// MIDI parts keep their length in beats, audio events in seconds
+			double lenNow = c.midi ? tm.secondsToBeats (b) - tm.secondsToBeats (a) : b - a;
+			double lenWas = c.midi ? tm.secondsToBeats (c.b) - tm.secondsToBeats (c.a) : c.b - c.a;
+			if (std::fabs (a - c.to) > 1e-6 || std::fabs (lenNow - lenWas) > 1e-6)
 				throw std::runtime_error ("the copy of '" + idOf ("prt_", c.p->po) + "' is not where it belongs (undo to restore)");
 			json o = {{"source", idOf ("prt_", c.p->po)}, {"id", idOf ("prt_", c.made)}, {"start", tm.format (a)}, {"end", tm.format (b)}};
 			if (c.midi)
@@ -2220,7 +2391,7 @@ json splitParts (const json& ids, double at, const TimeMap& tm)
 					else if (readCtl (ev, pctx).start >= at - 1e-9)
 						e.remove (pctx.ctx, ev);
 				}
-				fillPart (s, e, x.right, at, x.c, 0, [&] (double st) { return st >= at - 1e-9; });
+				fillPart (s, e, x.right, at, x.c, [] (double t) { return t; }, [&] (double st) { return st >= at - 1e-9; });
 				e.setEnd (x.p->po, s.context (x.t->po), at);
 			}
 			e.commit ("MCP: Teilen (Inhalt)");
@@ -2502,6 +2673,22 @@ json applyNoteChanges (Session& s, std::vector<NoteRef>& notes, const std::vecto
 
 double gridBeats (const json& g) { return parseGrid (g); }
 
+/** the nearest grid point, counted from the bar line; the next bar line counts too (in 7/8 with a quarter grid a
+    note just before it belongs there, not to the bar's last quarter). k: the grid step in its bar */
+static double snapToGrid (const TimeMap& tm, double beats, double grid, double& k)
+{
+	double bar = tm.barStartBeats (beats + 1e-9);
+	k = std::round ((beats - bar) / grid);
+	double pos = bar + k * grid;
+	double next = bar + tm.barLengthBeats (bar + 1e-9);
+	if (std::fabs (next - beats) < std::fabs (pos - beats) || pos > next + 1e-9)
+	{
+		pos = next;
+		k = 0;
+	}
+	return pos;
+}
+
 json quantizeNotes (const json& args, const TimeMap& tm)
 {
 	return run ([&] {
@@ -2518,9 +2705,8 @@ json quantizeNotes (const json& args, const TimeMap& tm)
 		{
 			NoteData d = n.d;
 			double sb = tm.secondsToBeats (d.start), eb = tm.secondsToBeats (d.end);
-			double bar = tm.barStartBeats (sb + 1e-9);
-			double k = std::round ((sb - bar) / grid);
-			double target = bar + k * grid;
+			double k = 0;
+			double target = snapToGrid (tm, sb, grid, k);
 			if (swing > 0 && ((long long)k & 1))
 				target += swing * grid / 3.0; // 100 % = triplet feel
 			double ns = sb + strength * (target - sb);
@@ -2595,9 +2781,8 @@ json quantizeAudio (const json& args, const TimeMap& tm, const std::vector<std::
 		const double preroll = 0.005, minSlice = 0.02, fadeLen = 0.003;
 		auto target = [&] (double sec) {
 			double sb = tm.secondsToBeats (sec);
-			double bar = tm.barStartBeats (sb + 1e-9);
-			double k = std::round ((sb - bar) / grid);
-			double tb = bar + k * grid;
+			double k = 0;
+			double tb = snapToGrid (tm, sb, grid, k);
 			if (swing > 0 && ((long long)k & 1))
 				tb += swing * grid / 3.0;
 			return tm.beatsToSeconds (tm.secondsToBeats (sec) + strength * (tb - sb));
@@ -2886,6 +3071,33 @@ std::string valueString (void* value);
 void chooseBus (void* bus, const json& dest, const std::string& what);
 
 double gainToDb (double g) { return g <= 1e-6 ? -INFINITY : 20.0 * std::log10 (g); }
+
+/** a level in dB: a number, a number as text ("-6", "-6 dB"), or "-inf" for silence. Any other text is an error
+    (it used to mean silence, so a typo muted the channel). */
+double parseDb (const json& v)
+{
+	if (v.is_string ())
+	{
+		std::string t = v.get<std::string> ();
+		std::string l;
+		for (char c : t)
+			if (c != ' ')
+				l += (char)std::tolower ((unsigned char)c);
+		if (l == "-inf" || l == "-infdb" || l == "-infinity")
+			return -INFINITY;
+		if (l.size () > 2 && l.compare (l.size () - 2, 2, "db") == 0)
+			l.resize (l.size () - 2);
+		size_t used = 0;
+		double d = 0;
+		try { d = std::stod (l, &used); } catch (...) { used = 0; }
+		if (used == 0 || used != l.size () || !std::isfinite (d))
+			throw std::runtime_error ("not a level in dB: '" + t + "' (a number, or \"-inf\" for silence)");
+		return d;
+	}
+	if (!v.is_number () || !std::isfinite (v.get<double> ()))
+		throw std::runtime_error ("not a level in dB: " + v.dump (-1, ' ', false, json::error_handler_t::replace));
+	return v.get<double> ();
+}
 double round1 (double v) { return std::round (v * 10.0) / 10.0; }
 
 json stripJson (Node& t, const Strip& st)
@@ -2944,7 +3156,7 @@ json setMixer (const json& args)
 		if (args.contains ("volume_db"))
 		{
 			const json& v = args["volume_db"];
-			double db = v.is_string () ? -INFINITY : v.get<double> ();
+			double db = parseDb (v);
 			if (db > 6.0)
 				throw std::runtime_error ("volume_db: at most +6 dB");
 			float gain = (!std::isfinite (db) || db <= -120.0) ? 0.0f : (float)std::pow (10.0, db / 20.0);
@@ -4377,7 +4589,7 @@ json setSend (const json& args)
 		{
 			void* vol = lookupValue (ctl, sendName (slot, "volume"), "VSTVolumeValue");
 			const json& v = args["volume_db"];
-			double db = v.is_string () ? -INFINITY : v.get<double> ();
+			double db = parseDb (v);
 			if (db > 6.0)
 				throw std::runtime_error ("volume_db: at most +6 dB");
 			if (vol)
@@ -4679,7 +4891,7 @@ double toNorm (const AutoTarget& a, const json& v)
 {
 	if (a.kind == 0)
 	{
-		double db = v.is_string () ? -INFINITY : v.get<double> ();
+		double db = parseDb (v);
 		if (db > 6.0)
 			throw std::runtime_error ("volume: at most +6 dB");
 		if (!std::isfinite (db) || db <= -120.0)
@@ -4774,8 +4986,17 @@ json writeAutomation (const json& args, const TimeMap& tm)
 				pts.push_back ({tm.beatsToSeconds (t0 + x * len), v0 + (v1 - v0) * y});
 			}
 		}
+		if (pts.empty () && args.contains ("read") && args["read"].is_boolean () && args.value ("mode", "add") == "add")
+		{ // only the read switch (R): what a revert uses to put it back
+			if (!a.lane)
+				throw std::runtime_error ("track '" + Session::name (a.track->po) + "' has no " + args.value ("param", "volume") + " automation lane");
+			bool was = readState (a);
+			setReadState (a, args["read"].get<bool> ());
+			return json {{"track", Session::name (a.track->po)}, {"lane", Session::name (a.lane)}, {"added", 0}, {"removed", 0},
+			             {"read", readState (a)}, {"read_before", was}};
+		}
 		if (pts.empty ())
-			throw std::runtime_error ("nothing to write: give points or ramps");
+			throw std::runtime_error ("nothing to write: give points or ramps (or only 'read' to switch automation read)");
 		if (pts.size () > 20000)
 			throw std::runtime_error ("at most 20000 automation points per call");
 		const bool replace = args.value ("mode", "add") == "replace";
@@ -4830,10 +5051,11 @@ json writeAutomation (const json& args, const TimeMap& tm)
 			e.insert (ctx, obj);
 		}
 		e.commit ("MCP: Automation");
-		if (args.contains ("read") || !readState (a))
+		const bool readBefore = readState (a);
+		if (args.contains ("read") || !readBefore)
 			setReadState (a, args.value ("read", true));
 		json out = {{"track", Session::name (a.track->po)}, {"lane", Session::name (a.lane)}, {"added", pts.size ()}, {"removed", removed},
-		            {"read", readState (a)}};
+		            {"read", readState (a)}, {"read_before", readBefore}};
 		if (!anchor.is_null ())
 			out["anchor"] = anchor;
 		return out;
@@ -4888,8 +5110,17 @@ json markerJson (FUnknown* m, FUnknown* ctx, const TimeMap& tm)
 	if (cycle)
 	{
 		j["end"] = tm.format (Session::end (m, ctx));
-		j["bars"] = std::round ((tm.secondsToBeats (Session::end (m, ctx)) - tm.secondsToBeats (Session::start (m, ctx))) /
-		                        tm.barLengthBeats (tm.secondsToBeats (Session::start (m, ctx))) * 100.0) / 100.0;
+		// bar by bar: the signature may change inside the range (2 bars of 4/4 and 2 of 3/4 are 4 bars)
+		double b0 = tm.secondsToBeats (Session::start (m, ctx)), b1 = tm.secondsToBeats (Session::end (m, ctx));
+		double bars = 0;
+		for (int guard = 0; b0 < b1 - 1e-6 && guard < 100000; ++guard)
+		{
+			double bar = tm.barStartBeats (b0 + 1e-9), len = tm.barLengthBeats (b0 + 1e-9);
+			double end = std::min (b1, bar + len);
+			bars += (end - b0) / len;
+			b0 = bar + len;
+		}
+		j["bars"] = std::round (bars * 100.0) / 100.0;
 	}
 	return j;
 }
@@ -5066,6 +5297,20 @@ FUnknown* newTempoEvent (Session& s, const MusicalTrack& mt, double t, double bp
 	return po;
 }
 } // namespace
+
+std::vector<double> tempoRampTimes ()
+{
+	std::vector<double> out;
+	run ([&] {
+		Session s;
+		auto mt = musicalTrack (s, MusicSlot::TempoTrack);
+		for (auto& e : tempoEvents (mt))
+			if ((vcall<int32> (e.to, MusicSlot::Type) & 0xff) == 1)
+				out.push_back (e.t);
+		return json ();
+	});
+	return out;
+}
 
 std::optional<double> fixedTempo ()
 {

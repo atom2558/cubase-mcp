@@ -53,6 +53,15 @@ def tool(name, args=None, timeout=180, client=None):
     return r.get("structuredContent") or json.loads(r["content"][0]["text"])
 
 
+def tool_error(name, args=None, client=None):
+    """(True, message) if the call is refused, (False, "") if it went through"""
+    try:
+        tool(name, args, client=client)
+        return False, ""
+    except ToolError as e:
+        return True, str(e)
+
+
 def report(ok, name, detail=""):
     global failures
     failures += not ok
@@ -689,6 +698,33 @@ def main():
         tool("revert_changes", {"change_set": cs4, "confirm": True})
         pitches = sorted(n["pitch"] for p in tool("get_notes", {"track": Y})["parts"] for n in p["notes"])
         report(64 not in pitches and 60 in pitches, "revert deletes just the set's notes", json.dumps(pitches))
+        # two changes to the same channel in one set: both are taken back (the older used to count as a conflict)
+        mix0 = tool("get_mixer", {"track": A})["channels"][0]
+        cs5 = tool("begin_changes", {"name": "LiveTest twice"})["change_set"]
+        tool("set_mixer", {"track": A, "volume_db": vol0 - 6})
+        tool("set_mixer", {"track": A, "pan": 20})
+        tool("end_changes")
+        r5 = tool("revert_changes", {"change_set": cs5, "confirm": True})
+        mix1 = tool("get_mixer", {"track": A})["channels"][0]
+        report(r5["complete"] and abs(mix1["volume_db"] - mix0["volume_db"]) < 0.11 and abs(mix1["pan"] - mix0["pan"]) < 0.6,
+               "revert of two changes to one channel restores both", json.dumps(r5["plan"])[:300])
+        # write_notes replace over two parts: both are cleared, the first does not grow over the second
+        for q in tool("get_notes", {"track": Y})["parts"]:
+            tool("edit_arrangement", {"op": "delete", "ids": [q["id"]]})
+        tool("write_notes", {"track": Y, "start": 1, "length": 8, "notes": [{"pitch": 50, "length": 1}]})
+        tool("write_notes", {"track": Y, "start": 5, "length": 8, "notes": [{"pitch": 51, "length": 1}]})
+        before = [(q["start"], q["end"]) for q in tool("get_notes", {"track": Y})["parts"]]
+        w = tool("write_notes", {"track": Y, "start": 1, "length": 24, "mode": "replace",
+                                 "notes": [{"pitch": 70, "start": 0, "length": 1}, {"pitch": 71, "start": 16, "length": 1}]})
+        after = tool("get_notes", {"track": Y})["parts"]
+        spans = [(q["start"], q["end"]) for q in after]
+        report(w.get("removed") == 2 and len(before) == 2 and [x[0] for x in spans] == [x[0] for x in before] and
+               spans[0][1] == spans[1][0] and
+               [[n["pitch"] for n in q["notes"]] for q in after] == [[70], [71]],
+               "write_notes replace over two parts: both cleared, each note in its own part, no part grown over the next",
+               json.dumps({"before": before, "after": [(q["start"], q["end"], [n["pitch"] for n in q["notes"]]) for q in after], "removed": w.get("removed")}))
+        err, text = tool_error("write_notes", {"track": Y, "start": 20, "notes": [{"pitch": 60, "start": -8, "length": 1}]})
+        report(err and "would not play" in text, "write_notes: a note that would start in no part is refused", text[:150])
         tid = next(t["id"] for t in tool("project_overview")["tracks"] if t["name"] == Y)
         tool("update_track", {"track": tid, "delete": True})
         created.remove(y)

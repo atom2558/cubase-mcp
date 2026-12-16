@@ -45,6 +45,7 @@ struct Pending
 static std::map<std::string, Pending> gPending; // JSON-RPC id (dumped) -> request in flight
 static std::mutex gVersionMutex;
 static std::string gNegotiated; // protocol version from the initialize answer (handshake era)
+static json gClientInfo;        // clientInfo of the client's initialize (under gVersionMutex)
 static std::atomic<bool> gWatching {false};
 
 static constexpr const char* kMetaVersion = "io.modelcontextprotocol/protocolVersion";
@@ -245,6 +246,21 @@ static void forwardMessage (json msg)
 		metaVersion = params["_meta"][kMetaVersion].get<std::string> ();
 	bool modern = !metaVersion.empty ();
 
+	// Every bridge is its own client: the server keys clients by User-Agent and clientInfo, and all bridges would
+	// otherwise look alike (one client's change set, access mode and own events mixed with another's). The client
+	// named itself in initialize, which the server may never have seen (answered here while Cubase was not running).
+	{
+		std::lock_guard<std::mutex> lock (gVersionMutex);
+		if (method == "initialize" && params.contains ("clientInfo") && params["clientInfo"].is_object ())
+			gClientInfo = params["clientInfo"];
+		else if (!gClientInfo.is_null () && method != "initialize" &&
+		         (!params.contains ("_meta") || (params["_meta"].is_object () && !params["_meta"].contains ("io.modelcontextprotocol/clientInfo"))))
+		{
+			params["_meta"]["io.modelcontextprotocol/clientInfo"] = gClientInfo;
+			msg["params"] = params;
+		}
+	}
+
 	if (method == "notifications/cancelled" && params.contains ("requestId"))
 	{
 		std::lock_guard<std::mutex> lock (gPendingMutex);
@@ -262,7 +278,8 @@ static void forwardMessage (json msg)
 
 	std::string body = msg.dump (-1, ' ', false, json::error_handler_t::replace);
 	std::string headers = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string (gPort) +
-	                      "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n";
+	                      "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n" +
+	                      "User-Agent: cubase-mcp-stdio/" CUBASE_MCP_VERSION_STR " (pid " + std::to_string (getpid ()) + ")\r\n";
 	if (modern)
 	{
 		headers += "MCP-Protocol-Version: " + headerValue (metaVersion) + "\r\nMcp-Method: " + headerValue (method) + "\r\n";

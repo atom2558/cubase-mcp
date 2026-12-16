@@ -262,6 +262,10 @@ double gridPosition (double beat, double grid, const BarStart& barStart, int* sl
 	double bar = barStart (beat + 1e-9);
 	double k = std::round ((beat - bar) / grid);
 	double pos = bar + k * grid;
+	// the next bar line is a grid point too (odd meters, grids that do not divide the bar): the nearer one wins
+	double next = barStart (beat + grid + 1e-9);
+	if (next > bar + 1e-9 && (std::fabs (next - beat) < std::fabs (pos - beat) || pos > next + 1e-9))
+		pos = next;
 	if (slot)
 	{
 		double b2 = barStart (pos + 1e-9); // rounding up can land on the next bar's downbeat

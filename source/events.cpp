@@ -294,9 +294,9 @@ static Batch readLocked (const std::string& cursor, const std::function<bool (co
 	if (!cursor.empty ())
 	{
 		if (!parseCursor (cursor, after))
-		{ // from an earlier run of Cubase (the journal is not kept): start from now
+		{ // from an earlier run of Cubase (that journal is gone): from the oldest event kept, as documented
 			b.truncated = true;
-			after = gSeq;
+			after = 0;
 		}
 		else if (!gEvents.empty () && after + 1 < gEvents.front ().seq)
 			b.truncated = true; // older than what the journal keeps
@@ -370,13 +370,24 @@ std::vector<Event> unseenBy (const std::string& client, size_t max, size_t* tota
 	size_t n = 0;
 	auto it = gSeen.find (client);
 	if (it != gSeen.end ())
-		for (auto& e : gEvents)
-			if (e.seq > it->second && e.origin != client)
+	{ // the newest ones (the user's latest edits matter most), and of the selections only the current one
+		bool selection = false;
+		for (auto e = gEvents.rbegin (); e != gEvents.rend () && e->seq > it->second; ++e)
+		{
+			if (e->origin == client)
+				continue;
+			if (e->name == "selection.changed")
 			{
-				++n;
-				if (out.size () < max)
-					out.push_back (e);
+				if (selection)
+					continue; // superseded
+				selection = true;
 			}
+			++n;
+			if (out.size () < max)
+				out.push_back (*e);
+		}
+		std::reverse (out.begin (), out.end ());
+	}
 	gSeen[client] = gSeq;
 	if (gSeen.size () > 256) // client names come from the clients: keep the map bounded (forget the longest silent)
 	{

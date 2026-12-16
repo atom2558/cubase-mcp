@@ -149,6 +149,24 @@ static P::TimeMap timeMap ()
 	json tempo = musicalTrack ("Tempo");
 	if (auto f = P::fixedTempo ())
 		tempo = {{"response", {{"track", {{{"events", {{{"start_time", 0.0}, {"tempo", *f}}}}}}}}}};
+	else
+	{ // ramps: GetMusicalTrack lists the events without their type
+		std::vector<double> ramps;
+		try
+		{
+			ramps = P::tempoRampTimes ();
+		}
+		catch (const std::exception&)
+		{
+		}
+		if (!ramps.empty () && tempo.contains ("response") && tempo["response"].contains ("track"))
+			for (auto& t : tempo["response"]["track"])
+				if (t.contains ("events"))
+					for (auto& e : t["events"])
+						for (double r : ramps)
+							if (std::fabs (e.value ("start_time", -1.0) - r) < 1e-4)
+								e["ramp"] = true;
+	}
 	return P::TimeMap::fromCubase (tempo, musicalTrack ("Bar Signature"));
 }
 
@@ -178,16 +196,6 @@ static double num (const json& v, double def) { return v.is_number () ? v.get<do
 //------------------------------------------------------------------------
 // Arrangement edits on parts as a whole
 //------------------------------------------------------------------------
-/** start and end (seconds) of every part / audio event, from project_overview */
-static std::map<std::string, std::pair<double, double>> eventSpans (const P::TimeMap& tm)
-{
-	std::map<std::string, std::pair<double, double>> m;
-	json ov = checked (P::overview (tm));
-	for (auto& t : ov["tracks"])
-		for (auto& p : t.value ("parts", json::array ()))
-			m[p["id"].get<std::string> ()] = {p.value ("start_s", 0.0), p.value ("end_s", 0.0)};
-	return m;
-}
 
 static json editArrangement (const json& a)
 {
@@ -196,7 +204,11 @@ static json editArrangement (const json& a)
 	json ids = a.value ("ids", json::array ());
 	if (!ids.is_array () || ids.empty ())
 		throw std::runtime_error ("give the ids of the parts / audio events (project_overview)");
-	auto spans = eventSpans (tm);
+	// in beats, from the exact positions: copies stay on the grid however many there are, and a move into another
+	// tempo keeps the parts' spacing in bars, not in seconds
+	std::map<std::string, std::pair<double, double>> spans;
+	for (auto& [id, sp] : P::eventSpans ())
+		spans[id] = {tm.secondsToBeats (sp.first), tm.secondsToBeats (sp.second)};
 	double first = 1e300, last = -1e300;
 	for (auto& id : ids)
 	{
@@ -206,14 +218,16 @@ static json editArrangement (const json& a)
 		first = std::min (first, it->second.first);
 		last = std::max (last, it->second.second);
 	}
-	auto at = [&] (const std::string& id, double base) {
-		return json (std::to_string (spans[id].first - first + base) + "s");
+	auto at = [&] (const std::string& id, double baseBeats) { // a position in seconds, printed exactly
+		char b[64];
+		snprintf (b, sizeof (b), "%.9fs", tm.beatsToSeconds (spans[id].first - first + baseBeats));
+		return json (b);
 	};
 	if (op == "delete")
 		return checked (P::deleteEvents (ids));
 	if (op == "move")
 	{
-		double to = tm.parsePosition (a.value ("to", json ()));
+		double to = tm.secondsToBeats (tm.parsePosition (a.value ("to", json ())));
 		json moves = json::array ();
 		for (auto& id : ids)
 			moves.push_back ({{"id", id}, {"to", at (id, to)}});
@@ -223,7 +237,7 @@ static json editArrangement (const json& a)
 	{
 		// copy: one copy at 'to'; duplicate: 'times' copies back to back after the given block
 		int times = op == "copy" ? 1 : std::clamp (a.value ("times", 1), 1, 64);
-		double base = op == "copy" ? tm.parsePosition (a.value ("to", json ())) : last;
+		double base = op == "copy" ? tm.secondsToBeats (tm.parsePosition (a.value ("to", json ()))) : last;
 		json copies = json::array ();
 		for (int i = 0; i < times; ++i)
 			for (auto& id : ids)
@@ -328,9 +342,10 @@ static void hintIfLoading (json& out)
 static thread_local CallContext* tCall = nullptr;
 static thread_local int tStage = 0, tStages = 1; // renders of a call with several (compare_tracks)
 
+/** a stopped call: by the client (cancelled), or by the user pausing Cubase MCP, which the client did not ask for */
 struct Cancelled : std::runtime_error
 {
-	Cancelled () : std::runtime_error ("cancelled") {}
+	Cancelled () : std::runtime_error (accessPaused () ? "stopped: the user paused Cubase MCP" : "cancelled") {}
 };
 
 /** at most n bytes, not cutting a UTF-8 character in two (JSON output refuses half characters) */
@@ -678,7 +693,8 @@ static Render renderMix (const json& a, const P::TimeMap& tm, const std::string&
 static std::vector<Audio::Segment> barSegments (const P::TimeMap& tm, double from, double to)
 {
 	std::vector<double> starts; // bar starts in seconds
-	double b = tm.barStartBeats (tm.secondsToBeats (from));
+	// to the tick first: a start a hair before a bar line (float tempi) is that bar line, not the bar before
+	double b = tm.barStartBeats (std::round (tm.secondsToBeats (from) * 480.0) / 480.0);
 	for (int guard = 0; tm.beatsToSeconds (b) < to - 1e-6 && guard < 100000; ++guard)
 	{
 		starts.push_back (tm.beatsToSeconds (b));
@@ -962,11 +978,11 @@ static std::vector<Music::Hit> trackHits (const json& trackRef, const json& a, c
 	if (noteIds && a.contains ("notes"))
 		for (auto& n : a["notes"])
 			only.insert (n.is_string () ? n.get<std::string> () : n.dump ());
-	json r = P::getNotes ({{"track", t["id"]}}, tm);
+	json r = P::getNotes ({{"track", t["id"]}, {"_exact", true}}, tm);
 	for (auto& p : r.value ("parts", json::array ()))
 		for (auto& n : p.value ("notes", json::array ()))
 		{
-			double st = n.value ("start", 0.0);
+			double st = n.value ("beat_exact", n.value ("start", 0.0)); // not rounded to 0.001 beat
 			if (st < fromB - 1e-9 || st >= toB - 1e-9 || (!pitches.empty () && !pitches.count (n.value ("pitch", -1))))
 				continue;
 			if (!only.empty () && !only.count (n.value ("id", "")))
@@ -2213,17 +2229,20 @@ t.push_back ({"list_presets",
 		              json out;
 		              std::vector<Audio::Segment> segs;
 		              std::string mode = a.value ("timeline", "");
+		              std::optional<double> projectFrom; // project position of the file start, when known
 		              Audio::Buffer buf;
 		              if (a.contains ("file"))
 		              {
 			              std::string path = a["file"].get<std::string> ();
 			              buf = Audio::read (path);
 			              out["file"] = path;
-			              if (a.contains ("from") && mode != "even" && mode != "none")
+			              if (a.contains ("from") && mode != "none")
 			              { // 'from' = project position of the file start, for bar labels
 				              auto tm = timeMap ();
 				              double f = tm.parsePosition (a["from"]);
-				              segs = barSegments (tm, f, f + buf.seconds ());
+				              projectFrom = f;
+				              if (mode != "even")
+					              segs = barSegments (tm, f, f + buf.seconds ());
 			              }
 		              }
 		              else
@@ -2236,11 +2255,20 @@ t.push_back ({"list_presets",
 				              out["tracks"] = r.tracks;
 			              out["from"] = tm.format (r.from);
 			              out["to"] = tm.format (r.to);
+			              projectFrom = r.from;
 			              if (mode != "even" && mode != "none")
 				              segs = barSegments (tm, r.from, r.from + buf.seconds ());
 		              }
 		              if (segs.empty () && mode != "none")
+		              {
 			              segs = Audio::evenSegments (buf.seconds ());
+			              if (projectFrom)
+			              { // labelled with project positions, like everything else in the answer
+				              auto tm = timeMap ();
+				              for (auto& sg : segs)
+					              sg.label = tm.format (*projectFrom + sg.from);
+			              }
+		              }
 		              json res = Audio::analyze (buf, segs);
 		              if (a.contains ("compare_to"))
 		              {
@@ -2329,19 +2357,37 @@ t.push_back ({"list_presets",
 			                                   {"bands", bands}});
 			              ++tStage;
 		              }
-		              // a band is one of a track's main bands when it is within 10 dB of the track's strongest band
+		              // two tracks with the same name stay apart: the name is the key below
+		              {
+			              std::map<std::string, int> seen;
+			              for (auto& tr : perTrack)
+				              seen[tr["track"].get<std::string> ()]++;
+			              for (size_t k = 0; k < perTrack.size (); ++k)
+				              if (seen[perTrack[k]["track"].get<std::string> ()] > 1)
+					              perTrack[k]["track"] = perTrack[k]["track"].get<std::string> () + " (" +
+					                                     (a["tracks"][k].is_string () ? a["tracks"][k].get<std::string> () : a["tracks"][k].dump ()) + ")";
+		              }
+		              // a band is one of a track's main bands when it is within 10 dB of the track's strongest band, per
+		              // octave: the bands are 0.6 to 2 octaves wide, and a wide band holds more energy for the same sound
 		              constexpr double kMain = 10.0, kClose = 6.0;
 		              auto level = [] (const json& v) { return v.is_number () ? v.get<double> () : -INFINITY; };
+		              auto octaves = [&] (const std::string& n) {
+			              const json& h = hz.value (n, json ());
+			              if (h.is_array () && h.size () == 2 && h[0].is_number () && h[1].is_number () && h[0].get<double> () > 0 && h[1] > h[0])
+				              return std::log2 (h[1].get<double> () / h[0].get<double> ());
+			              return 1.0;
+		              };
+		              auto density = [&] (const json& tr, const std::string& n) { return level (tr["bands"][n]) - 10.0 * std::log10 (octaves (n)); };
 		              json leaders = json::object ();
 		              json conflicts = json::array ();
 		              for (auto& tr : perTrack)
 		              {
 			              double top = -INFINITY;
-			              for (auto& [n, v] : tr["bands"].items ())
-				              top = std::max (top, level (v));
+			              for (auto& n : bandOrder)
+				              top = std::max (top, density (tr, n));
 			              json main = json::array ();
 			              for (auto& n : bandOrder)
-				              if (std::isfinite (top) && level (tr["bands"][n]) >= top - kMain)
+				              if (std::isfinite (top) && density (tr, n) >= top - kMain)
 					              main.push_back (n);
 			              tr["main_bands"] = main;
 		              }
@@ -3075,15 +3121,34 @@ static void addLost (json& rec, const std::string& what)
 	rec["kind"] = "lost";
 }
 
-/** old parameter values for the changed ones: [{index, normalized}] */
-static json oldParams (const json& before, const json& changes)
+static std::string lower (std::string s);
+
+/** old parameter values for the changed ones: [{index, normalized}]. Names match as applyParams matches them (case
+    ignored); a changed parameter without an old value makes the recovery partial. */
+static json oldParams (const json& before, const json& changes, json& rec)
 {
 	json out = json::array ();
 	for (auto& c : changes)
 	{
-		auto p = c.contains ("index") ? findIn (before, "index", c["index"]) : c.contains ("name") ? findIn (before, "name", c["name"]) : std::nullopt;
+		std::optional<json> p;
+		if (c.contains ("index"))
+			p = findIn (before, "index", c["index"]);
+		else if (c.contains ("name") && c["name"].is_string () && before.is_array ())
+			for (auto& e : before)
+				if (e.is_object () && e.contains ("name") && e["name"].is_string () && lower (e["name"]) == lower (c["name"]))
+				{
+					p = e;
+					break;
+				}
 		if (p && p->contains ("normalized"))
 			out.push_back ({{"index", (*p)["index"]}, {"normalized", (*p)["normalized"]}});
+		else
+		{
+			if (!rec.contains ("lost"))
+				rec["lost"] = json::array ();
+			rec["lost"].push_back ("the old value of parameter " + c.value ("name", json (c.value ("index", json ()))).dump ());
+			rec["kind"] = "partial";
+		}
 	}
 	return out;
 }
@@ -3131,8 +3196,8 @@ static const std::map<std::string, Recovery>& recoveries ()
 	    {"set_plugin_params",
 	     {[] (const json& a) { return P::getPluginParams ({{"track", a["track"]}, {"slot", a["slot"]}}); },
 	      [] (const json& a, const json& b, const json&, json& rec) {
-		      addRestore (rec, restoreCall ("set_plugin_params", {{"track", a["track"]}, {"slot", a["slot"]},
-		                                                          {"params", oldParams (b.value ("params", json ()), a["params"])}}));
+		      json old = oldParams (b.value ("params", json ()), a["params"], rec);
+		      addRestore (rec, restoreCall ("set_plugin_params", {{"track", a["track"]}, {"slot", a["slot"]}, {"params", old}}));
 	      }}},
 	    {"set_channel_strip",
 	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", true}}); },
@@ -3158,7 +3223,7 @@ static const std::map<std::string, Recovery>& recoveries ()
 		      if (a.contains ("bypass") && old)
 			      r["bypass"] = old->value ("bypass", false);
 		      if (a.contains ("params") && old)
-			      r["params"] = oldParams (old->value ("params", json ()), a["params"]);
+			      r["params"] = oldParams (old->value ("params", json ()), a["params"], rec);
 		      if (r.size () > 2)
 			      addRestore (rec, restoreCall ("set_channel_strip", r));
 	      }}},
@@ -3271,6 +3336,20 @@ static const std::map<std::string, Recovery>& recoveries ()
 		      if (n > 0)
 			      addRestore (rec, restoreCall ("undo", {{"steps", n}, {"redo", !redo}}));
 	      }}},
+	    {"write_automation", // the points are one undo step; automation read (R) is not in the undo history
+	     {nullptr,
+	      [] (const json& a, const json&, const json& out, json& rec) {
+		      if (out.contains ("read_before") && out.contains ("read") && out["read_before"] != out["read"])
+		      {
+			      json r = {{"track", a["track"]}, {"read", out["read_before"]}};
+			      if (a.contains ("param"))
+				      r["param"] = a["param"];
+			      if (rec.value ("kind", "") == "undo" || rec.value ("undo_steps", 0) > 0)
+				      rec["after_undo"] = json::array ({restoreCall ("write_automation", r)});
+			      else
+				      addRestore (rec, restoreCall ("write_automation", r));
+		      }
+	      }}},
 	    {"import_audio", // Cubase's CreateTracks service records one undo step (checked with Cubase 16.0.5); the
 	                     // counter only sees the extension's own transactions
 	     {nullptr,
@@ -3306,11 +3385,27 @@ static const std::map<std::string, Recovery>& recoveries ()
 }
 
 /** Tools that never change the project (renders restore what they solo; transport only plays and moves the cursor). */
-static bool changesProject (const Tool& t)
+static bool flagArg (const json& a, const char* key);
+static std::string stringArg (const json& a, const char* key);
+
+/** Whether this call can change the project: what observe refuses and what takes the change lock. Reading the
+    cursor, playing and stopping (listening), dry runs and a revert plan without confirm only read. */
+static bool changesProject (const Tool& t, const json& a)
 {
 	static const std::set<std::string> no = {"export_mix", "analyze_audio", "compare_tracks", "compare_reference", "list_commands", "cubase_status",
 	                                             "begin_changes", "end_changes", "debug_event"};
-	return !t.hints.readOnly && !t.debug && !no.count (t.name);
+	if (t.hints.readOnly || t.debug || no.count (t.name))
+		return false;
+	if (t.name == "transport")
+	{
+		std::string act = stringArg (a, "action");
+		return act != "position" && act != "play" && act != "stop";
+	}
+	if (flagArg (a, "dry_run") || flagArg (a, "check_only"))
+		return false;
+	if (t.name == "revert_changes" && !flagArg (a, "confirm"))
+		return false;
+	return true;
 }
 
 /** One change at a time: undo steps counted across a call belong to it. */
@@ -3361,6 +3456,7 @@ struct ChangeRecord
 	json recovery = json::object (), result = json::object (); // result: ids the call created (note_ids, part_id, id)
 	json afterSnap;               // the values the call left (for restore-kind records), to spot later hand edits
 	bool hasAfter = false, ok = true, reverted = false;
+	bool revertedByUndo = false;  // reverted by undoing its steps (else they are still in Cubase's history)
 	std::string error;
 	int undo = 0;
 	std::string fpAfter;          // project content fingerprint after the call
@@ -3482,6 +3578,9 @@ static void recordChange (const Tool& t, const json& a, const Result& res, int u
 	if (!res.isError)
 	{
 		r.recovery = res.structured.value ("recovery", json::object ());
+		// steps Cubase records that the extension's counter does not see (import_audio: Cubase's CreateTracks service)
+		if (r.recovery.contains ("undo_steps") && r.recovery["undo_steps"].is_number_integer ())
+			r.undo = std::max (r.undo, r.recovery["undo_steps"].get<int> ());
 		if (!r.recovery.is_object ())
 			r.recovery = json::object ();
 		for (const char* k : {"note_ids", "part_id", "part_created", "id", "mode", "removed"})
@@ -3652,6 +3751,45 @@ static json runDirect (const std::string& name, const json& args)
 
 static json revertChanges (const json& a);
 
+/** a snapshot without what moves by itself (meters and displays of plug-ins): only what a change set can leave */
+static json comparable (const json& j)
+{
+	if (j.is_array ())
+	{
+		json out = json::array ();
+		for (auto& e : j)
+			if (!(e.is_object () && e.value ("read_only", false)))
+				out.push_back (comparable (e));
+		return out;
+	}
+	if (j.is_object ())
+	{
+		json out = json::object ();
+		for (auto& [k, v] : j.items ())
+			out[k] = comparable (v);
+		return out;
+	}
+	return j;
+}
+
+/** whether what a restore-kind change left is still there (nobody changed it again since) */
+static bool stillAsLeft (const ChangeRecord& r)
+{
+	if (!r.hasAfter)
+		return true;
+	auto f = recoveries ().find (r.tool);
+	if (f == recoveries ().end () || !f->second.before)
+		return true;
+	try
+	{
+		return comparable (f->second.before (r.fullArgs)) == comparable (r.afterSnap);
+	}
+	catch (const std::exception&)
+	{
+		return false;
+	}
+}
+
 static json revertChanges (const json& a)
 {
 	std::string id = a.value ("change_set", "");
@@ -3686,7 +3824,7 @@ static json revertChanges (const json& a)
 				last = std::max (last, seq);
 			}
 		for (auto& r : gHistory)
-			if (r.seq > last && r.undo > 0 && !r.reverted && r.project == projectNow && r.set != id)
+			if (r.seq > last && r.undo > 0 && !(r.reverted && r.revertedByUndo) && r.project == projectNow && r.set != id)
 				laterUndo = true, laterSet = r.set;
 	}
 	int undoSteps = 0;
@@ -3698,7 +3836,21 @@ static json revertChanges (const json& a)
 			if (!r.fpAfter.empty ())
 				fpEnd = r.fpAfter;
 		}
-	const bool historyClean = !laterUndo && !fpEnd.empty () && fpEnd == fpNow;
+	// restores newer than the last undo-kind change can explain a different fingerprint (a fixed tempo moves parts
+	// in seconds); they run first, and every undo is checked again right before it runs
+	bool restoreNewer = false;
+	{
+		bool seenUndo = false;
+		for (auto it = recs.rbegin (); it != recs.rend (); ++it)
+			if (!it->reverted)
+			{
+				if (it->undo > 0)
+					seenUndo = true;
+				else if (!seenUndo && it->recovery.contains ("restore"))
+					restoreNewer = true;
+			}
+	}
+	const bool historyClean = !laterUndo && !fpEnd.empty () && (fpEnd == fpNow || restoreNewer);
 	std::string whyNotUndo = laterUndo ? "later changes by cubase-mcp (" + laterSet + ") put undo steps on top of this set's"
 	                                   : "the project changed since this change set (a hand edit or another program): Cubase's "
 	                                     "undo history ends with those edits, and undoing would take them back";
@@ -3709,8 +3861,11 @@ static json revertChanges (const json& a)
 		int seq;
 		std::string summary, action, status, why;
 		std::vector<json> calls; // tool calls that do it (restore, delete)
+		const ChangeRecord* rec = nullptr;
+		bool recheck = false;    // a newer change of this set to the same target is restored first: compare then
 	};
 	std::vector<Item> plan;
+	std::map<std::string, std::string> targetStatus; // tool + target -> status of the newest restore of this set
 	std::set<std::string> createdParts;
 	for (auto& r : recs)
 		if (r.result.value ("part_created", false))
@@ -3718,26 +3873,23 @@ static json revertChanges (const json& a)
 	for (auto it = recs.rbegin (); it != recs.rend (); ++it)
 	{
 		auto& r = *it;
-		Item item {r.seq, recordSummary (r), "", "", "", {}};
+		Item item {r.seq, recordSummary (r), "", "", "", {}, &r, false};
 		std::string kind = r.recovery.value ("kind", r.ok ? "unknown" : "failed");
 		if (r.reverted)
 			continue;
 		if (kind == "restore" || (kind == "lost" && r.recovery.contains ("restore")) || (r.recovery.contains ("restore") && r.undo == 0))
 		{
 			item.action = "restore the values before the change";
+			std::string key = r.tool + "|" + r.fullArgs.value ("track", json ()).dump () + "|" + r.fullArgs.value ("slot", json ()).dump ();
 			bool same = true;
-			if (r.hasAfter)
-				if (auto f = recoveries ().find (r.tool); f != recoveries ().end () && f->second.before)
-				{
-					try
-					{
-						same = f->second.before (r.fullArgs) == r.afterSnap;
-					}
-					catch (const std::exception&)
-					{
-						same = false;
-					}
-				}
+			if (auto t = targetStatus.find (key); t != targetStatus.end ())
+			{ // the newer change of this set brings the target back to what this one left: compared when it ran
+				same = t->second == "will do";
+				item.recheck = same;
+			}
+			else
+				same = stillAsLeft (r);
+			targetStatus.emplace (key, same ? "will do" : "conflict");
 			if (!same)
 			{
 				item.status = "conflict";
@@ -3828,89 +3980,165 @@ static json revertChanges (const json& a)
 		return out;
 	}
 
-	// apply: restores and selective deletions first (they keep later edits), the undo last
+	// apply, newest change first (as the plan lists them): restores and selective deletions run tool calls, a run
+	// of undo-kind changes is undone together, each checked right before it runs
 	int done = 0, failed = 0;
-	std::vector<int> revertedSeqs;
-	bool undoPlanned = false;
+	std::vector<int> revertedSeqs, undoneSeqs;
+	const int stepsAtStart = P::undoStepsRecorded ();
+	auto runCalls = [&] (Item& i) {
+		for (auto& c : i.calls)
+		{
+			std::string tool = c["tool"];
+			json args = c["arguments"];
+			if (tool == "edit_notes" && c.value ("optional", false))
+			{ // only notes that are still there and unchanged (an edited note has a new id)
+				// the notes it wrote: by id, or (after undo/redo gave them new ids) by identical content on the
+				// same track, each written note matching at most one note there
+				json have = json::array ();
+				std::string track = c.value ("track", "");
+				json content = c.value ("content", json::array ());
+				std::vector<json> now;
+				if (!track.empty ())
+					for (auto& p : P::getNotes ({{"track", track}}, tm).value ("parts", json::array ()))
+						for (auto& n : p.value ("notes", json::array ()))
+							now.push_back (n);
+				std::set<std::string> ids, used;
+				for (auto& nid : args["delete"])
+					ids.insert (nid.get<std::string> ());
+				for (auto& n : now)
+					if (ids.count (n.value ("id", "")))
+					{
+						have.push_back (n["id"]);
+						used.insert (n["id"]);
+					}
+				if ((int)have.size () < (int)ids.size ())
+					for (auto& w : content)
+					{
+						bool byId = false;
+						for (auto& n : now)
+							if (used.count (n.value ("id", "")) && n["pitch"] == w["pitch"] && n["pos"] == w["pos"])
+								byId = true;
+						if (byId)
+							continue;
+						for (auto& n : now)
+							if (!used.count (n.value ("id", "")) && n["pitch"] == w["pitch"] && n["pos"] == w["pos"] &&
+							    n["length"] == w["length"] && n["velocity"] == w["velocity"] && n["channel"] == w["channel"])
+							{
+								have.push_back (n["id"]);
+								used.insert (n["id"]);
+								break;
+							}
+					}
+				if (!have.empty ())
+					runDirect ("edit_notes", {{"delete", have}});
+				continue;
+			}
+			if (tool == "#delete_part_if_empty")
+			{
+				std::string part = args["part"];
+				for (auto& t : json (P::overview (tm)["tracks"])) // a copy: the overview is a temporary
+					for (auto& p : t.value ("parts", json::array ()))
+						if (p["id"] == part && p.value ("notes", 0) == 0 && p.value ("controller_events", 0) == 0)
+							checked (P::deleteEvents (json::array ({part})));
+				continue;
+			}
+			if (tool == "#delete_track_if_ours")
+			{
+				json t = findTrack (args["track"], tm);
+				for (auto& p : t.value ("parts", json::array ()))
+					if (!createdParts.count (p["id"].get<std::string> ()))
+						throw std::runtime_error ("the track has parts this change set did not make; it stays");
+				runDirect ("update_track", {{"track", args["track"]}, {"delete", true}});
+				continue;
+			}
+			runDirect (tool, args);
+		}
+	};
+	auto isUndo = [] (const Item& i) { return i.status == "will do" && i.calls.empty () && i.action.rfind ("undo", 0) == 0; };
 	for (size_t k = 0; k < plan.size (); ++k)
 	{
 		auto& i = plan[k];
 		if (i.status != "will do")
 			continue;
-		if (i.calls.empty () && i.action.rfind ("undo", 0) == 0)
+		if (isUndo (i))
 		{
-			undoPlanned = true;
+			size_t e = k;
+			int steps = 0;
+			while (e < plan.size () && (isUndo (plan[e]) || plan[e].status != "will do"))
+			{
+				if (isUndo (plan[e]))
+					steps += plan[e].rec->undo;
+				++e;
+			}
+			std::string why;
+			if (P::undoStepsRecorded () != stepsAtStart)
+				why = "reverting put steps of its own into Cubase's undo history; undoing now would take those back";
+			else if (!i.rec->fpAfter.empty () && P::fingerprint (tm) != i.rec->fpAfter)
+				why = "the project is not as this change left it (" + whyNotUndo + ")";
+			int undone = 0;
+			if (why.empty ())
+			{
+				try
+				{
+					while (undone < steps)
+					{ // the undo tool does at most 50 steps per call and stops when Cubase has nothing left
+						int n = std::min (50, steps - undone);
+						int got = runDirect ("undo", {{"steps", n}}).value ("undone", 0);
+						undone += got;
+						if (got < n)
+							break;
+					}
+				}
+				catch (const std::exception& ex)
+				{
+					if (!undone)
+						why = ex.what ();
+				}
+				if (why.empty () && undone < steps)
+					why = "Cubase undid only " + std::to_string (undone) + " of " + std::to_string (steps) + " steps";
+			}
+			for (size_t m = k; m < e; ++m)
+				if (isUndo (plan[m]))
+				{
+					if (why.empty ())
+					{
+						plan[m].status = "done";
+						try
+						{ // what the undo history does not hold (automation read)
+							for (auto& c : plan[m].rec->recovery.value ("after_undo", json::array ()))
+								runDirect (c["tool"], c["arguments"]);
+						}
+						catch (const std::exception& ex)
+						{
+							plan[m].status = "failed";
+							plan[m].why = std::string ("undone, but: ") + ex.what ();
+						}
+						if (plan[m].status == "done")
+							++done;
+						else
+							++failed;
+						revertedSeqs.push_back (plan[m].seq);
+						undoneSeqs.push_back (plan[m].seq);
+					}
+					else
+					{
+						plan[m].status = undone ? "failed" : "refused";
+						plan[m].why = why;
+						++failed;
+					}
+				}
+			k = e - 1;
 			continue;
 		}
 		try
 		{
-			for (auto& c : i.calls)
+			if (i.recheck && !stillAsLeft (*i.rec))
 			{
-				std::string tool = c["tool"];
-				json args = c["arguments"];
-				if (tool == "edit_notes" && c.value ("optional", false))
-				{ // only notes that are still there and unchanged (an edited note has a new id)
-					// the notes it wrote: by id, or (after undo/redo gave them new ids) by identical content on the
-					// same track, each written note matching at most one note there
-					json have = json::array ();
-					std::string track = c.value ("track", "");
-					json content = c.value ("content", json::array ());
-					std::vector<json> now;
-					if (!track.empty ())
-						for (auto& p : P::getNotes ({{"track", track}}, tm).value ("parts", json::array ()))
-							for (auto& n : p.value ("notes", json::array ()))
-								now.push_back (n);
-					std::set<std::string> ids, used;
-					for (auto& nid : args["delete"])
-						ids.insert (nid.get<std::string> ());
-					for (auto& n : now)
-						if (ids.count (n.value ("id", "")))
-						{
-							have.push_back (n["id"]);
-							used.insert (n["id"]);
-						}
-					if ((int)have.size () < (int)ids.size ())
-						for (auto& w : content)
-						{
-							bool byId = false;
-							for (auto& n : now)
-								if (used.count (n.value ("id", "")) && n["pitch"] == w["pitch"] && n["pos"] == w["pos"])
-									byId = true;
-							if (byId)
-								continue;
-							for (auto& n : now)
-								if (!used.count (n.value ("id", "")) && n["pitch"] == w["pitch"] && n["pos"] == w["pos"] &&
-								    n["length"] == w["length"] && n["velocity"] == w["velocity"] && n["channel"] == w["channel"])
-								{
-									have.push_back (n["id"]);
-									used.insert (n["id"]);
-									break;
-								}
-						}
-					if (!have.empty ())
-						runDirect ("edit_notes", {{"delete", have}});
-					continue;
-				}
-				if (tool == "#delete_part_if_empty")
-				{
-					std::string part = args["part"];
-					for (auto& t : json (P::overview (tm)["tracks"])) // a copy: the overview is a temporary
-						for (auto& p : t.value ("parts", json::array ()))
-							if (p["id"] == part && p.value ("notes", 0) == 0 && p.value ("controller_events", 0) == 0)
-								checked (P::deleteEvents (json::array ({part})));
-					continue;
-				}
-				if (tool == "#delete_track_if_ours")
-				{
-					json t = findTrack (args["track"], tm);
-					for (auto& p : t.value ("parts", json::array ()))
-						if (!createdParts.count (p["id"].get<std::string> ()))
-							throw std::runtime_error ("the track has parts this change set did not make; it stays");
-					runDirect ("update_track", {{"track", args["track"]}, {"delete", true}});
-					continue;
-				}
-				runDirect (tool, args);
+				i.status = "conflict";
+				i.why = "changed again since (by hand or by another call): the current value is kept";
+				continue;
 			}
+			runCalls (i);
 			i.status = "done";
 			++done;
 			revertedSeqs.push_back (i.seq);
@@ -3920,27 +4148,6 @@ static json revertChanges (const json& a)
 			i.status = "failed";
 			i.why = e.what ();
 			++failed;
-		}
-	}
-	if (undoPlanned)
-	{
-		// check again right before: nothing may have changed while the restores ran (they are not undo steps)
-		if (P::fingerprint (tm) != fpNow)
-		{
-			for (auto& i : plan)
-				if (i.status == "will do")
-					i.status = "refused", i.why = "the project changed while reverting", ++failed;
-		}
-		else
-		{
-			runDirect ("undo", {{"steps", undoSteps}});
-			for (auto& i : plan)
-				if (i.status == "will do")
-				{
-					i.status = "done";
-					++done;
-					revertedSeqs.push_back (i.seq);
-				}
 		}
 	}
 	items = json::array ();
@@ -3961,6 +4168,9 @@ static json revertChanges (const json& a)
 		for (int seq : revertedSeqs)
 			if (auto r = findRecord (seq))
 				r->reverted = true;
+		for (int seq : undoneSeqs)
+			if (auto r = findRecord (seq))
+				r->revertedByUndo = true;
 		if (auto c = findSet (id))
 			c->status = complete ? "reverted" : (done ? "partly reverted" : c->status);
 	}
@@ -4093,6 +4303,7 @@ static Access accessFor (const AccessConfig& c, const std::string& client)
 
 static bool accessPaused () { return accessConfig ().paused; }
 bool paused () { return accessPaused (); }
+bool pausedFor (const std::string& client) { return accessFor (accessConfig (), client) == Access::Paused; }
 
 static json accessJson ()
 {
@@ -4128,7 +4339,7 @@ static std::string accessRefusal (const Tool& t, const json& a, bool changes)
 	std::string fix = " Nothing was changed. The user decides this in " + accessPath () + ".";
 	if (mode == Access::Paused)
 		return std::string ("cubase-mcp is paused") + (c.paused ? " by the user" : " for this client (" + tClient + ")") + "." + fix;
-	bool reads = !changes || t.name == "list_changes";
+	bool reads = !changes;
 	if (mode == Access::Observe && !reads)
 		return "Refused by " + who + ": " + t.name + " changes the project; this client may only read and listen." + fix;
 	if (mode == Access::Assist)
@@ -4262,6 +4473,8 @@ static json waitForEvent (const json& a)
 		list.push_back (eventBrief (e));
 	Events::unseenBy (tClient, 0, nullptr);
 	json r = {{"timed_out", false}, {"events", list}, {"cursor", b.cursor}};
+	if (b.hasMore)
+		r["more"] = true; // more than 20 came: the cursor stops after the last one returned
 	if (b.truncated)
 		r["truncated"] = "events from before this cursor are gone (Cubase restarted or too many events since)";
 	return r;
@@ -4287,8 +4500,9 @@ json mayConflict (const std::vector<std::string>& trackIds, const std::vector<st
 {
 	json out = json::array ();
 	std::lock_guard<std::mutex> lock (gHistMutex);
-	for (auto& c : gSets)
+	for (auto it = gSets.rbegin (); it != gSets.rend (); ++it) // newest first: the first named is the latest
 	{
+		auto& c = *it;
 		if (c.status.rfind ("reverted", 0) == 0 || (!project.empty () && !c.project.empty () && c.project != project))
 			continue;
 		bool hit = false;
@@ -4354,7 +4568,7 @@ static Result callTool (const std::string& name, const json& args, CallContext* 
 		r.text = "arguments must be an object";
 		return r;
 	}
-	bool changes = changesProject (*it);
+	bool changes = changesProject (*it, args);
 	if (std::string why = accessRefusal (*it, args, changes); !why.empty ())
 	{
 		r.isError = true;
@@ -4445,23 +4659,37 @@ static Result callTool (const std::string& name, const json& args, CallContext* 
 	}
 	if (changes)
 		Events::afterClientChange (); // what Cubase reports about this change is the client's, not the user's
-	if (name == "transport")
-	{ // play, stop, record: the transport event that follows is this client's
+	if (name == "transport" && !r.isError &&
+	    (stringArg (called, "action") == "play" || stringArg (called, "action") == "stop" || stringArg (called, "action") == "record"))
+	{ // play, stop, record: the transport event that follows is this client's (reading the cursor is no reason)
 		std::lock_guard<std::mutex> l (gTransportClientMutex);
 		gTransportClient = tClient;
 		gTransportCallMs = steadyNowMs ();
 	}
-	if (!r.isError && (name == "export_mix" || name == "compare_tracks" || name == "compare_reference" ||
-	                   (name == "analyze_audio" && !args.contains ("file"))) &&
-	    r.structured.contains ("file") && r.structured["file"].is_string ())
-	{
-		json ev = {{"client", tClient}, {"tool", name}, {"file", r.structured["file"]}};
-		for (const char* k : {"from", "to"})
-			if (r.structured.contains (k) && r.structured[k].is_string ())
-				ev[k] = r.structured[k];
-		ev["summary"] = tClient + " rendered " + (ev.contains ("from") ? ev["from"].get<std::string> () + "-" + ev.value ("to", "") : std::string ("a range")) +
-		                " (" + name + ")";
-		Events::emit ("render.finished", ev, tClient);
+	if (!r.isError && (name == "export_mix" || name == "compare_tracks" || name == "compare_reference" || name == "analyze_timing" ||
+	                   name == "quantize_audio" || name == "transfer_groove" || (name == "analyze_audio" && !args.contains ("file"))))
+	{ // the rendered file: at the top (export_mix, analyze_audio), under 'mix' (compare_reference) or per track
+		json files = json::array ();
+		if (r.structured.contains ("file") && r.structured["file"].is_string ())
+			files.push_back (r.structured["file"]);
+		else if (r.structured.contains ("mix") && r.structured["mix"].is_object () && r.structured["mix"].contains ("file") && r.structured["mix"]["file"].is_string ())
+			files.push_back (r.structured["mix"]["file"]);
+		else if (r.structured.contains ("tracks") && r.structured["tracks"].is_array ())
+			for (auto& t : r.structured["tracks"])
+				if (t.is_object () && t.contains ("file") && t["file"].is_string ())
+					files.push_back (t["file"]);
+		if (!files.empty ())
+		{
+			json ev = {{"client", tClient}, {"tool", name}, {"file", files[0]}};
+			if (files.size () > 1)
+				ev["files"] = files;
+			for (const char* k : {"from", "to"})
+				if (r.structured.contains (k) && r.structured[k].is_string ())
+					ev[k] = r.structured[k];
+			ev["summary"] = tClient + " rendered " + (ev.contains ("from") ? ev["from"].get<std::string> () + "-" + ev.value ("to", "") : std::string ("a range")) +
+			                " (" + name + ")";
+			Events::emit ("render.finished", ev, tClient);
+		}
 	}
 	if (name != "get_events" && name != "wait_for_event" && !it->debug)
 		addSinceLastCall (r);

@@ -133,6 +133,14 @@ try:
     report("Since your last call" in since.get("note", "") and "Keys" in since.get("note", ""), "with a one-line note", since.get("note", ""))
     _, _, st = tool("cubase_status", client="ev-a")
     report("since_your_last_call" not in st, "the next result: nothing new")
+    tool("cubase_status", client="ev-n")
+    for i in range(15):
+        emit("project.edited", {"by": "user", "summary": f"n{i}"})
+    _, _, st = tool("cubase_status", client="ev-n")
+    since = st.get("since_your_last_call", {})
+    sums = [e["summary"] for e in since.get("events", [])]
+    report(sums[-1:] == ["n14"] and sums[:1] == ["n3"] and since.get("more") == 3,
+           "more than 12 since the last call: the newest are listed, the oldest counted", str(sums) + " more " + str(since.get("more")))
     _, _, st = tool("cubase_status", client="ev-b")
     report("since_your_last_call" not in st, "a new client starts at now (no backlog)")
     err, text, _ = tool("get_notes", {"track": 1}, client="ev-b")
@@ -158,6 +166,10 @@ try:
     report(err and "unknown event type" in text, "an unknown type is refused", text[:100])
     _, _, g4 = tool("get_events", {"cursor": "deadbeef-5"}, client="ev-c")
     report("truncated" in g4, "a cursor from an earlier run: truncated", json.dumps(g4)[:150])
+    t0 = time.time()
+    _, _, w = tool("wait_for_event", {"cursor": "deadbeef-5", "timeout_s": 5}, client="ev-c")
+    report(w.get("timed_out") is False and "truncated" in w and time.time() - t0 < 2,
+           "wait_for_event with a cursor of an earlier run returns what is kept (it used to wait forever)", json.dumps(w)[:150])
 
     # --- wait_for_event ---
     t0 = time.time()
@@ -204,7 +216,8 @@ try:
     except urllib.error.HTTPError as x:
         report(x.code == 400, "Mcp-Name must match params.name", str(x.code))
     p5 = rpc("events/poll", {"name": "project.edited", "cursor": "abc-1"}, name="project.edited")["result"]
-    report(p5["truncated"] is True and p5["events"] == [], "poll with a cursor of an earlier run: truncated, from now")
+    report(p5["truncated"] is True and len(p5["events"]) >= 1,
+           "poll with a cursor of an earlier run: truncated, from the oldest event kept (as documented)", json.dumps(p5)[:200])
 
     # --- events/stream ---
     s = Stream({"name": "selection.changed", "cursor": None, "heartbeatMs": 5000})
@@ -259,6 +272,13 @@ try:
     s.close()
     e = rpc("events/poll", {"name": "project.edited"}, name="project.edited")
     report(e.get("error", {}).get("code") == -32024, "pause: poll is Forbidden")
+    with open(os.path.join(cfg_dir, "access.json"), "w") as f:
+        json.dump({"clients": {"ev-p": "paused"}}, f)
+    time.sleep(1.1)
+    e = rpc("events/poll", {"name": "project.edited"}, client="ev-p", name="project.edited")
+    report(e.get("error", {}).get("code") == -32024 and "for this client" in json.dumps(e), "a client set to paused gets no events", json.dumps(e)[:200])
+    e = rpc("events/poll", {"name": "project.edited"}, client="ev-a", name="project.edited")
+    report("result" in e, "the other clients still do", json.dumps(e)[:120])
     os.remove(os.path.join(cfg_dir, "access.json"))
     time.sleep(1.1)
 

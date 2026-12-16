@@ -249,7 +249,7 @@ more rights; changes apply to the next call without a restart):
 | Mode | The client may |
 |---|---|
 | `paused` | nothing but `cubase_status` and `diagnostics` (a revoked client) |
-| `observe` | read, render and analyze; no changes |
+| `observe` | read, render and analyze, play and stop, dry runs and revert plans; no changes |
 | `assist` | changes that can be taken back (undo or restore); `run_command`, recording and `discard: true` only if listed in `allow` |
 | `full` | everything (the default without the file, as before 1.0) |
 

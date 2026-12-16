@@ -41,7 +41,7 @@ public:
 	nlohmann::json describe () const;
 
 private:
-	struct Tempo { double sec, bpm, beat; };
+	struct Tempo { double sec, bpm, beat; bool ramp = false; }; // ramp: from the event before to this one, linear in beats
 	struct Sig { double beat; int num, den; double bar; };
 	std::vector<Tempo> tempi;
 	std::vector<Sig> sigs;
@@ -49,6 +49,8 @@ private:
 };
 
 nlohmann::json overview (const TimeMap& tm);
+/** start and end (seconds, not rounded) of every part and audio event by id */
+std::map<std::string, std::pair<double, double>> eventSpans ();
 nlohmann::json getNotes (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json getSelection (const nlohmann::json& args, const TimeMap& tm);
 nlohmann::json createPart (const nlohmann::json& args, const TimeMap& tm);
@@ -68,6 +70,8 @@ nlohmann::json copyParts (const nlohmann::json& copies, const TimeMap& tm);
 nlohmann::json splitParts (const nlohmann::json& ids, double at, const TimeMap& tm);
 /** mute parts and audio events; volume (dB) and fades of audio events: [{id, muted, volume_db, fade_in, fade_out}] */
 nlohmann::json updateEvents (const nlohmann::json& changes, const TimeMap& tm);
+/** positions (seconds) of the tempo events that ramp from the event before (GetMusicalTrack does not say) */
+std::vector<double> tempoRampTimes ();
 /** the tempo when the project's tempo track is switched off (fixed tempo), else nothing */
 std::optional<double> fixedTempo ();
 /** tempo from 'at' (default: song start) to 'until' (default: song end), one undo step */

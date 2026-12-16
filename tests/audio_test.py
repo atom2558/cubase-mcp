@@ -132,6 +132,13 @@ check_true("left only: right channel silent, balance undefined",
 c = [max(-1.0, min(1.0, 2 * x)) for x in sine(100, 0, 1)]
 r = analyze(file=write("clip.wav", [c, c], kind="float32"))
 check_true("clipping reported", r["level"]["clipped_samples"] > 0 and any("Clipping" in n for n in r["notes"]))
+# 16 bit, clipped on the positive side only: +full scale is 32767/32768, below 1.0
+pos = [min(1.0, 2 * x) if x > 0 else x for x in sine(100, 0, 1)]
+r = analyze(file=write("clip16.wav", [pos, pos], kind="pcm16"))
+check_true("16 bit: positive clipping counted", r["level"]["clipped_samples"] > 1000 and any("Clipping" in n for n in r["notes"]),
+           json.dumps(r["level"]))
+r = analyze(file=write("full16.wav", [[0.9999, -0.5] * 100, [0.0] * 200], kind="pcm16"))
+check_true("16 bit: a sample below full scale is no clipping", r["level"]["clipped_samples"] == 0, json.dumps(r["level"]))
 
 # 7. spectrum: a 100 Hz sine lands in 'bass' at its RMS level
 s = sine(100, -12, 4)

@@ -237,7 +237,9 @@ and `MTimeSignatureEvent` (`ISignatureObject` at +64, `08EB2289-6242-4422-96DF-6
 
 Recipe: all positions of new events are set (directly, before insert) while the old tempo map still applies;
 removals, `setBpm` and inserts go into one edit, so bars keep their place. `GetMusicalTrack` reports no ramps,
-so only jumps are written.
+so only jumps are written. To read ramps the time map asks each tempo event for its type (`ITempoObject` slot 5)
+and treats a ramp as a tempo that changes linearly over the beats between the two events (the events are stored
+in PPQ); that shape is an assumption, not yet compared with Cubase's own conversion (`ITempoTrack` slots 5/6).
 
 ### Audio events (MAudioEvent) — verified
 

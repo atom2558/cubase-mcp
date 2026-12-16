@@ -80,7 +80,9 @@ static std::string clientLabel (const json& clientInfo)
 	return v.empty () ? n : n + " " + v;
 }
 static std::mutex gCallsMutex;
-static std::map<std::string, Tools::CallContext*> gLegacyCalls; // JSON-RPC id -> running call (handshake revisions)
+static std::map<std::string, Tools::CallContext*> gLegacyCalls; // client + JSON-RPC id -> running call (handshake revisions)
+/** ids are only unique per client: two clients both use id 3 */
+static std::string legacyKey (const json& id) { return Tools::client () + "\n" + id.dump (-1, ' ', false, json::error_handler_t::replace); }
 
 static bool supportedVersion (const std::string& v)
 {
@@ -127,9 +129,10 @@ static bool eventsRequest (const json& params, std::string& name, json& args, js
 		err = {{"code", -32602}, {"message", "InvalidParams"}, {"data", {{"reason", why}}}};
 		return false;
 	}
-	if (Tools::paused ())
+	if (Tools::pausedFor (Tools::client ()))
 	{
-		err = {{"code", kForbidden}, {"message", "Forbidden"}, {"data", {{"reason", "the user paused Cubase MCP"}}}};
+		err = {{"code", kForbidden}, {"message", "Forbidden"},
+		       {"data", {{"reason", Tools::paused () ? "the user paused Cubase MCP" : "the user paused Cubase MCP for this client"}}}};
 		return false;
 	}
 	return true;
@@ -141,6 +144,11 @@ static json handleModern (const json& msg, int& status)
 {
 	status = 200;
 	const json id = msg.contains ("id") ? msg["id"] : json ();
+	if (!msg.contains ("jsonrpc") || msg["jsonrpc"] != "2.0" || (msg.contains ("id") && !id.is_string () && !id.is_number_integer ()))
+	{
+		status = 400;
+		return msg.contains ("id") ? rpcError (id.is_string () || id.is_number_integer () ? id : json (), -32600, "invalid request") : nullptr;
+	}
 	const std::string method = msg["method"];
 	const json params = msg.contains ("params") && msg["params"].is_object () ? msg["params"] : json::object ();
 	if (!msg.contains ("id"))
@@ -208,7 +216,9 @@ static json handleMessage (const json& msg)
 		return nullptr; // a response to a server request; we send none
 	const json id = msg.contains ("id") ? msg["id"] : json ();
 	if (!msg["method"].is_string ())
-		return rpcError (id, -32600, "invalid request");
+		return msg.contains ("id") ? rpcError (id, -32600, "invalid request") : nullptr; // notifications get no answer
+	if (msg.contains ("id") && !id.is_string () && !id.is_number_integer ())
+		return rpcError (nullptr, -32600, "invalid request: the id must be a string or an integer");
 	const std::string method = msg["method"];
 	const json params = msg.contains ("params") && msg["params"].is_object () ? msg["params"] : json::object ();
 	if (!msg.contains ("id"))
@@ -216,7 +226,17 @@ static json handleMessage (const json& msg)
 		if (method == "notifications/cancelled" && params.contains ("requestId"))
 		{
 			std::lock_guard<std::mutex> l (gCallsMutex);
-			auto it = gLegacyCalls.find (params["requestId"].dump (-1, ' ', false, json::error_handler_t::replace));
+			auto it = gLegacyCalls.find (legacyKey (params["requestId"]));
+			if (it == gLegacyCalls.end ())
+			{ // sent under another name (another User-Agent than the request): only if no other client uses that id
+				std::string suffix = "\n" + params["requestId"].dump (-1, ' ', false, json::error_handler_t::replace);
+				int n = 0;
+				for (auto c = gLegacyCalls.begin (); c != gLegacyCalls.end (); ++c)
+					if (c->first.size () >= suffix.size () && c->first.compare (c->first.size () - suffix.size (), suffix.size (), suffix) == 0)
+						it = c, ++n;
+				if (n != 1)
+					it = gLegacyCalls.end ();
+			}
 			if (it != gLegacyCalls.end ())
 			{
 				it->second->cancelled = true;
@@ -443,7 +463,7 @@ public:
 		}
 		if (!modern && msg.contains ("id"))
 		{
-			legacyId = msg["id"].dump (-1, ' ', false, json::error_handler_t::replace);
+			legacyId = legacyKey (msg["id"]);
 			std::lock_guard<std::mutex> l (gCallsMutex);
 			gLegacyCalls[legacyId] = &ctx;
 		}
@@ -456,7 +476,8 @@ public:
 			if (!legacyId.empty ())
 			{
 				std::lock_guard<std::mutex> l (gCallsMutex);
-				gLegacyCalls.erase (legacyId);
+				if (auto it = gLegacyCalls.find (legacyId); it != gLegacyCalls.end () && it->second == &ctx)
+					gLegacyCalls.erase (it);
 			}
 			throw;
 		}
@@ -469,9 +490,10 @@ public:
 		if (watcher.joinable ())
 			watcher.join ();
 		if (!legacyId.empty ())
-		{
+		{ // only our own entry: another call with the same id may have come since
 			std::lock_guard<std::mutex> l (gCallsMutex);
-			gLegacyCalls.erase (legacyId);
+			if (auto it = gLegacyCalls.find (legacyId); it != gLegacyCalls.end () && it->second == &ctx)
+				gLegacyCalls.erase (it);
 		}
 	}
 	/** the final answer: as the last SSE event, or as a plain JSON response */
@@ -648,9 +670,11 @@ static void streamEvents (int fd, const json& msg, bool sseOk)
 	bool gone = false;
 	while (serverRunning ())
 	{
-		if (Tools::paused ())
+		if (Tools::pausedFor (client))
 		{
-			note ("notifications/events/terminated", {{"error", {{"code", kForbidden}, {"message", "Forbidden"}, {"data", {{"reason", "the user paused Cubase MCP"}}}}}});
+			note ("notifications/events/terminated",
+			      {{"error", {{"code", kForbidden}, {"message", "Forbidden"},
+			                  {"data", {{"reason", Tools::paused () ? "the user paused Cubase MCP" : "the user paused Cubase MCP for this client"}}}}}});
 			break;
 		}
 		Events::wait (cursor, 1000, filter, [&] { return gone = gone || peerGone (fd); });
@@ -783,6 +807,10 @@ static void serveConnection (int fd)
 					sendResponse (fd, status, "application/json", r.dump (-1, ' ', false, json::error_handler_t::replace));
 			}
 		}
+		else if (msg.is_array () && (msg.empty () || asked == "2025-06-18" || asked == "2025-11-25"))
+			// an empty batch is one invalid request; 2025-06-18 removed batches
+			sendResponse (fd, 400, "application/json",
+			              rpcError (nullptr, -32600, msg.empty () ? "invalid request: empty batch" : "invalid request: protocol " + asked + " has no batches").dump ());
 		else if (msg.is_array ()) // JSON-RPC batch (protocol versions before 2025-06-18)
 		{
 			json out = json::array ();

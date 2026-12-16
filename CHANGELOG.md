@@ -134,6 +134,45 @@ The extension runs inside Cubase, so nothing a client sends may end or freeze Cu
 - `tests/robustness_test.py` sends malformed and hostile input to the test host (which, like Cubase, does not ignore
   SIGPIPE) and checks that it keeps answering.
 
+### Correctness
+A review of what the tools answer and do (not whether they hold up) found these, all fixed:
+- Musical time: tempo ramps are read from Cubase and followed (positions after a ramp were off by bars); a position
+  like "2.5" (beat 5 in 4/4) or "3.0" is refused instead of carried into the next bar; quantizing, quantize_audio,
+  timing analysis and groove transfer also snap to the next bar line in odd meters (7/8) and with grids that do not
+  divide the bar; the groove tools use note starts that are not rounded; `get_controllers` with only `controller`
+  returns that controller; a cycle marker's length in bars counts each bar in its own signature.
+- `write_notes` replace clears the range on every part of the track (it cleared one part and grew it over the next);
+  a part never grows over the next part, notes go into the part they start in, and a note (or controller) that would
+  start in no part at all is refused before anything changes. `edit_arrangement` computes copies and moves in beats
+  from exact positions: 16 duplicates no longer drift off the bar line, and parts moved into another tempo keep their
+  distance in bars; a part that keeps its length in beats is accepted as moved whole.
+- `revert_changes`: changes are taken back strictly newest first, each undo checked right before it runs (the
+  fingerprint, and that the revert itself added no undo steps); two changes of the same channel in one set are both
+  restored (the older was taken for a conflict); meters of plug-ins no longer make every parameter restore a
+  conflict; parameter names match without case, as when they were set, and a missing old value makes the recovery
+  partial instead of an empty restore; `import_audio`'s undo step is counted; how many steps Cubase really undid is
+  checked (and more than 50 are undone in chunks); `write_automation` puts automation read (R) back as it was; a
+  set reverted by deleting what it wrote no longer counts as undone for older sets.
+- Mixer: a level given as text must be a number or "-inf" (any text used to mean silence); a fader pulled to -inf
+  by hand is reported as such (it read as 0 dB).
+- Watcher: the baseline is taken right when a tool's change ends, so a user edit made just after it is never
+  absorbed; during a render the mixer baseline is dropped in both paths.
+- Clients: every stdio bridge is a client of its own (they shared one name, change set and access mode); legacy
+  cancellations are matched per client; a client set to `paused` gets no events; `observe` allows reading the
+  cursor, play and stop, dry runs and revert plans; only play, stop and record by a client make the next transport
+  event the client's.
+- Events: a cursor from an earlier run reads from the oldest event kept, as documented (`wait_for_event` with one
+  used to wait until its timeout); `since_your_last_call` lists the newest events, not the oldest, and only the
+  current selection; `wait_for_event` says when there are more.
+- JSON-RPC: an id of `null` is an invalid request, a notification is never answered, an empty batch is one invalid
+  request, and batches are refused for 2025-06-18 and later; the 2026-07-28 path checks `jsonrpc`.
+- Audio: clipping in 16-bit (and 8-bit) files is counted on the positive side too, and the note says only what is
+  true (samples at full scale, true peak above 0 dBTP, or both); `compare_tracks` judges main bands per octave and
+  keeps tracks with the same name apart; `render.finished` is sent for `compare_tracks` and `compare_reference`
+  too; an even timeline is labelled with project positions; a pause stops a render with "the user paused" instead
+  of "cancelled"; the spectrum window grows with the sample rate (96 and 192 kHz); `compare_reference` leaves out
+  bands that one file's Nyquist frequency cuts.
+
 ### Compatibility and diagnostics
 - `diagnostics`: per feature verified, untested or unavailable on the running Cubase build, with the reason and
   what to do; how the internals were found; tool call and failure counts. No project or track names, paths,

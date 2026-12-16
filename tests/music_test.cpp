@@ -175,6 +175,15 @@ int main ()
 		check ("a hit just before a bar line belongs to the next downbeat", slot == 0, std::to_string (slot));
 	}
 	{
+		// 7/8 (3.5 quarters a bar) with a quarter grid: the next bar line is nearer than the bar's last quarter
+		BarStart seven = [] (double b) { return std::floor (b / 3.5 + 1e-9) * 3.5; };
+		int slot = -1;
+		double p = gridPosition (3.45, 1.0, seven, &slot);
+		check ("7/8, quarter grid: 0.05 before the bar line snaps to it", std::fabs (p - 3.5) < 1e-9 && slot == 0, std::to_string (p));
+		p = gridPosition (2.9, 1.0, seven, &slot);
+		check ("7/8, quarter grid: near the bar's last quarter stays there", std::fabs (p - 3.0) < 1e-9 && slot == 3, std::to_string (p));
+	}
+	{
 		std::vector<Hit> few = {{0.02, 100}, {1.0, 100}};
 		auto g = extractGroove (few, 0.25, four);
 		check ("two hits are not a groove", g.confidence == 0 && !g.why.empty (), g.why);

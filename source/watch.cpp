@@ -96,6 +96,7 @@ static FUnknown* gWatched = nullptr; // project root we are a dependent of; we h
                                      // valid object (and its address unique) until the dependent is removed
 static json gBaseline;               // digest of the project as the clients left it
 static bool gClientChanged = false;  // a tool changed the project since the baseline
+static long long gClientChangedMs = 0; // when (the late notifications Cubase sends for it come within a second)
 static std::string gSelection;       // selection digest last reported
 static std::string gSelectionPending;
 static int gSelectionStable = 0;
@@ -226,7 +227,8 @@ static json mixerNow ()
 			continue;
 		auto r1 = [] (const json& v, double step) { return v.is_number () ? std::round (v.get<double> () / step) * step : 0.0; };
 		m[c["id"].get<std::string> ()] = {{"track", c.value ("track", "")},
-		                                  {"volume_db", r1 (c.value ("volume_db", json (0.0)), 0.1)},
+		                                  // silence is "-inf" (a string): kept as it is, so a fader pulled down is reported
+		                                  {"volume_db", c.contains ("volume_db") && c["volume_db"].is_string () ? c["volume_db"] : json (r1 (c.value ("volume_db", json (0.0)), 0.1))},
 		                                  {"pan", r1 (c.value ("pan", json (0.0)), 0.01)},
 		                                  {"mute", c.value ("mute", false)},
 		                                  {"solo", c.value ("solo", false)}};
@@ -348,7 +350,12 @@ static void checkMixer (bool rebase, bool immediate)
 				if (v[k].is_boolean ())
 					snprintf (b, sizeof (b), "%s %s", k, v[k].get<bool> () ? "on" : "off");
 				else if (std::string (k) == "volume_db")
-					snprintf (b, sizeof (b), "volume %.1f dB", v[k].get<double> ());
+				{
+					if (v[k].is_number ())
+						snprintf (b, sizeof (b), "volume %.1f dB", v[k].get<double> ());
+					else
+						snprintf (b, sizeof (b), "volume -inf dB");
+				}
 				else
 					snprintf (b, sizeof (b), "pan %.2f", v[k].get<double> ());
 				what += (what.empty () ? "" : ", ") + std::string (b);
@@ -672,8 +679,8 @@ static void step (long long now, long long& lastProject, long long& lastSelectio
 			lastProject = now;
 			checkProject ();
 		}
-		if (gClientChanged)
-		{ // the tool's change and the notifications Cubase sends for it afterwards
+		if (gClientChanged && now - gClientChangedMs < 1000)
+		{ // the notifications Cubase sends for the tool's change afterwards (the baseline was taken when it ended)
 			gClientChanged = false;
 			gDirty = false;
 			checkContent (true);
@@ -682,6 +689,8 @@ static void step (long long now, long long& lastProject, long long& lastSelectio
 			else
 				gMixer = nullptr; // taken fresh after the render
 		}
+		else if (gClientChanged)
+			gClientChanged = false; // later than that: an edit now is the user's, compared with that baseline
 		else if (gDirty && now - gLastUpdateMs >= 400 && !gProjectId.empty ())
 		{
 			gDirty = false;
@@ -720,6 +729,8 @@ void start ()
 			    checkContent (true);
 			    if (!Tools::rendering (1500))
 				    checkMixer (true, false);
+			    else
+				    gMixer = nullptr; // as the loop does: never compare with a baseline from before that change
 		    }
 		    else
 		    {
@@ -732,9 +743,19 @@ void start ()
 				    checkMixer (false, true);
 		    }
 	    },
-	    [] {
+	    [] { // the tool ended (still under the change lock): its result is the new baseline right away, so a user
+		     // edit made after it is never taken into the baseline unseen, however late the next pass comes
 		    std::lock_guard<std::mutex> l (gStateMutex);
+		    if (!gRunning)
+			    return;
+		    gDirty = false;
+		    checkContent (true);
+		    if (!Tools::rendering (1500))
+			    checkMixer (true, false);
+		    else
+			    gMixer = nullptr;
 		    gClientChanged = true;
+		    gClientChangedMs = steadyMs ();
 	    });
 	gLoopDone = false;
 	gThread = std::thread (loop);

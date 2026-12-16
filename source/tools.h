@@ -54,6 +54,8 @@ bool rendering (int graceMs);
 std::string transportClient (int withinMs);
 /** Whether the user paused Cubase MCP (access.json). */
 bool paused ();
+/** Whether this client may do nothing (the user paused Cubase MCP, or set this client to "paused"). */
+bool pausedFor (const std::string& client);
 
 /** Server instructions returned by initialize. */
 const char* instructions ();

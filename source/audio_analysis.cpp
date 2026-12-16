@@ -191,6 +191,8 @@ Buffer read (const std::string& path)
 	b.sampleRate = fm.rate;
 	b.channels.assign (fm.channels, std::vector<float> (frames));
 	const double intScale = 1.0 / std::ldexp (1.0, 8 * fm.bytes - 1);
+	if (fm.enc != Enc::Float) // the largest positive integer is one step below 1.0: 32767/32768 is full scale in 16 bit
+		b.clipLevel = 1.0 - 1.5 / std::ldexp (1.0, std::min (8 * fm.bytes, 24) - 1);
 	for (size_t i = 0; i < frames; ++i)
 	{
 		for (int c = 0; c < fm.channels; ++c)
@@ -371,7 +373,9 @@ const Band kBands[] = {{"sub", 20, 60},           {"bass", 60, 250},          {"
 /** Welch power spectrum averaged over channels; P[k] sums to the mean square of the signal. */
 std::vector<double> powerSpectrum (const Buffer& b, size_t& fftSize)
 {
-	size_t n = 4096;
+	size_t n = 4096; // about 85 ms at any rate: the bins stay narrow enough for the sub band at 96 and 192 kHz
+	while (n < 65536 && n < 0.085 * b.sampleRate)
+		n <<= 1;
 	while (n > 256 && n > b.frames ())
 		n >>= 1;
 	fftSize = n;
@@ -506,7 +510,7 @@ json analyze (const Buffer& b, const std::vector<Segment>& timeline)
 			double a = std::fabs (v);
 			peak = std::max (peak, a);
 			sumSq += (double)v * v;
-			if (a >= 0.99997) // within 1 LSB of 16-bit full scale
+			if (a >= b.clipLevel) // at full scale for this format (both signs)
 				++clipped;
 		}
 		tp = std::max (tp, truePeak (ch));
@@ -638,8 +642,12 @@ json analyze (const Buffer& b, const std::vector<Segment>& timeline)
 		notes.push_back ("The audio is silent (peak below -100 dBFS). Do the tracks in this range have instruments or audio, and are they unmuted?");
 	else
 	{
-		if (clipped > 0 || tp > 1.0)
+		if (clipped > 0 && tp > 1.0)
 			notes.push_back ("Clipping: " + std::to_string (clipped) + " samples at full scale, true peak above 0 dBTP.");
+		else if (clipped > 0)
+			notes.push_back ("Clipping: " + std::to_string (clipped) + " samples at full scale.");
+		else if (tp > 1.0)
+			notes.push_back ("True peak above 0 dBTP (inter-sample peaks): it clips after conversion or lossy encoding.");
 		else if (tp > std::pow (10.0, -1.0 / 20))
 			notes.push_back ("True peak above -1 dBTP: may clip after lossy encoding.");
 		if (nch == 2 && r["stereo"]["correlation"].is_number () && r["stereo"]["correlation"].get<double> () < 0)
@@ -855,6 +863,12 @@ json compareReference (const Buffer& mix, const json& m, const Buffer& ref, cons
 		std::string name = x["band"].get<std::string> ();
 		// bands far below the rest of both files say little (noise floor, an empty top octave)
 		if (!lvM.count (name) || !lvR.count (name) || (lvM[name] < topM - 50 && lvR[name] < topR - 50))
+			continue;
+		bool sameEdges = false; // a band cut at one file's Nyquist frequency is not the same band in the other
+		for (auto& y : r["spectrum"]["bands"])
+			if (y["band"] == name)
+				sameEdges = y["hz"] == x["hz"];
+		if (!sameEdges)
 			continue;
 		names.push_back (name);
 		raw.push_back (lvM[name] - lvR[name]);
