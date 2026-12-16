@@ -78,6 +78,14 @@ notarize() { # notarize one file (zip or pkg) and wait for the verdict; fails un
 }
 
 NOTARIZED=0
+if [ -z "${CODESIGN_IDENTITY:-}" ]; then
+    # ad-hoc, but as a whole bundle: whether the build sealed the bundle depends on the toolchain (on the GitHub
+    # runner only the linker signed the binary, and the bundle failed codesign --verify: "code has no resources
+    # but signature indicates they must be present")
+    codesign --force --sign - "$STAGE/zip/CubaseMCP.vst3"
+    codesign --force --sign - "$STAGE/zip/cubase-mcp-stdio"
+    codesign --verify --strict "$STAGE/zip/CubaseMCP.vst3"
+fi
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     echo "Signing with $CODESIGN_IDENTITY"
     codesign --force --timestamp --options runtime --sign "$CODESIGN_IDENTITY" "$STAGE/zip/cubase-mcp-stdio"
