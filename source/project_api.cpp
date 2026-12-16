@@ -3098,7 +3098,16 @@ double parseDb (const json& v)
 		throw std::runtime_error ("not a level in dB: " + v.dump (-1, ' ', false, json::error_handler_t::replace));
 	return v.get<double> ();
 }
-double round1 (double v) { return std::round (v * 10.0) / 10.0; }
+/** Reads for the recovery of a change (internal argument "_exact", not in the schemas): levels, pan and normalized
+    values come unrounded, so putting them back restores the very value, not the one rounded for display. */
+thread_local bool tExact = false;
+struct ExactScope
+{
+	bool old;
+	explicit ExactScope (const json& args) : old (tExact) { tExact = tExact || (args.is_object () && args.value ("_exact", false) == true); }
+	~ExactScope () { tExact = old; }
+};
+double round1 (double v) { return tExact ? v : std::round (v * 10.0) / 10.0; }
 
 json stripJson (Node& t, const Strip& st)
 {
@@ -3106,7 +3115,10 @@ json stripJson (Node& t, const Strip& st)
 	double db = gainToDb (vcall<float> (st.volume, MixSlot::GetGain));
 	j["volume_db"] = std::isfinite (db) ? json (round1 (db)) : json ("-inf");
 	if (st.pan)
-		j["pan"] = std::round ((vcall<float> (st.pan, MixSlot::GetNormalized) - 0.5) * 200.0);
+	{
+		double pan = (vcall<float> (st.pan, MixSlot::GetNormalized) - 0.5) * 200.0;
+		j["pan"] = tExact ? pan : std::round (pan);
+	}
 	if (st.mute)
 		j["mute"] = vcall<int32> (st.mute, MixSlot::GetValue) != 0;
 	if (st.solo)
@@ -3122,6 +3134,7 @@ json stripJson (Node& t, const Strip& st)
 json getMixer (const json& args)
 {
 	return run ([&] {
+		ExactScope exact (args);
 		Session s;
 		std::vector<Node*> sel;
 		if (args.contains ("track"))
@@ -3472,7 +3485,8 @@ std::vector<Param> paramsOf (void* ctl, int slot, const char* group = "inserts")
 json paramJson (const Param& p)
 {
 	json j = {{"index", p.index}, {"name", p.title}, {"value", valueString (p.value)},
-	          {"normalized", std::round (vcall<float> (p.value, MixSlot::GetNormalized) * 10000.0) / 10000.0}};
+	          {"normalized", tExact ? (double)vcall<float> (p.value, MixSlot::GetNormalized)
+	                                : std::round (vcall<float> (p.value, MixSlot::GetNormalized) * 10000.0) / 10000.0}};
 	if (!p.units.empty ())
 		j["units"] = p.units;
 	if (p.readOnly)
@@ -4052,6 +4066,7 @@ json setInsert (const json& args)
 json getPluginParams (const json& args)
 {
 	return run ([&] {
+		ExactScope exact (args);
 		Session s;
 		void* ctl = insertController (s, args);
 		int slot = slotArg (args);
@@ -4170,6 +4185,10 @@ json eqJson (void* ctl)
 			j["q"] = shownNumber (v);
 		if (void* v = eqValue (ctl, b, "inv"))
 			j["inverted"] = switchedOn (v);
+		if (tExact) // the shown numbers are rounded: the recovery puts the normalized values back
+			for (const char* what : {"freq", "gain", "q"})
+				if (void* v = eqValue (ctl, b, what))
+					j["_normalized"][what] = vcall<float> (v, MixSlot::GetNormalized);
 		bands.push_back (j);
 	}
 	json eq = {{"bands", bands}};
@@ -4249,6 +4268,7 @@ int stripSlotOf (void* ctl, const std::string& want, std::vector<MenuEntry>& cho
 json getChannelStrip (const json& args)
 {
 	return run ([&] {
+		ExactScope exact (args);
 		Session s;
 		Node* t = nullptr;
 		void* ctl = insertController (s, args, &t);
@@ -4334,6 +4354,11 @@ json setChannelEq (const json& args)
 				todo.push_back ({need ("inv"), c["inverted"].get<bool> () ? 1.0f : 0.0f});
 			if (c.contains ("on"))
 				todo.push_back ({need ("on"), c["on"].get<bool> () ? 1.0f : 0.0f});
+			// internal (recovery): the exact values read before the change, after the rounded numbers above
+			if (c.contains ("_normalized") && c["_normalized"].is_object ())
+				for (auto& [what, n] : c["_normalized"].items ())
+					if ((what == "freq" || what == "gain" || what == "q") && n.is_number () && n.get<double> () >= 0 && n.get<double> () <= 1)
+						todo.push_back ({need (what.c_str ()), n.get<float> ()});
 		}
 		for (auto& x : todo)
 			editValue (x.v, MixSlot::SetNormalized, x.normalized);
@@ -4553,6 +4578,7 @@ json channelState ()
 json getSends (const json& args)
 {
 	return run ([&] {
+		ExactScope exact (args);
 		Session s;
 		Node* t = nullptr;
 		void* ctl = insertController (s, args, &t);

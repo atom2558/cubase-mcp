@@ -387,6 +387,21 @@ nor connects playback. The R button is the channel value `readEnable` (IControll
 protocol makes written curves audible. write_automation adds an anchor point at 0 with the current channel value when
 it writes the first points of an empty lane after the start (otherwise Cubase plays the first value from 0).
 
+### Undo history and hand edits — verified
+The project's undo manager is `*(*(project + 0x178) + 0xd0)` (`0x1008c7fd4`), the `IUndoManager<GAction>` subobject
+(+16) of `GUndoManager`; its slot 4 (`0x102beeffc`) takes a new action and forwards to the primary vtable slot 27
+(`0x102beb29c`). cubase-mcp does not read the stack itself: whether the user edited since a change set comes from the
+watcher, which counts every change notification of the project root (`IUpdateHandler`, see events.md) that arrives
+while no tool changes the project. Cubase sends one for every step in the undo history, including an undo or redo
+from the Edit menu, so an edit that leaves the content as it was (moved and moved back) still counts. Notifications
+within a second after a tool's change are that tool's. `revert_changes` undoes only if the count is the same as
+after the set's last change and the content fingerprint matches; otherwise it deletes what the set wrote. Checked
+live: a change set, then Undo and Redo from Cubase's Edit menu: the plan switches from "undo (2 steps)" to "delete
+the notes it wrote".
+
+Exact restores: the recovery reads mixer, send, EQ and plug-in values unrounded (internal `_exact`, not in the
+schemas; EQ bands carry `_normalized` freq/gain/q, applied after the shown numbers), so a restore sets the very value.
+
 ### Group channels — verified
 `IProject::createTrack("group")` + IProjectEdit insert gives a group track whose channel the audio engine never
 processes (sends and outputs into it are silent; its track memory lacks the channel configuration the Add Track

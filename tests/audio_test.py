@@ -47,7 +47,7 @@ def sine(freq, dbfs, seconds, rate=48000, phase=0.0):
     return [a * math.sin(2 * math.pi * freq * i / rate + phase) for i in range(int(seconds * rate))]
 
 
-def write(name, chans, rate=48000, kind="pcm24"):
+def write(name, chans, rate=48000, kind="pcm24", mask=3):
     """kind: pcm16, pcm24, float32, ext24 (WAVE_FORMAT_EXTENSIBLE), aiff16, sowt16"""
     path = os.path.join(DIR, name)
     n, nch = len(chans[0]), len(chans)
@@ -76,7 +76,7 @@ def write(name, chans, rate=48000, kind="pcm24"):
         frames = bytes(out)
     block = nch * bits // 8
     if kind == "ext24":
-        fmt = struct.pack("<HHIIHHHHI", 0xFFFE, nch, rate, rate * block, block, bits, 22, bits, 3) + struct.pack("<H", 1) + b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+        fmt = struct.pack("<HHIIHHHHI", 0xFFFE, nch, rate, rate * block, block, bits, 22, bits, mask) + struct.pack("<H", 1) + b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
     else:
         fmt = struct.pack("<HHIIHH", tag, nch, rate, rate * block, block, bits)
     body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(frames)) + frames
@@ -139,6 +139,19 @@ check_true("16 bit: positive clipping counted", r["level"]["clipped_samples"] > 
            json.dumps(r["level"]))
 r = analyze(file=write("full16.wav", [[0.9999, -0.5] * 100, [0.0] * 200], kind="pcm16"))
 check_true("16 bit: a sample below full scale is no clipping", r["level"]["clipped_samples"] == 0, json.dumps(r["level"]))
+
+# 6b. surround weights by the channel mask (BS.1770-4): one channel at -23 dBFS reads -26 LUFS at weight 1.0 and
+# 1.5 dB more at 1.41; LFE is not measured
+def one_channel(name, nch, idx, mask):
+    t = sine(1000, -23, 5)
+    return analyze(file=write(name, [t if c == idx else [0.0] * len(t) for c in range(nch)], kind="ext24", mask=mask))["loudness"]["integrated_lufs"]
+check("7.1 side left (weight 1.41)", one_channel("71-sl.wav", 8, 6, 0x63F), -24.5, 0.15)
+check("7.1 back left (weight 1.0)", one_channel("71-bl.wav", 8, 4, 0x63F), -26.0, 0.15)
+check("5.1 written with back channels: back left is the surround", one_channel("51-bl.wav", 6, 4, 0x3F), -24.5, 0.15)
+check("5.1 with side channels: side right", one_channel("51-sr.wav", 6, 5, 0x60F), -24.5, 0.15)
+check("quad (FL FR BL BR): back left is the surround", one_channel("quad-bl.wav", 4, 2, 0x33), -24.5, 0.15)
+check_true("5.1: LFE is not measured", one_channel("51-lfe.wav", 6, 3, 0x3F) is None)
+check("7.1 front centre", one_channel("71-c.wav", 8, 2, 0x63F), -26.0, 0.15)
 
 # 7. spectrum: a 100 Hz sine lands in 'bass' at its RMS level
 s = sine(100, -12, 4)

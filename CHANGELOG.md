@@ -154,7 +154,11 @@ A review of what the tools answer and do (not whether they hold up) found these,
   conflict; parameter names match without case, as when they were set, and a missing old value makes the recovery
   partial instead of an empty restore; `import_audio`'s undo step is counted; how many steps Cubase really undid is
   checked (and more than 50 are undone in chunks); `write_automation` puts automation read (R) back as it was; a
-  set reverted by deleting what it wrote no longer counts as undone for older sets.
+  set reverted by deleting what it wrote no longer counts as undone for older sets. A hand edit since the set
+  (also one that left the content as it was: a note moved and moved back, an undo and a redo in Cubase) is
+  recognized from Cubase's change notifications, so the revert no longer undoes it instead of the set's steps;
+  mixer, send, EQ and plug-in parameter restores put back the exact value (they were rounded to 0.1 dB, one pan
+  step, the EQ's shown digits and 0.0001 normalized).
 - Mixer: a level given as text must be a number or "-inf" (any text used to mean silence); a fader pulled to -inf
   by hand is reported as such (it read as 0 dB).
 - Watcher: the baseline is taken right when a tool's change ends, so a user edit made just after it is never
@@ -168,7 +172,9 @@ A review of what the tools answer and do (not whether they hold up) found these,
   current selection; `wait_for_event` says when there are more.
 - JSON-RPC: an id of `null` is an invalid request, a notification is never answered, an empty batch is one invalid
   request, and batches are refused for 2025-06-18 and later; the 2026-07-28 path checks `jsonrpc`.
-- Audio: clipping in 16-bit (and 8-bit) files is counted on the positive side too, and the note says only what is
+- Audio: surround files are weighted by their channel mask (WAVE_FORMAT_EXTENSIBLE) as BS.1770-4 asks: LFE left
+  out, side channels (or back channels of a 5.1 or quad without sides) at 1.41, the back channels of 7.1 at 1.0;
+  a slice keeps its file's clip level; clipping in 16-bit (and 8-bit) files is counted on the positive side too, and the note says only what is
   true (samples at full scale, true peak above 0 dBTP, or both); `compare_tracks` judges main bands per octave and
   keeps tracks with the same name apart; `render.finished` is sent for `compare_tracks` and `compare_reference`
   too; an even timeline is labelled with project positions; a pause stops a render with "the user paused" instead

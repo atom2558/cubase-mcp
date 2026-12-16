@@ -15,6 +15,7 @@ struct Buffer
 	double sampleRate = 0;
 	std::vector<std::vector<float>> channels; // [channel][frame], full scale = 1.0
 	double clipLevel = 0.99997;              // a sample at or above this is at full scale (by the file's format)
+	uint32_t channelMask = 0;                // WAVE_FORMAT_EXTENSIBLE speaker bits in channel order (0: not given)
 	size_t frames () const { return channels.empty () ? 0 : channels[0].size (); }
 	double seconds () const { return sampleRate > 0 ? frames () / sampleRate : 0; }
 };

@@ -409,10 +409,32 @@ def main():
         m1 = tool("get_mixer", {"track": A})["channels"][0]
         report(abs(m1["volume_db"] - m0["volume_db"]) < 0.01 and abs(m1["pan"] - m0["pan"]) < 0.01, "recovery: set_mixer restore", f"{m0} -> {m1}")
         expect_lufs("recovery: level back after the mixer restore", -20)
+        # values between the shown steps come back exactly, not rounded to 0.1 dB / 1 pan step
+        tool("set_mixer", {"track": A, "volume_db": -3.37, "pan": 12.5})
+        r = tool("set_mixer", {"track": A, "volume_db": -9, "pan": 40})
+        ra = r["recovery"]["restore"][0]["arguments"]
+        report(abs(ra["volume_db"] + 3.37) < 1e-4 and abs(ra["pan"] - 12.5) < 0.01, "recovery: set_mixer restores the exact value",
+               json.dumps(ra))
+        restore(r)
+        r = tool("set_mixer", {"track": A, "volume_db": m0["volume_db"], "pan": m0["pan"]})
+        ra = r["recovery"]["restore"][0]["arguments"]
+        report(abs(ra["volume_db"] + 3.37) < 1e-4 and abs(ra["pan"] - 12.5) < 0.01, "recovery: after the restore the exact value is there",
+               json.dumps(ra))
+        tool("set_mixer", {"track": A, "volume_db": m0["volume_db"], "pan": m0["pan"]})
 
         e0 = tool("get_channel_strip", {"track": A, "params": False})["eq"]
         restore(tool("set_channel_eq", {"track": A, "bands": [{"band": 2, "on": True, "freq_hz": 1000, "gain_db": -12}]}))
         report(tool("get_channel_strip", {"track": A, "params": False})["eq"] == e0, "recovery: set_channel_eq restore")
+        # a gain between the shown steps: the restore puts back the normalized value Cubase had
+        tool("set_channel_eq", {"track": A, "bands": [{"band": 3, "gain_db": -3.337, "freq_hz": 1234.5}]})
+        g1 = tool("set_channel_eq", {"track": A, "bands": [{"band": 3, "gain_db": -12, "freq_hz": 500}]})
+        restore(g1)
+        g2 = tool("set_channel_eq", {"track": A, "bands": [{"band": 3, "gain_db": -12, "freq_hz": 500}]})
+        n1 = g1["recovery"]["restore"][0]["arguments"]["bands"][0].get("_normalized")
+        n2 = g2["recovery"]["restore"][0]["arguments"]["bands"][0].get("_normalized")
+        report(n1 and n1 == n2, "recovery: set_channel_eq restores the exact gain and frequency", f"{n1} / {n2}")
+        restore(g2)
+        tool("set_channel_eq", {"track": A, "bands": [{"band": 3, "gain_db": e0["bands"][2]["gain_db"], "freq_hz": e0["bands"][2]["freq_hz"]}]})
 
         r = tool("set_insert", {"track": A, "slot": 1, "plugin": "DJ-Eq"})
         report(r["recovery"]["kind"] == "restore", "recovery: an insert into an empty slot can be removed", json.dumps(r["recovery"]))

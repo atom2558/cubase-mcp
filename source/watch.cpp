@@ -95,6 +95,7 @@ static int gProjectTracks = 0;
 static FUnknown* gWatched = nullptr; // project root we are a dependent of; we hold a reference on it, so it stays a
                                      // valid object (and its address unique) until the dependent is removed
 static json gBaseline;               // digest of the project as the clients left it
+static unsigned long long gHandEdits = 0; // change notifications taken as the user's (under gStateMutex)
 static bool gClientChanged = false;  // a tool changed the project since the baseline
 static long long gClientChangedMs = 0; // when (the late notifications Cubase sends for it come within a second)
 static std::string gSelection;       // selection digest last reported
@@ -144,6 +145,8 @@ static std::string label (const std::string& name) { return name.empty () ? "the
 /** Compare the project with the baseline; an edit nobody's tool made is the user's. Caller holds gStateMutex. */
 static void checkContent (bool clientsChange)
 {
+	if (!clientsChange)
+		++gHandEdits; // a notification nobody's tool caused: counted even if the content is as before
 	json now;
 	try
 	{
@@ -709,6 +712,13 @@ static void step (long long now, long long& lastProject, long long& lastSelectio
 			nextMixer = now + (!gMixerPending.is_null () || Events::interested () ? 1000 : 5000);
 		}
 	}
+}
+
+unsigned long long handEdits (bool withPending)
+{
+	std::lock_guard<std::mutex> l (gStateMutex);
+	bool pending = withPending && gDirty && !gProjectId.empty () && !(gClientChanged && steadyMs () - gClientChangedMs < 1000);
+	return gHandEdits + (pending ? 1 : 0);
 }
 
 static int gRefs = 0; // plug-in instances (start and stop run on the main thread)

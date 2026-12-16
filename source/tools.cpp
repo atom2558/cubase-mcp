@@ -11,6 +11,7 @@
 #include "macui.h"
 #include "project_api.h"
 #include "version.h"
+#include "watch.h"
 
 #include <fstream>
 #include <sys/stat.h>
@@ -3160,7 +3161,7 @@ static const std::map<std::string, Recovery>& recoveries ()
 {
 	static const std::map<std::string, Recovery> m = {
 	    {"set_mixer",
-	     {[] (const json& a) { return P::getMixer ({{"track", a["track"]}})["channels"].at (0); },
+	     {[] (const json& a) { return P::getMixer ({{"track", a["track"]}, {"_exact", true}})["channels"].at (0); },
 	      [] (const json& a, const json& b, const json&, json& rec) {
 		      json r = {{"track", b["id"]}};
 		      for (const char* f : {"volume_db", "pan", "mute", "solo", "output"})
@@ -3169,7 +3170,7 @@ static const std::map<std::string, Recovery>& recoveries ()
 		      addRestore (rec, restoreCall ("set_mixer", r));
 	      }}},
 	    {"set_send",
-	     {[] (const json& a) { return P::getSends ({{"track", a["track"]}}); },
+	     {[] (const json& a) { return P::getSends ({{"track", a["track"]}, {"_exact", true}}); },
 	      [] (const json& a, const json& b, const json&, json& rec) {
 		      auto old = findIn (b.value ("sends", json ()), "slot", a["slot"]);
 		      json r = {{"track", a["track"]}, {"slot", a["slot"]}};
@@ -3181,7 +3182,7 @@ static const std::map<std::string, Recovery>& recoveries ()
 		      addRestore (rec, restoreCall ("set_send", r));
 	      }}},
 	    {"set_channel_eq",
-	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", false}})["eq"]; },
+	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", false}, {"_exact", true}})["eq"]; },
 	      [] (const json& a, const json& b, const json&, json& rec) {
 		      json r = {{"track", a["track"]}};
 		      if (a.contains ("bands"))
@@ -3197,13 +3198,13 @@ static const std::map<std::string, Recovery>& recoveries ()
 		      addRestore (rec, restoreCall ("set_channel_eq", r));
 	      }}},
 	    {"set_plugin_params",
-	     {[] (const json& a) { return P::getPluginParams ({{"track", a["track"]}, {"slot", a["slot"]}}); },
+	     {[] (const json& a) { return P::getPluginParams ({{"track", a["track"]}, {"slot", a["slot"]}, {"_exact", true}}); },
 	      [] (const json& a, const json& b, const json&, json& rec) {
 		      json old = oldParams (b.value ("params", json ()), a["params"], rec);
 		      addRestore (rec, restoreCall ("set_plugin_params", {{"track", a["track"]}, {"slot", a["slot"]}, {"params", old}}));
 	      }}},
 	    {"set_channel_strip",
-	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", true}}); },
+	     {[] (const json& a) { return P::getChannelStrip ({{"track", a["track"]}, {"params", true}, {"_exact", true}}); },
 	      [] (const json& a, const json& b, const json& out, json& rec) {
 		      if (!out.contains ("module")) // bypass of all modules
 		      {
@@ -3463,6 +3464,7 @@ struct ChangeRecord
 	std::string error;
 	int undo = 0;
 	std::string fpAfter;          // project content fingerprint after the call
+	unsigned long long handEdits = 0; // Watch::handEdits after the call: a later hand edit makes undo unsafe
 };
 
 struct ChangeSet
@@ -3595,6 +3597,7 @@ static void recordChange (const Tool& t, const json& a, const Result& res, int u
 		r.project = P::projectId ();
 		auto tm = timeMap ();
 		r.fpAfter = P::fingerprint (tm);
+		r.handEdits = Watch::handEdits (false);
 		if (r.ok && t.name == "write_notes" && res.structured.contains ("note_ids"))
 		{ // what was written, so a revert finds the notes after Cubase gave them new ids (undo/redo recreates them)
 			std::set<std::string> ids;
@@ -3832,13 +3835,17 @@ static json revertChanges (const json& a)
 	}
 	int undoSteps = 0;
 	std::string fpEnd;
+	unsigned long long handEditsEnd = 0;
 	for (auto& r : recs)
 		if (!r.reverted)
 		{
 			undoSteps += r.undo;
 			if (!r.fpAfter.empty ())
-				fpEnd = r.fpAfter;
+				fpEnd = r.fpAfter, handEditsEnd = r.handEdits;
 		}
+	// an edit by hand since then is on top of the undo history even when it left the content as it was (moved and
+	// moved back, an undo and a redo in Cubase): undoing would take it back instead of this set's steps
+	const bool handEdited = Watch::handEdits (true) > handEditsEnd;
 	// restores newer than the last undo-kind change can explain a different fingerprint (a fixed tempo moves parts
 	// in seconds); they run first, and every undo is checked again right before it runs
 	bool restoreNewer = false;
@@ -3853,7 +3860,7 @@ static json revertChanges (const json& a)
 					restoreNewer = true;
 			}
 	}
-	const bool historyClean = !laterUndo && !fpEnd.empty () && (fpEnd == fpNow || restoreNewer);
+	const bool historyClean = !laterUndo && !handEdited && !fpEnd.empty () && (fpEnd == fpNow || restoreNewer);
 	std::string whyNotUndo = laterUndo ? "later changes by cubase-mcp (" + laterSet + ") put undo steps on top of this set's"
 	                                   : "the project changed since this change set (a hand edit or another program): Cubase's "
 	                                     "undo history ends with those edits, and undoing would take them back";

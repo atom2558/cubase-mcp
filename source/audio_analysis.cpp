@@ -31,6 +31,7 @@ struct Format
 	double rate = 0;
 	Enc enc = Enc::Int;
 	bool bigEndian = false;
+	uint32_t mask = 0; // dwChannelMask of WAVE_FORMAT_EXTENSIBLE
 	uint64_t dataOffset = 0, dataSize = 0;
 	bool haveFmt = false, haveData = false;
 };
@@ -94,7 +95,10 @@ Format parseHeader (FILE* f, const std::string& path)
 			int blockAlign = le16 (b + 12);
 			bits = le16 (b + 14);
 			if (tag == 0xFFFE && size >= 26)
-				tag = le16 (b + 24); // WAVE_FORMAT_EXTENSIBLE: sub format GUID starts with the format tag
+			{
+				fm.mask = le32 (b + 20); // dwChannelMask after cbSize and wValidBitsPerSample
+				tag = le16 (b + 24);     // WAVE_FORMAT_EXTENSIBLE: sub format GUID starts with the format tag
+			}
 			if (fm.channels <= 0)
 				break;
 			fm.bytes = blockAlign / fm.channels;
@@ -190,6 +194,9 @@ Buffer read (const std::string& path)
 	Buffer b;
 	b.sampleRate = fm.rate;
 	b.channels.assign (fm.channels, std::vector<float> (frames));
+	// a mask names one speaker per channel (lowest bit first); one with too few bits says nothing usable
+	if (fm.mask && __builtin_popcount (fm.mask) >= fm.channels)
+		b.channelMask = fm.mask;
 	const double intScale = 1.0 / std::ldexp (1.0, 8 * fm.bytes - 1);
 	if (fm.enc != Enc::Float) // the largest positive integer is one step below 1.0: 32767/32768 is full scale in 16 bit
 		b.clipLevel = 1.0 - 1.5 / std::ldexp (1.0, std::min (8 * fm.bytes, 24) - 1);
@@ -278,9 +285,38 @@ std::pair<Biquad, Biquad> kWeighting (double rate)
 	return {pre, rlb};
 }
 
-/** BS.1770 channel weights: 1.0, LFE (4th of 6) ignored, surrounds 1.41 */
-double channelWeight (size_t c, size_t n)
+/** The speaker bit (SPEAKER_* of WAVE_FORMAT_EXTENSIBLE) of channel c, 0 if the file names none. */
+uint32_t speakerOf (uint32_t mask, size_t c)
 {
+	for (uint32_t bit = 1; mask && bit; bit <<= 1)
+		if (mask & bit)
+		{
+			if (c == 0)
+				return bit;
+			--c;
+		}
+	return 0;
+}
+
+/** BS.1770-4 channel weights: LFE ignored, surround channels (60..120 degrees off centre) 1.41, the rest 1.0.
+    With a channel mask by speaker: side left/right are the surrounds, back left/right only when the file has no
+    side channels (5.1 written as FL FR FC LFE BL BR); back channels of 7.1 (135..150 degrees), back centre and
+    height channels count 1.0. Without a mask: 5 or 6 channels in the usual order L R C (LFE) Ls Rs. */
+double channelWeight (const Buffer& b, size_t c)
+{
+	const size_t n = b.channels.size ();
+	if (b.channelMask)
+	{
+		constexpr uint32_t LFE = 0x8, BL = 0x10, BR = 0x20, SL = 0x200, SR = 0x400; // SPEAKER_*
+		uint32_t sp = speakerOf (b.channelMask, c);
+		if (sp == LFE)
+			return 0.0;
+		if (sp == SL || sp == SR)
+			return 1.41;
+		if ((sp == BL || sp == BR) && !(b.channelMask & (SL | SR)))
+			return 1.41;
+		return 1.0;
+	}
 	if (n == 6 || n == 5)
 	{
 		if (n == 6 && c == 3)
@@ -442,9 +478,12 @@ Energies kEnergies (const Buffer& b, const std::vector<Segment>& segs)
 		size_t z = (size_t)std::max (0.0, std::floor (s.to * b.sampleRate));
 		range.push_back ({std::min (a, n), std::min (z, n)});
 	}
+	size_t firstCounted = 0; // segment lengths in frames are counted on the first channel that is measured
+	while (firstCounted + 1 < b.channels.size () && channelWeight (b, firstCounted) == 0)
+		++firstCounted;
 	for (size_t c = 0; c < b.channels.size (); ++c)
 	{
-		double G = channelWeight (c, b.channels.size ());
+		double G = channelWeight (b, c);
 		if (G == 0)
 			continue;
 		auto [pre, rlb] = kWeighting (b.sampleRate);
@@ -465,7 +504,7 @@ Energies kEnergies (const Buffer& b, const std::vector<Segment>& segs)
 				{
 					e.seg[k] += en;
 					e.segPeak[k] = std::max (e.segPeak[k], (double)std::fabs (x[i]));
-					if (c == 0 || channelWeight (0, b.channels.size ()) == 0)
+					if (c == firstCounted)
 						e.segLen[k]++;
 				}
 		}
@@ -811,6 +850,8 @@ Buffer slice (const Buffer& b, double from, double to)
 {
 	Buffer out;
 	out.sampleRate = b.sampleRate;
+	out.clipLevel = b.clipLevel;
+	out.channelMask = b.channelMask;
 	size_t n = b.frames ();
 	size_t a = (size_t)std::clamp (from * b.sampleRate, 0.0, (double)n);
 	size_t e = (size_t)std::clamp (to * b.sampleRate, (double)a, (double)n);
