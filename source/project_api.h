@@ -125,7 +125,11 @@ std::string projectId ();                 // the open project (changes when anot
 std::string fingerprint (const TimeMap& tm); // content hash: tracks, parts, notes, markers, tempo, signatures
 nlohmann::json digest (const TimeMap& tm);   // per-track hashes, markers, tempo: what changed between two digests
 /** The active project's object identity (the key Cubase's update handler uses), or nullptr without a project. */
-Steinberg::FUnknown* projectIdentity (std::string* id);
+/** the active project's root object (nullptr: none) and its id; with retain the caller gets a reference (release
+ *  it with releaseIdentity), so the object, and its address, stay valid after the project is closed */
+Steinberg::FUnknown* projectIdentity (std::string* id, bool retain = false);
+/** drops a reference taken with projectIdentity (retain) on the main thread; returns the remaining count */
+uint32_t releaseIdentity (Steinberg::FUnknown* ident);
 
 /** Whether Cubase's transport runs (playing or recording): 1 or 0; -1 when it cannot be read on this build. */
 int transportRunning ();

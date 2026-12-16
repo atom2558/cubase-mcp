@@ -223,7 +223,7 @@ Cubase internals and the reverse-engineering tools: [docs/internals.md](docs/int
 - **What works with my Cubase build?** Ask the assistant for `diagnostics`: every feature is verified, untested or
   unavailable on the running build, with the reason ([docs/compatibility.md](docs/compatibility.md)). Attach that
   report to issues; it contains no project names, paths or musical content.
-- **Log:** `~/Library/Logs/CubaseMCP.log` (requests, tool calls, errors).
+- **Log:** `~/Library/Logs/CubaseMCP.log` (requests, tool calls, errors; at 10 MB it moves to `CubaseMCP.log.1`).
 - **`not connected` / host not available:** the extension is not active in Cubase.
 - **Connection refused:** Cubase is not running, the extension is not loaded, or another process uses port 7720
   (see the log).

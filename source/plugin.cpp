@@ -80,7 +80,9 @@ public:
 			mcpServerRelease ();
 			Watch::stop ();
 			if (--sInstances == 0)
-			{ // the last instance: nothing may use the host after this
+			{ // the last instance: nothing may use the host after this, and nothing may point into this code
+				Introspect::forgetWatches ();
+				Introspect::forgetHandles ();
 				Introspect::unregisterRoot ("host");
 				HostBridge::instance ().setHost (nullptr);
 			}

@@ -18,6 +18,7 @@
 #include <functional>
 #include <cstring>
 #include <map>
+#include <set>
 #include <mutex>
 #include <vector>
 #include <deque>
@@ -36,7 +37,11 @@ namespace CubaseMcp::Introspect {
 //------------------------------------------------------------------------
 static std::mutex gMutex;
 static std::map<std::string, FUnknown*> gObjects;
+static std::set<std::string> gOwned; // "#N" handles that hold a reference (released when forgotten)
 static int gNext = 1;
+static constexpr size_t kMaxHandles = 1000;
+
+static bool numbered (const std::string& h) { return !h.empty () && h[0] == '#'; }
 
 void registerRoot (const std::string& name, FUnknown* obj)
 {
@@ -68,17 +73,62 @@ FUnknown* lookup (const std::string& handle)
 	return it == gObjects.end () ? nullptr : it->second;
 }
 
-std::string store (FUnknown* obj, bool addRef)
+std::string store (FUnknown* obj, Ref how)
 {
 	std::lock_guard<std::mutex> l (gMutex);
 	for (auto& kv : gObjects)
 		if (kv.second == obj)
+		{
+			if (how == Ref::Adopt && obj)
+			{
+				if (numbered (kv.first) && !gOwned.count (kv.first))
+					gOwned.insert (kv.first); // a borrowed handle now holds the caller's reference
+				else
+					obj->release (); // already held: the caller's reference is not needed
+			}
 			return kv.first;
-	if (addRef && obj)
+		}
+	if (how == Ref::AddRef && obj)
 		obj->addRef ();
+	// bounded: the oldest numbered handles go first
+	size_t n = 0;
+	for (auto& kv : gObjects)
+		n += numbered (kv.first);
+	while (n >= kMaxHandles)
+	{
+		auto oldest = gObjects.end ();
+		long best = 0;
+		for (auto it = gObjects.begin (); it != gObjects.end (); ++it)
+			if (numbered (it->first))
+			{
+				long k = atol (it->first.c_str () + 1);
+				if (oldest == gObjects.end () || k < best)
+					oldest = it, best = k;
+			}
+		if (gOwned.erase (oldest->first) && oldest->second)
+			oldest->second->release ();
+		gObjects.erase (oldest);
+		--n;
+	}
 	std::string h = "#" + std::to_string (gNext++);
 	gObjects[h] = obj;
+	if (how != Ref::Borrow && obj)
+		gOwned.insert (h);
 	return h;
+}
+
+void forgetHandles ()
+{
+	std::lock_guard<std::mutex> l (gMutex);
+	for (auto it = gObjects.begin (); it != gObjects.end ();)
+		if (numbered (it->first))
+		{
+			if (gOwned.erase (it->first) && it->second)
+				it->second->release ();
+			it = gObjects.erase (it);
+		}
+		else
+			++it;
 }
 
 //------------------------------------------------------------------------
@@ -309,11 +359,13 @@ struct Job
 	std::function<void ()> fn;
 };
 static void runJob (void* p) { static_cast<Job*> (p)->fn (); }
-static void mainSync (std::function<void ()> fn)
+/** on the main thread, unguarded: only for the guard itself */
+static void mainSyncRaw (std::function<void ()> fn)
 {
 	Job j {std::move (fn)};
 	onMain (runJob, &j);
 }
+static void mainSync (const std::function<void ()>& fn);
 
 static bool parseTUID (const std::string& s, TUID out)
 {
@@ -360,7 +412,7 @@ json queryInterfaces (const std::string& handle, const json& iids)
 			if (res == kResultOk && out)
 			{
 				auto u = static_cast<FUnknown*> (out);
-				std::string h = store (u, false); // keeps the reference from queryInterface
+				std::string h = store (u, Ref::Adopt); // keeps the reference from queryInterface
 				json d = describePtr (u);
 				r.push_back ({{"iid", s},
 				              {"handle", h},
@@ -411,7 +463,7 @@ json adopt (const std::string& address)
 			r = json {{"error", "no object with a vtable at this address"}};
 			return;
 		}
-		std::string h = store (p, false);
+		std::string h = store (p, Ref::Borrow);
 		r = describePtr (p);
 		r["handle"] = h;
 	});
@@ -633,7 +685,7 @@ json call (const std::string& handle, int slot, const json& args, const std::str
 				Dl_info i2 {};
 				if (safeLoad (o, v) && v && dladdr (v, &i2))
 				{
-					r["handle"] = store (o, false);
+					r["handle"] = store (o, Ref::Borrow);
 					r["object"] = describePtr (o);
 				}
 			}
@@ -711,7 +763,7 @@ void* subobject (const void* iface, const std::string& baseName)
 bool runGuarded (const std::function<void ()>& fn, std::string& error)
 {
 	bool ok = true;
-	mainSync ([&] {
+	mainSyncRaw ([&] {
 		std::optional<GuardScope> guard (std::in_place);
 		int sig = sigsetjmp (gJmp, 1);
 		if (sig == 0)
@@ -741,6 +793,14 @@ bool runGuarded (const std::function<void ()>& fn, std::string& error)
 		}
 	});
 	return ok;
+}
+
+/** every debug probe runs guarded: a fault or an exception becomes an error of the call, not the end of Cubase */
+static void mainSync (const std::function<void ()>& fn)
+{
+	std::string error;
+	if (!runGuarded (fn, error))
+		throw std::runtime_error (error);
 }
 
 //------------------------------------------------------------------------
@@ -780,7 +840,7 @@ json create (const std::string& cid)
 			return;
 		}
 		r = describePtr (o);
-		r["handle"] = store (o, false); // keeps the reference createInstance returned
+		r["handle"] = store (o, Ref::Adopt); // keeps the reference createInstance returned
 	});
 	return r;
 }
@@ -793,7 +853,13 @@ json project ()
 	json r;
 	mainSync ([&] {
 		auto i = lookup (info["handle"]);
-		void** vt = *(void***)i;
+		void** vt = nullptr;
+		if (!i || !safeLoad (i, vt) || !vt)
+		{
+			r = json {{"error", "IProjectInformation not available"}};
+			return;
+		}
+		// slot 5 of the SDK-declared IProjectInformation interface (a public interface layout, not an internal vtable)
 		auto active = ((FUnknown * (*)(void*)) vt[5]) (i);
 		if (!active)
 		{
@@ -803,7 +869,7 @@ json project ()
 		FUnknown* po = nullptr;
 		if (active->queryInterface (kProjectObject2IID, (void**)&po) == kResultOk && po)
 			po->release (); // owned by the project
-		r = {{"info", info["handle"]}, {"project", store (active, false)}, {"project_object", po ? json (store (po, false)) : json (nullptr)}};
+		r = {{"info", info["handle"]}, {"project", store (active, Ref::Borrow)}, {"project_object", po ? json (store (po, Ref::Borrow)) : json (nullptr)}};
 	});
 	return r;
 }
@@ -820,7 +886,10 @@ json children (const std::string& handle, int limit)
 			return;
 		}
 		po->release ();
-		void** vt = *(void***)po;
+		void** vt = nullptr;
+		if (!safeLoad (po, vt) || !vt)
+			return;
+		// slots of the declared IProjectObject / IProjectIterator interfaces
 		auto it = ((FUnknown * (*)(void*)) vt[28]) (po); // getChildren -> IProjectIterator
 		if (!it)
 			return;
@@ -832,7 +901,7 @@ json children (const std::string& handle, int limit)
 			if (!c)
 				break;
 			json d = describePtr (c);
-			d["handle"] = store (c, false);
+			d["handle"] = store (c, Ref::Borrow);
 			r.push_back (d);
 		}
 		it->release ();
@@ -927,16 +996,59 @@ json watch (const std::string& handle, bool on)
 		FUnknown* key = id ? id : o;
 		tresult res = on ? u->addDependent (key, &gProbe) : u->removeDependent (key, &gProbe);
 		u->release ();
-		{
+		{ // a watched object is held, so the dependent can always be removed from a valid object (forgetWatches)
 			std::lock_guard<std::mutex> l (gEventsMutex);
-			if (on)
+			bool had = gWatched.count (key) != 0;
+			if (on && res == kResultOk && !had)
+			{
+				key->addRef ();
 				gWatched[key] = handle;
-			else
+			}
+			else if (!on && had)
+			{
 				gWatched.erase (key);
+				key->release ();
+			}
 		}
 		r = {{"result", res}, {"object", hex ((uint64_t)key)}, {"class", className (key)}, {"watching", gWatched.size ()}};
 	});
 	return r;
+}
+
+void forgetWatches ()
+{
+	std::map<FUnknown*, std::string> watched;
+	{
+		std::lock_guard<std::mutex> l (gEventsMutex);
+		watched.swap (gWatched);
+	}
+	if (watched.empty ())
+		return;
+	std::string error;
+	runGuarded (
+	    [&] {
+		    auto ctx = lookup ("context");
+		    IHostClassesRaw2* hc = nullptr;
+		    IUpdateHandlerRaw* u = nullptr;
+		    FUnknown* uh = nullptr;
+		    if (ctx && ctx->queryInterface (kHostClassesIID2, (void**)&hc) == kResultOk && hc)
+		    {
+			    if (hc->createInstance (kUpdateHandlerIID, &uh) == kResultOk && uh)
+				    uh->queryInterface (kUpdateHandlerIID, (void**)&u);
+			    hc->release ();
+		    }
+		    for (auto& [key, handle] : watched)
+		    {
+			    if (u)
+				    u->removeDependent (key, &gProbe);
+			    key->release ();
+		    }
+		    if (u)
+			    u->release ();
+		    if (uh)
+			    uh->release ();
+	    },
+	    error);
 }
 
 json events (int limit)

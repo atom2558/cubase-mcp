@@ -17,8 +17,15 @@ void unregisterRoot (const std::string& name);
 
 /** Look up a handle ("context", "host", "#12"); returns nullptr if unknown. Not addRef'd. */
 Steinberg::FUnknown* lookup (const std::string& handle);
-/** Store an object pointer and return its handle "#N" (addRef'd if addRef is true). */
-std::string store (Steinberg::FUnknown* obj, bool addRef);
+/** How a handle holds its object: Borrow (no reference: forgotten when the project changes), Adopt (takes over the
+ *  caller's reference), AddRef (takes a new one). Held references are released when the handle is forgotten. */
+enum class Ref { Borrow, Adopt, AddRef };
+/** Store an object pointer and return its handle "#N"; at most 1000 handles, the oldest go first. */
+std::string store (Steinberg::FUnknown* obj, Ref how);
+/** Forget every "#N" handle (the project changed, or the extension stops); roots stay. */
+void forgetHandles ();
+/** Remove every dependent installed by watch() and release the objects it held (the extension stops). */
+void forgetWatches ();
 
 nlohmann::json describe (const std::string& handle);                         // class, bases, vtable info
 nlohmann::json queryInterfaces (const std::string& handle, const nlohmann::json& iids);

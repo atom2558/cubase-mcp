@@ -120,8 +120,17 @@ The extension runs inside Cubase, so nothing a client sends may end or freeze Cu
 - A wrong value type in `access.json` means observe, like a broken file. Audio files are read only as far as they
   are long, whatever their header claims. A host request that timed out before Cubase's main thread got to it is
   dropped instead of running later.
-- Event watcher: exceptions are contained, the change hooks are thread-safe, stopping never waits for a lock held
-  by a tool call, and the dependent is only removed from a project that is still open.
+- Event watcher: exceptions are contained, the change hooks are thread-safe and stopping never waits for a lock held
+  by a tool call. It holds a reference on the project it watches, so it can always take its change notification
+  away again (also from a project that stays open in the background after a switch, or was closed meanwhile), and
+  a new project can never be taken for the old one because it happens to get the same address.
+- Debug tools run guarded; their handles say whether they hold a reference, borrowed ones are forgotten when the
+  project changes, at most 1000 are kept, and everything they registered is removed before Cubase unloads the
+  extension.
+- `write_automation` checks its input before Cubase creates the automation lane: a refused call leaves no empty lane
+  (which would have no undo step). Objects made for an edit that is then refused are released, and the preset
+  loading paths look up every Cubase function before they allocate anything.
+- The log (`~/Library/Logs/CubaseMCP.log`) is rotated at 10 MB and keeps one older file.
 - `tests/robustness_test.py` sends malformed and hostile input to the test host (which, like Cubase, does not ignore
   SIGPIPE) and checks that it keeps answering.
 

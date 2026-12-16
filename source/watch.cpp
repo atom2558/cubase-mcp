@@ -92,7 +92,8 @@ static Dependent gDependent;
 static std::mutex gStateMutex;      // the watcher's state below
 static std::string gProjectId, gProjectName;
 static int gProjectTracks = 0;
-static FUnknown* gWatched = nullptr; // project root we are a dependent of (live project only)
+static FUnknown* gWatched = nullptr; // project root we are a dependent of; we hold a reference on it, so it stays a
+                                     // valid object (and its address unique) until the dependent is removed
 static json gBaseline;               // digest of the project as the clients left it
 static bool gClientChanged = false;  // a tool changed the project since the baseline
 static std::string gSelection;       // selection digest last reported
@@ -492,18 +493,35 @@ static void checkTransport ()
 	Events::emit (r ? "transport.started" : "transport.stopped", ev, client.empty () ? "user" : client);
 }
 
+/** removes the dependent from the watched project and drops our reference on it. Caller holds gStateMutex. */
+static void unwatch ()
+{
+	if (!gWatched)
+		return;
+	if (!dependency (gWatched, false))
+		log ("watch: could not remove the dependent");
+	uint32_t left = P::releaseIdentity (gWatched);
+	log ("watch: released the previous project (%u references left)", left);
+	gWatched = nullptr;
+}
+
 /** The active project: opened, closed, switched. Caller holds gStateMutex. */
 static void checkProject ()
 {
 	std::string id;
-	FUnknown* ident = P::projectIdentity (&id);
+	FUnknown* ident = P::projectIdentity (&id, true);
 	if (id == gProjectId)
+	{
+		if (ident)
+			P::releaseIdentity (ident);
 		return;
+	}
 	if (!gProjectId.empty ())
 		Events::emit ("project.closed", {{"project", projectRef ()}, {"summary", label (gProjectName) + " was closed"}}, "user");
-	// The old project is gone: Cubase sends dependents no kDestroyed, and removing the dependency would need the
-	// dead object. The entry stays with the update handler and never fires again (the dependent is static).
-	gWatched = nullptr;
+	// Closed, or another project in front (the old one may stay open): our reference kept the old root alive, so the
+	// dependent can be removed from it in either case, then the reference goes
+	unwatch ();
+	Introspect::forgetHandles (); // debug handles that borrowed objects of the old project
 	gProjectId = id;
 	gBaseline = nullptr;
 	gMixer = nullptr;
@@ -519,9 +537,12 @@ static void checkProject ()
 	gProjectName = brief.value ("name", "");
 	gProjectTracks = brief.value ("tracks", 0);
 	if (dependency (ident, true))
-		gWatched = ident;
+		gWatched = ident; // keeps the reference
 	else
+	{
 		log ("watch: cannot register for change notifications of %s", id.c_str ());
+		P::releaseIdentity (ident);
+	}
 	checkContent (true);
 	checkMixer (true, false);
 	Events::emit ("project.opened", {{"project", projectRef ()}, {"summary", label (gProjectName) + " is now the open project"}}, "user");
@@ -751,11 +772,7 @@ void stop ()
 		log ("watch: the state stayed locked for 5 s; the dependent is left registered");
 		return;
 	}
-	// take the dependent away before the code goes, but only from the project that is still open: after a close
-	// (missed while paused) the pointer is gone
-	if (gWatched && P::projectIdentity (nullptr) == gWatched)
-		dependency (gWatched, false);
-	gWatched = nullptr;
+	unwatch (); // the dependent goes before the code does (the reference kept the object valid, open or not)
 	log ("watch: stopped");
 }
 

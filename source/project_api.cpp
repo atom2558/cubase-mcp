@@ -438,6 +438,8 @@ struct Session
 	}
 	~Session ()
 	{
+		for (auto o : fresh)
+			o->release (); // made for an edit that never took it
 		if (hc)
 			hc->release ();
 	}
@@ -449,6 +451,27 @@ struct Session
 			throw std::runtime_error ("internal: could not create host object");
 		return o;
 	}
+
+	/** a new project object for an edit: released with the session unless an Edit hands it to Cubase (insert),
+	 *  so a call that fails between creating and inserting leaks nothing */
+	FUnknown* make (const TUID cid)
+	{
+		FUnknown* o = create (cid);
+		fresh.insert (identity (o));
+		return o;
+	}
+	void handedOver (FUnknown* o) { fresh.erase (identity (o)); }
+	static FUnknown* identity (FUnknown* o)
+	{
+		FUnknown* id = nullptr;
+		if (o && o->queryInterface (FUnknown::iid, (void**)&id) == kResultOk && id)
+		{
+			id->release ();
+			return id;
+		}
+		return o;
+	}
+	std::set<FUnknown*> fresh;
 
 	static Kind kindOf (const std::string& cls, std::string& type)
 	{
@@ -617,7 +640,8 @@ struct Edit
 	void insert (FUnknown* ctx, FUnknown* obj)
 	{
 		if (vcall<int32> (e, Slot::Insert, ctx, obj) != 0)
-			throw std::runtime_error ("Cubase refused to insert the object");
+			throw std::runtime_error ("Cubase refused to insert the object"); // a made object stays with the session
+		s.handedOver (obj);
 		++changes;
 	}
 	void remove (FUnknown* ctx, FUnknown* obj)
@@ -729,7 +753,7 @@ NoteData readNote (FUnknown* npo, const PartCtx& ctx)
 /** a new note object, fully set up but not yet inserted */
 FUnknown* makeNote (Session& s, const PartCtx& partCtx, const NoteData& d)
 {
-	FUnknown* me = s.create (kMidiNoteCID); // IMidiEvent; owned by the part after insertion
+	FUnknown* me = s.make (kMidiNoteCID); // IMidiEvent; owned by the part after insertion
 	vcall<int32> (me, Slot::SetPitch, partCtx.ctx, (int32)d.pitch, (FUnknown*)nullptr);
 	vcall<int32> (me, Slot::SetVelocity, partCtx.ctx, (int32)std::clamp (d.velocity, 1, 127), (FUnknown*)nullptr);
 	if (d.channel)
@@ -975,7 +999,7 @@ FUnknown* targetPart (Session& s, Node& t, double startS, double rangeEndB, cons
 	double ps = tm.barStartBeats (startB);
 	double pe = tm.barStartBeats (rangeEndB - 1e-6);
 	pe += tm.barLengthBeats (pe);
-	FUnknown* mp = s.create (kMidiPartCID); // IMidiPart
+	FUnknown* mp = s.make (kMidiPartCID); // IMidiPart
 	vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
 	FUnknown* part = qiNoRef (mp, kProjectObject2IID);
 	adoptTrackTimeFormat (part, t.po);
@@ -1731,7 +1755,7 @@ FUnknown* makeCtl (Session& s, const PartCtx& partCtx, const CtlData& d)
 		case Ev::Program: cid = &kMidiProgramCID, d1 = std::clamp (d.value, 0, 127); break;
 		default: throw std::runtime_error ("internal: not a controller type");
 	}
-	FUnknown* me = s.create (*cid);
+	FUnknown* me = s.make (*cid);
 	vcall<int32> (me, Slot::SetPitch, partCtx.ctx, (int32)d1, (FUnknown*)nullptr);
 	vcall<int32> (me, Slot::SetVelocity, partCtx.ctx, (int32)d2, (FUnknown*)nullptr);
 	if (d.channel)
@@ -1994,7 +2018,7 @@ PartContent readContent (Session& s, Node& part, Node& track)
 FUnknown* newPart (Session& s, Edit& e, Node& t, double a, double b)
 {
 	auto tctx = s.context (t.po);
-	FUnknown* mp = s.create (kMidiPartCID);
+	FUnknown* mp = s.make (kMidiPartCID);
 	vcall<int32> (mp, Slot::InitContent, (FUnknown*)nullptr, mp);
 	FUnknown* part = qiNoRef (mp, kProjectObject2IID);
 	adoptTrackTimeFormat (part, t.po);
@@ -3559,13 +3583,18 @@ void* presetMedium (const std::string& preset, uint32_t& kind)
 	using PathCtor = void* (*) (void* self, const char16_t* path, int64_t flag); // UTF-16 text
 	using MediumCtor = void* (*) (void* self, void* path);
 	using KindFn = uint32_t (*) (void* medium);
-	void* path = ::operator new (Abi::field ("FNPath::size"));
+	// every lookup first: one that fails must not leave constructed objects behind
+	auto pathCtor = (PathCtor)Abi::function ("FNPath::FNPath");
+	auto mediumCtor = (MediumCtor)Abi::function ("VstPresetMedium::VstPresetMedium");
+	auto kindOf = (KindFn)Abi::function ("VstPresetMedium::kind");
+	size_t pathSize = Abi::field ("FNPath::size"), mediumSize = Abi::field ("VstPresetMedium::size");
 	auto wide = utf16 (preset);
-	((PathCtor)Abi::function ("FNPath::FNPath")) (path, wide.c_str (), 0);
-	void* medium = ::operator new (Abi::field ("VstPresetMedium::size"));
-	((MediumCtor)Abi::function ("VstPresetMedium::VstPresetMedium")) (medium, path);
+	void* path = ::operator new (pathSize);
+	pathCtor (path, wide.c_str (), 0);
+	void* medium = ::operator new (mediumSize);
+	mediumCtor (medium, path);
 	releaseObject (path); // the medium holds its own reference
-	kind = ((KindFn)Abi::function ("VstPresetMedium::kind")) (medium);
+	kind = kindOf (medium);
 	return medium;
 }
 
@@ -3733,12 +3762,18 @@ json loadPreset (const json& args)
 			if (inst && vcall<int32> (inst, MixSlot::GetValue) > 0)
 				requireDiscard (args, "the instrument " + valueString (inst) + " and its sound on '" + Session::name (t.po) + "'");
 		}
+		// every lookup before the list exists: a failing one must not leave it allocated
+		auto listInit = (ListInit)Abi::function ("ObjectList::init");
+		auto listAdd = (ListAdd)Abi::function ("ObjectList::append");
+		auto listFree = (ListFree)Abi::function ("ObjectList::destroy");
+		auto instance = (Instance)Abi::function ("MediaApplier::instance");
+		auto apply = (Apply)Abi::function ("MediaApplier::apply");
 		alignas (16) unsigned char list[64] = {0};
-		((ListInit)Abi::function ("ObjectList::init")) (list, 0, -1);
-		((ListAdd)Abi::function ("ObjectList::append")) (list, track);
-		void* applier = ((Instance)Abi::function ("MediaApplier::instance")) ();
-		uint64_t ok = ((Apply)Abi::function ("MediaApplier::apply")) (applier, medium, list, 0);
-		((ListFree)Abi::function ("ObjectList::destroy")) (list);
+		listInit (list, 0, -1);
+		struct ListGuard { ListFree f; void* l; ~ListGuard () { f (l); } } listGuard {listFree, list};
+		listAdd (list, track);
+		void* applier = instance ();
+		uint64_t ok = apply (applier, medium, list, 0);
 		if (!(ok & 1))
 			throw std::runtime_error ("Cubase did not load the preset onto '" + Session::name (t.po) + "'");
 		return json {{"track", Session::name (t.po)}, {"preset", stripExt (preset.substr (preset.rfind ('/') + 1))}, {"loaded", true}};
@@ -4703,8 +4738,9 @@ json writeAutomation (const json& args, const TimeMap& tm)
 {
 	return run ([&] {
 		Session s;
-		AutoTarget a = autoTarget (s, args, true);
-		auto ctx = s.context (a.lane);
+		// the lane is created only once the input is known to be good: a refused call leaves no empty lane behind
+		// (Cubase has no undo step for creating one)
+		AutoTarget a = autoTarget (s, args, false);
 		double base = tm.secondsToBeats (tm.parsePosition (args.value ("start", json (1))));
 		auto at = [&] (const json& e) {
 			if (e.contains ("pos"))
@@ -4742,6 +4778,13 @@ json writeAutomation (const json& args, const TimeMap& tm)
 			throw std::runtime_error ("nothing to write: give points or ramps");
 		if (pts.size () > 20000)
 			throw std::runtime_error ("at most 20000 automation points per call");
+		const bool replace = args.value ("mode", "add") == "replace";
+		const bool halfOpen = args.contains ("from") || args.contains ("to");
+		const double fromArg = args.contains ("from") ? tm.parsePosition (args["from"]) : 0;
+		const double toArg = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
+		if (!a.lane)
+			a = autoTarget (s, args, true);
+		auto ctx = s.context (a.lane);
 		// An empty lane holds its first point's value back to the project start. Anchor the
 		// channel's current value at the start so the written shape only changes from its
 		// first point on (what Cubase does when you draw into an empty lane).
@@ -4762,23 +4805,22 @@ json writeAutomation (const json& args, const TimeMap& tm)
 		}
 		Edit e (s);
 		int removed = 0;
-		if (args.value ("mode", "add") == "replace")
+		if (replace)
 		{
 			double from = 1e18, to = -1e18;
 			for (auto& p : pts)
 				from = std::min (from, p.first), to = std::max (to, p.first);
-			bool halfOpen = args.contains ("from") || args.contains ("to");
 			if (args.contains ("from"))
-				from = tm.parsePosition (args["from"]);
+				from = fromArg;
 			if (halfOpen)
-				to = args.contains ("to") ? tm.parsePosition (args["to"]) : 1e18;
+				to = toArg;
 			for (auto& p : pointsOf (s, a.lane))
 				if (p.t >= from - 1e-9 && (halfOpen ? p.t < to - 1e-9 : p.t <= to + 1e-9))
 					e.remove (ctx, p.po), ++removed;
 		}
 		for (auto& p : pts)
 		{
-			FUnknown* obj = s.create (kParamEventCID);
+			FUnknown* obj = s.make (kParamEventCID);
 			FUnknown* po = qiNoRef (obj, kProjectObject2IID);
 			void* cp = Introspect::subobject (obj, "Steinberg::ICurvePoint");
 			if (!po || !cp)
@@ -4934,7 +4976,7 @@ json writeMarkers (const json& args, const TimeMap& tm)
 		{
 			bool cycle = a.contains ("end");
 			double st = tm.parsePosition (a.value ("pos", json ()));
-			FUnknown* obj = s.create (cycle ? kRangeMarkerCID : kMarkerCID);
+			FUnknown* obj = s.make (cycle ? kRangeMarkerCID : kMarkerCID);
 			FUnknown* po = qiNoRef (obj, kProjectObject2IID);
 			if (!po)
 				throw std::runtime_error ("internal: marker has no project object interface");
@@ -5015,7 +5057,7 @@ std::vector<TempoEv> tempoEvents (const MusicalTrack& mt)
 /** a new tempo event, not inserted yet: position and value set directly (they take effect with the insert) */
 FUnknown* newTempoEvent (Session& s, const MusicalTrack& mt, double t, double bpm)
 {
-	auto to = s.create (kTempoEventCID);
+	auto to = s.make (kTempoEventCID);
 	auto po = qiNoRef (to, kProjectObject2IID);
 	if (!po)
 		throw std::runtime_error ("internal: tempo event without IProjectObject2");
@@ -5142,7 +5184,7 @@ json setTimeSignature (const json& a, const TimeMap& tm)
 			e.setSignature (so, mt.ctx, num, den);
 		else
 		{
-			auto nso = s.create (kSignatureEventCID);
+			auto nso = s.make (kSignatureEventCID);
 			auto npo = qiNoRef (nso, kProjectObject2IID);
 			if (!npo)
 				throw std::runtime_error ("internal: signature event without IProjectObject2");
@@ -5367,14 +5409,22 @@ int transportRunning ()
 	return out;
 }
 
-FUnknown* projectIdentity (std::string* id)
+FUnknown* projectIdentity (std::string* id, bool retain)
 {
 	FUnknown* out = nullptr;
 	json r = run ([&] {
 		Session s;
 		FUnknown* ident = nullptr;
 		if (s.project->queryInterface (FUnknown::iid, (void**)&ident) == kResultOk && ident)
-			ident->release (); // owned by Cubase while the project is open
+		{
+			if (!retain)
+				ident->release (); // owned by Cubase while the project is open
+		}
+		else if (retain)
+		{
+			ident = s.project;
+			ident->addRef ();
+		}
 		out = ident ? ident : s.project;
 		if (id)
 			*id = idOf ("prj_", s.project);
@@ -5383,6 +5433,16 @@ FUnknown* projectIdentity (std::string* id)
 	if (r.is_object () && r.contains ("error"))
 		return nullptr;
 	return out;
+}
+
+uint32_t releaseIdentity (FUnknown* ident)
+{
+	uint32_t left = 0;
+	run ([&] {
+		left = ident->release ();
+		return json (true);
+	});
+	return left;
 }
 
 } // namespace CubaseMcp::ProjectApi

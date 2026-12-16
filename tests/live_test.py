@@ -771,6 +771,15 @@ def main():
 
     # --- automation, undo / redo ------------------------------------------------------------------
     def automation():
+        had = "lane" in tool("get_automation", {"track": A, "param": "pan"})
+        refused = False
+        try:  # a point without a value: refused before Cubase creates the pan lane
+            tool("write_automation", {"track": A, "param": "pan", "points": [{"pos": 1}]})
+        except ToolError:
+            refused = True
+        lane = tool("get_automation", {"track": A, "param": "pan"})
+        report(refused and ("lane" in lane) == had, "write_automation with bad input: refused, no empty lane left behind",
+               f"lane before {had}, after {'lane' in lane}")
         tool("write_automation", {"track": A, "param": "volume", "mode": "replace", "from": 1, "to": 4,
                                   "points": [{"pos": 1, "value": 0}, {"pos": 1.999, "value": 0},
                                              {"pos": 2, "value": -12}, {"pos": 2.999, "value": -12},

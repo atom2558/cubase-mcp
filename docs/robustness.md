@@ -105,7 +105,8 @@ cannot release a lock that code held, which is why the guard is a last line and 
 Nothing a client sends may end Cubase: no exception leaves a thread of the extension (connection threads, the
 watcher, the render watch, main-thread jobs), client numbers are checked for being finite and in range before they
 reach Cubase, and the HTTP server limits connections, request size, nesting and time
-(`tests/robustness_test.py`).
+(`tests/robustness_test.py`). The watcher holds a reference on the project it watches, so its change notification
+can always be removed from a valid object before the extension is unloaded, whatever happened to the project.
 
 Events ([events.md](events.md)): the change notification comes through the VST3 SDK's documented
 `IUpdateHandler`, which Cubase hands out by interface id. If Cubase stopped handing it out, the log says

@@ -26,6 +26,14 @@ void log (const char* fmt, ...)
 	FILE* f = fopen (path.c_str (), "a");
 	if (!f)
 		return;
+	if (ftell (f) > (10 << 20))
+	{ // at most two files of 10 MB: the log must not fill the disk over months of sessions
+		fclose (f);
+		rename (path.c_str (), (path + ".1").c_str ());
+		f = fopen (path.c_str (), "a");
+		if (!f)
+			return;
+	}
 	time_t t = time (nullptr);
 	char ts[32];
 	strftime (ts, sizeof (ts), "%Y-%m-%d %H:%M:%S", localtime (&t));
